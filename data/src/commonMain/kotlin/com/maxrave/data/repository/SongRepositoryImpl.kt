@@ -539,13 +539,17 @@ internal class SongRepositoryImpl(
 
     override fun getSongInfo(videoId: String): Flow<SongInfoEntity?> =
         flow {
+            val id =
+                if (videoId.contains(MERGING_DATA_TYPE.VIDEO)) {
+                    videoId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                } else {
+                    videoId
+                }
+            val cached = runCatching { localDataSource.getSongInfo(id) }.getOrNull()
+            if (cached != null) {
+                emit(cached)
+            }
             runCatching {
-                val id =
-                    if (videoId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                        videoId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                    } else {
-                        videoId
-                    }
                 youTube
                     .getSongInfo(id)
                     .onSuccess { songInfo ->
@@ -563,13 +567,16 @@ internal class SongRepositoryImpl(
                                 dislike = songInfo.dislike,
                             )
                         emit(song)
-                        insertSongInfo(
-                            song,
-                        )
-                    }.onFailure {
-                        it.printStackTrace()
-                        emit(getSongInfoEntity(videoId).lastOrNull())
+                        insertSongInfo(song)
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        Logger.w(TAG, "getSongInfo failed for $id: ${error.message}")
+                        if (cached == null) {
+                            emit(getSongInfoEntity(videoId).lastOrNull())
+                        }
                     }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
             }
         }.flowOn(Dispatchers.IO)
 

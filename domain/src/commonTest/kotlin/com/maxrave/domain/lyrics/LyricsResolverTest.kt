@@ -975,4 +975,45 @@ class LyricsResolverTest {
             assertEquals(listOf(LyricsSource.OFFLINE, LyricsSource.YTM_OFFICIAL), events.map { it.resolution.source })
             assertEquals("UNSYNCED", events.last().resolution.lyrics.syncType)
         }
+
+    @Test
+    fun earlyFallbackWindowReleasesVerifiedStaticLyricsThenUpgradesWhenSyncedArrives() =
+        runBlocking {
+            val emittedTimes = mutableListOf<Pair<LyricsSource, String?>>()
+            val resolver =
+                LyricsResolver(
+                    readCache = { null },
+                    fetchSource = { source, _ ->
+                        when (source) {
+                            LyricsSource.YTM_OFFICIAL -> ProviderFetchOutcome.Success(unsynced("Static early words"))
+                            LyricsSource.LRCLIB -> {
+                                delay(160L)
+                                ProviderFetchOutcome.Success(lineSynced("Static early words"))
+                            }
+                            else -> ProviderFetchOutcome.DefinitiveNotFound
+                        }
+                    },
+                    providerTimeoutMs = 500L,
+                    hedgeDelayMs = 20L,
+                    earlyFallbackReleaseMs = 60L,
+                )
+
+            withTimeout(2_000L) {
+                resolver
+                    .resolve(request(preferred = LyricsSource.LRCLIB).copy(preferYtmOfficialFirst = true))
+                    .collect { event ->
+                        if (event is LyricsResolutionEvent.Found) {
+                            emittedTimes += event.resolution.source to event.resolution.lyrics.syncType
+                        }
+                    }
+            }
+
+            assertEquals(
+                listOf<Pair<LyricsSource, String?>>(
+                    LyricsSource.YTM_OFFICIAL to "UNSYNCED",
+                    LyricsSource.LRCLIB to "LINE_SYNCED",
+                ),
+                emittedTimes,
+            )
+        }
 }

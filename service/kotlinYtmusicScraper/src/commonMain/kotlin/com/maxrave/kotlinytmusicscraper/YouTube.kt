@@ -1637,62 +1637,23 @@ class YouTube {
 
     suspend fun getSongInfo(videoId: String): Result<SongInfo> =
         runCatching {
-            val ytNext = ytMusic.next(WEB, videoId, null, null, null, null, null).body<NextResponse>()
-            val videoSecondary =
-                ytNext.contents.twoColumnWatchNextResults
-                    ?.results
-                    ?.results
-                    ?.content
-                    ?.find {
-                        it?.videoSecondaryInfoRenderer != null
-                    }?.videoSecondaryInfoRenderer
-            val videoPrimary =
-                ytNext.contents.twoColumnWatchNextResults
-                    ?.results
-                    ?.results
-                    ?.content
-                    ?.find {
-                        it?.videoPrimaryInfoRenderer != null
-                    }?.videoPrimaryInfoRenderer
-            val returnYouTubeDislikeResponse =
-                ytMusic.returnYouTubeDislike(videoId).body<ReturnYouTubeDislikeResponse>()
-            return@runCatching SongInfo(
-                videoId = videoId,
-                author =
-                    videoSecondary?.owner?.videoOwnerRenderer?.title?.runs?.firstOrNull()?.text?.replace(
-                        Regex(" - Topic| - Chủ đề|"),
-                        "",
-                    ),
-                authorId =
-                    videoSecondary
-                        ?.owner
-                        ?.videoOwnerRenderer
-                        ?.navigationEndpoint
-                        ?.browseEndpoint
-                        ?.browseId,
-                authorThumbnail =
-                    videoSecondary
-                        ?.owner
-                        ?.videoOwnerRenderer
-                        ?.thumbnail
-                        ?.thumbnails
-                        ?.find {
-                            it.height == 48
-                        }?.url
-                        ?.replace("s48", "s960"),
-                description = videoSecondary?.attributedDescription?.content,
-                subscribers =
-                    videoSecondary
-                        ?.owner
-                        ?.videoOwnerRenderer
-                        ?.subscriberCountText
-                        ?.simpleText,
-                uploadDate = videoPrimary?.dateText?.simpleText,
-                viewCount = returnYouTubeDislikeResponse.viewCount,
-                like = returnYouTubeDislikeResponse.likes,
-                dislike = returnYouTubeDislikeResponse.dislikes,
-            )
-            // Get author thumbnails, subscribers, description, like count
+            coroutineScope {
+                val nextDeferred =
+                    async {
+                        withTimeoutOrNull(8_000L) {
+                            ytMusic.next(WEB, videoId, null, null, null, null, null).body<NextResponse>()
+                        } ?: error("Timed out fetching song info for $videoId")
+                    }
+                val rydDeferred =
+                    async {
+                        withTimeoutOrNull(2_500L) {
+                            runCatching {
+                                ytMusic.returnYouTubeDislike(videoId).body<ReturnYouTubeDislikeResponse>()
+                            }.getOrNull()
+                        }
+                    }
+                buildSongInfoFromNext(videoId, nextDeferred.await(), rydDeferred.await())
+            }
         }
 
     /**
@@ -3789,4 +3750,55 @@ internal fun summarizeDirectFallbackError(error: Throwable): String {
         ?.trim()
         ?.take(160)
         ?: error::class.simpleName.orEmpty()
+}
+
+private val TOPIC_SUFFIX_REGEX = Regex(" - Topic| - Chủ đề|")
+
+internal fun buildSongInfoFromNext(
+    videoId: String,
+    ytNext: NextResponse,
+    returnYouTubeDislikeResponse: ReturnYouTubeDislikeResponse?,
+): SongInfo {
+    val content =
+        ytNext.contents.twoColumnWatchNextResults
+            ?.results
+            ?.results
+            ?.content
+    val videoSecondary =
+        content?.find { it?.videoSecondaryInfoRenderer != null }?.videoSecondaryInfoRenderer
+    val videoPrimary =
+        content?.find { it?.videoPrimaryInfoRenderer != null }?.videoPrimaryInfoRenderer
+    val owner = videoSecondary?.owner?.videoOwnerRenderer
+    val fallbackViewCount =
+        videoPrimary
+            ?.viewCount
+            ?.videoViewCountRenderer
+            ?.viewCount
+            ?.simpleText
+            ?.filter { it.isDigit() }
+            ?.toLongOrNull()
+            ?.coerceAtMost(Int.MAX_VALUE.toLong())
+            ?.toInt()
+    return SongInfo(
+        videoId = videoId,
+        author =
+            owner?.title?.runs?.firstOrNull()?.text?.replace(
+                TOPIC_SUFFIX_REGEX,
+                "",
+            ),
+        authorId = owner?.navigationEndpoint?.browseEndpoint?.browseId,
+        authorThumbnail =
+            owner
+                ?.thumbnail
+                ?.thumbnails
+                ?.find { it.height == 48 }
+                ?.url
+                ?.replace("s48", "s544"),
+        description = videoSecondary?.attributedDescription?.content,
+        subscribers = owner?.subscriberCountText?.simpleText,
+        uploadDate = videoPrimary?.dateText?.simpleText,
+        viewCount = returnYouTubeDislikeResponse?.viewCount ?: fallbackViewCount,
+        like = returnYouTubeDislikeResponse?.likes,
+        dislike = returnYouTubeDislikeResponse?.dislikes,
+    )
 }

@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -26,6 +27,7 @@ class LyricsResolver(
     private val fetchSource: suspend (source: LyricsSource, request: LyricsLookupRequest) -> ProviderFetchOutcome,
     private val providerTimeoutMs: Long = DEFAULT_PROVIDER_TIMEOUT_MS,
     private val hedgeDelayMs: Long = DEFAULT_HEDGE_DELAY_MS,
+    private val earlyFallbackReleaseMs: Long = DEFAULT_EARLY_FALLBACK_RELEASE_MS,
 ) {
     fun resolve(request: LyricsLookupRequest): Flow<LyricsResolutionEvent> =
         channelFlow {
@@ -314,6 +316,40 @@ class LyricsResolver(
                 pendingBlindOverflow = false
             }
 
+            var earlyFallbackReleased = false
+            val earlyReleaseChannel = Channel<Unit>(Channel.CONFLATED)
+
+            suspend fun tryFlushEarlyHeldFallback() {
+                if (!earlyFallbackReleased || currentBestLyrics != null) return
+                val heldUnsynced = pendingUnsyncedCandidate
+                if (heldUnsynced != null && pendingUnsyncedFromVerified) {
+                    pendingUnsyncedCandidate = null
+                    pendingUnsyncedFromVerified = false
+                    emitCandidate(
+                        resolution = heldUnsynced.copy(simpMusicNotFoundObserved = simpMusicNotFoundObserved),
+                        level = LyricsQuality.level(heldUnsynced.lyrics),
+                        overflow = false,
+                    )
+                    return
+                }
+                val fallbackPair = bestFallbackJudgeResolution()
+                if (fallbackPair != null) {
+                    val (judgeSource, judgeLyrics) = fallbackPair
+                    emitCandidate(
+                        resolution =
+                            LyricsResolution(
+                                videoId = request.videoId,
+                                lyrics = judgeLyrics,
+                                source = judgeSource,
+                                fromCache = false,
+                                simpMusicNotFoundObserved = simpMusicNotFoundObserved,
+                            ),
+                        level = LyricsQuality.level(judgeLyrics),
+                        overflow = false,
+                    )
+                }
+            }
+
             val primary = sources.first()
             val others = sources.drop(1)
             val completionChannel = Channel<Pair<LyricsSource, ProviderFetchOutcome>>(sources.size)
@@ -358,12 +394,33 @@ class LyricsResolver(
                 } else {
                     null
                 }
+            val earlyReleaseJob =
+                if (earlyFallbackReleaseMs > 0L) {
+                    launch {
+                        delay(earlyFallbackReleaseMs)
+                        earlyReleaseChannel.trySend(Unit)
+                    }
+                } else {
+                    null
+                }
 
             var handled = 0
             while (true) {
                 val expected = launchMutex.withLock { pendingCount }
                 if (handled >= expected) break
-                val (source, outcome) = completionChannel.receive()
+                val event =
+                    select<Pair<LyricsSource, ProviderFetchOutcome>?> {
+                        completionChannel.onReceive { it }
+                        if (!earlyFallbackReleased) {
+                            earlyReleaseChannel.onReceive { null }
+                        }
+                    }
+                if (event == null) {
+                    earlyFallbackReleased = true
+                    tryFlushEarlyHeldFallback()
+                    continue
+                }
+                val (source, outcome) = event
                 handled++
                 finishedSources.add(source)
                 if (source == LyricsSource.YTM_OFFICIAL) {
@@ -376,6 +433,7 @@ class LyricsResolver(
 
                 when (outcome) {
                     is ProviderFetchOutcome.ConfirmedInstrumental -> {
+                        earlyReleaseJob?.cancel()
                         hedgeJob?.cancel()
                         primaryJob.cancel()
                         launchedOtherJobs.forEach { it.cancel() }
@@ -513,11 +571,13 @@ class LyricsResolver(
                 }
 
                 tryFlushPendingBlindCandidate()
+                tryFlushEarlyHeldFallback()
 
                 if (currentBestLevel >= LyricsQuality.LEVEL_RICH_SYNCED &&
                     !currentBestOverflow &&
                     (!currentFromCache || !request.revalidateStaleCache || onlineAcceptedAny)
                 ) {
+                    earlyReleaseJob?.cancel()
                     hedgeJob?.cancel()
                     primaryJob.cancel()
                     launchedOtherJobs.forEach { it.cancel() }
@@ -543,6 +603,7 @@ class LyricsResolver(
                         hedgeJob?.cancel()
                         ensureOthersLaunched()
                     } else if (source == primary) {
+                        earlyReleaseJob?.cancel()
                         hedgeJob?.cancel()
                         launchedOtherJobs.forEach { it.cancel() }
                         break
@@ -550,6 +611,7 @@ class LyricsResolver(
                 }
             }
 
+            earlyReleaseJob?.cancel()
             tryFlushPendingBlindCandidate()
 
             // Official static lyrics fallback (YouTube Music Musixmatch/LyricFind -> held online UNSYNCED -> Letras.mus.br):
@@ -598,8 +660,9 @@ class LyricsResolver(
         }
 
     companion object {
-        const val DEFAULT_PROVIDER_TIMEOUT_MS = 8_000L
-        const val DEFAULT_HEDGE_DELAY_MS = 1_800L
+        const val DEFAULT_PROVIDER_TIMEOUT_MS = 4_500L
+        const val DEFAULT_HEDGE_DELAY_MS = 900L
+        const val DEFAULT_EARLY_FALLBACK_RELEASE_MS = 2_500L
 
         fun orderedSources(
             preferred: LyricsSource,
