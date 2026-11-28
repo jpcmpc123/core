@@ -68,4 +68,13 @@ expect class Extractor() {
 
     /** Typed HEAD probe differentiating HTTP rejections from transient network timeouts. */
     fun probeStreamUrl(url: String): StreamProbeResult
+
+    /** Current YouTube player signatureTimestamp (`sts`) from the local cipher engine, if available. */
+    fun currentSignatureTimestamp(): Int?
+
+    /** Solve a batch of obfuscated `s` and `n` parameters locally via FaradayCipherEngine. */
+    fun decodeSignatureCiphers(
+        signatures: List<String>,
+        throttlingParameters: List<String>,
+    ): DecodedCipherBatch?
 }

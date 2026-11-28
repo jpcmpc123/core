@@ -11,6 +11,7 @@ import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractTiming
 import com.maxrave.kotlinytmusicscraper.extractor.ParsedDirectPlayerResponse
 import com.maxrave.kotlinytmusicscraper.extractor.StreamProbeResult
+import com.maxrave.kotlinytmusicscraper.extractor.applyDecodedCiphersToPlayerResponse
 import com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf
 import com.maxrave.kotlinytmusicscraper.extractor.orderByAudioTrack
 import com.maxrave.kotlinytmusicscraper.models.normalizeLoudnessDbToYtMusicScale
@@ -2648,55 +2649,61 @@ class YouTube {
                             ?.formats
                             ?.firstOrNull { !it.url.isNullOrEmpty() }
                             ?.url
+
+                suspend fun resolveDirectOrDeciphered(
+                    candidate: PlayerResponse,
+                    clientLabel: String,
+                ): PlayerResponse? {
+                    if (candidate.playabilityStatus.status != "OK") return null
+                    val resolved =
+                        if (firstDirectAudioUrl(candidate) != null) {
+                            candidate
+                        } else {
+                            applyDecodedCiphersToPlayerResponse(candidate) { signatures, nParams ->
+                                ytMusic.decodeSignatureCiphers(signatures, nParams)
+                            }?.also {
+                                Logger.d(TAG, "Deciphered local signatureCipher formats from $clientLabel for $videoId")
+                            }
+                        } ?: return null
+                    val sample = firstDirectAudioUrl(resolved) ?: return null
+                    return when (val probe = ytMusic.probeStreamUrl(sample)) {
+                        StreamProbeResult.Reachable -> resolved
+                        is StreamProbeResult.TransportError -> {
+                            Logger.d(
+                                TAG,
+                                "$clientLabel direct HEAD probe errored (${probe.reason}) for $videoId; allowing stream",
+                            )
+                            resolved
+                        }
+                        is StreamProbeResult.Rejected -> {
+                            Logger.w(
+                                TAG,
+                                "$clientLabel direct URL rejected (HTTP ${probe.httpCode}) for $videoId; trying alternate clients",
+                            )
+                            null
+                        }
+                        StreamProbeResult.Cancelled -> null
+                    }
+                }
+
                 val directRejected = videoId in directTempRejectedIds.value
                 val directFromTemp =
                     if (!directRejected) {
-                        tempRes
-                            .takeIf { res -> res.playabilityStatus.status == "OK" && firstDirectAudioUrl(res) != null }
-                            ?.takeIf { res ->
-                                val sample = firstDirectAudioUrl(res) ?: return@takeIf false
-                                when (val probe = ytMusic.probeStreamUrl(sample)) {
-                                    StreamProbeResult.Reachable -> true
-                                    is StreamProbeResult.TransportError -> {
-                                        Logger.d(
-                                            TAG,
-                                            "WEB_REMIX direct HEAD probe errored (${probe.reason}) for $videoId; allowing stream",
-                                        )
-                                        true
-                                    }
-                                    is StreamProbeResult.Rejected -> {
-                                        Logger.w(
-                                            TAG,
-                                            "WEB_REMIX direct URL rejected (HTTP ${probe.httpCode}) for $videoId; trying alternate clients",
-                                        )
-                                        false
-                                    }
-                                    StreamProbeResult.Cancelled -> false
-                                }
-                            }
+                        resolveDirectOrDeciphered(tempRes, "WEB_REMIX")
                     } else {
                         null
                     }
                 if (directFromTemp != null) {
                     response = directFromTemp
                 } else {
-                    // Cascade through clients that often serve direct URLs without web PO tokens
-                    // (including Made-for-Kids and LOGIN_REQUIRED tracks where anonymous web
-                    // extractors fail).
+                    // Cascade through valid fallback clients without web PO tokens or invalid
+                    // mobile+cookie combinations (including Made-for-Kids and LOGIN_REQUIRED
+                    // tracks where anonymous web/VISIONOS extractors fail).
                     val hasLoginCookie = !noLogIn && !cookie.isNullOrBlank()
-                    val fallbackClients =
-                        buildList {
-                            if (!altClientTried) add(ANDROID to false)
-                            add(IOS to false)
-                            add(TVHTML5_SIMPLY to false)
-                            if (hasLoginCookie) {
-                                add(ANDROID_MUSIC to true)
-                                add(TVHTML5 to true)
-                                add(ANDROID to true)
-                            }
-                        }
+                    val fallbackClients = buildDirectFallbackClients(altClientTried, hasLoginCookie)
                     val fallbackStartedMs = Clock.System.now().toEpochMilliseconds()
                     var consecutiveTransportErrors = 0
+                    var fallbackSignatureTimestamp: Int? = null
                     for ((client, withLogin) in fallbackClients) {
                         if (Clock.System.now().toEpochMilliseconds() - fallbackStartedMs >= DIRECT_FALLBACK_BUDGET_MS) {
                             Logger.w(TAG, "Direct fallback budget (${DIRECT_FALLBACK_BUDGET_MS}ms) exhausted for $videoId")
@@ -2705,6 +2712,15 @@ class YouTube {
                         altClientTried = true
                         var transportFailure = false
                         var offlineFailure = false
+                        val requestSignatureTimestamp =
+                            if (client == TVHTML5 || client == TVHTML5_SIMPLY) {
+                                fallbackSignatureTimestamp
+                                    ?: (ytMusic.currentSignatureTimestamp() ?: signatureTimestamp).also {
+                                        fallbackSignatureTimestamp = it
+                                    }
+                            } else {
+                                signatureTimestamp
+                            }
                         val candidate =
                             try {
                                 fetchPlayerResponse(
@@ -2712,13 +2728,16 @@ class YouTube {
                                     videoId,
                                     playlistId,
                                     cpn,
-                                    signatureTimestamp,
+                                    requestSignatureTimestamp,
                                     setLogin = withLogin,
                                 )
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                Logger.w(TAG, "${client.clientName} direct fallback request failed for $videoId (${e.message})")
+                                Logger.w(
+                                    TAG,
+                                    "${client.clientName} direct fallback request failed for $videoId (${summarizeDirectFallbackError(e)})",
+                                )
                                 offlineFailure = DirectAudioFastPathState.isOfflineNetworkError(e)
                                 transportFailure = DirectAudioFastPathState.isTransientNetworkError(e)
                                 null
@@ -2738,30 +2757,37 @@ class YouTube {
                             }
                         } else if (candidate != null) {
                             consecutiveTransportErrors = 0
-                            altRes = candidate
+                            if (altRes == null ||
+                                candidate.playabilityStatus.status == "OK" ||
+                                (candidate.playabilityStatus.status != "ERROR" && altRes.playabilityStatus.status == "ERROR")
+                            ) {
+                                altRes = candidate
+                            }
                             if (candidate.playabilityStatus.status == "OK") {
-                                val sample = firstDirectAudioUrl(candidate)
-                                if (sample != null) {
-                                    when (val probe = ytMusic.probeStreamUrl(sample)) {
-                                        StreamProbeResult.Reachable,
-                                        is StreamProbeResult.TransportError,
-                                        -> {
-                                            response = candidate.copy(playbackTracking = tempRes.playbackTracking)
-                                            break
-                                        }
-                                        is StreamProbeResult.Rejected -> {
-                                            Logger.w(
-                                                TAG,
-                                                "${client.clientName} direct URL unusable (HTTP ${probe.httpCode}) for $videoId",
-                                            )
-                                        }
-                                        StreamProbeResult.Cancelled -> break
-                                    }
+                                val resolved = resolveDirectOrDeciphered(candidate, client.clientName)
+                                if (resolved != null) {
+                                    response = resolved.copy(playbackTracking = tempRes.playbackTracking)
+                                    break
                                 } else {
                                     Logger.w(TAG, "${client.clientName} direct URL unusable for $videoId")
                                 }
+                            } else {
+                                Logger.w(
+                                    TAG,
+                                    "${client.clientName} direct fallback refused $videoId " +
+                                        "(${candidate.playabilityStatus.status}: ${candidate.playabilityStatus.reason.orEmpty()})",
+                                )
                             }
                         }
+                    }
+                    if (response == null &&
+                        hasLoginCookie &&
+                        (altRes ?: tempRes).playabilityStatus.status == "LOGIN_REQUIRED"
+                    ) {
+                        Logger.w(
+                            TAG,
+                            "Authenticated session could not unlock $videoId (LOGIN_REQUIRED); track restricted or YouTube Music login expired",
+                        )
                     }
                 }
             } else if (response == null && streams.isNotEmpty()) {
@@ -3728,4 +3754,39 @@ class YouTube {
         const val DEFAULT_VISITOR_DATA = "CgtsZG1ySnZiQWtSbyiMjuGSBg%3D%3D"
 
     }
+}
+
+internal fun buildDirectFallbackClients(
+    altClientTried: Boolean,
+    hasLoginCookie: Boolean,
+): List<Pair<YouTubeClient, Boolean>> =
+    buildList {
+        if (!altClientTried) add(ANDROID to false)
+        add(TVHTML5_SIMPLY to false)
+        if (hasLoginCookie) {
+            add(TVHTML5 to true)
+        }
+    }
+
+private val INNERTUBE_ERROR_STATUS_REGEX = Regex(""""status"\s*:\s*"([A-Z0-9_]+)"""")
+private val HTTP_CODE_REGEX = Regex("""invalid:\s*(\d{3})\b""")
+
+internal fun summarizeDirectFallbackError(error: Throwable): String {
+    if (error is ResponseException) {
+        val code = error.response.status.value
+        val apiStatus = INNERTUBE_ERROR_STATUS_REGEX.find(error.message.orEmpty())?.groupValues?.get(1)
+        return if (apiStatus != null) "HTTP $code $apiStatus" else "HTTP $code"
+    }
+    val rawMessage = error.message.orEmpty()
+    val httpCode = HTTP_CODE_REGEX.find(rawMessage)?.groupValues?.get(1)
+    val apiStatus = INNERTUBE_ERROR_STATUS_REGEX.find(rawMessage)?.groupValues?.get(1)
+    if (httpCode != null) {
+        return if (apiStatus != null) "HTTP $httpCode $apiStatus" else "HTTP $httpCode"
+    }
+    return rawMessage
+        .lineSequence()
+        .firstOrNull { it.isNotBlank() }
+        ?.trim()
+        ?.take(160)
+        ?: error::class.simpleName.orEmpty()
 }

@@ -342,6 +342,19 @@ class Ytmusic {
     fun probeStreamUrl(url: String): com.maxrave.kotlinytmusicscraper.extractor.StreamProbeResult =
         extractor.probeStreamUrl(url)
 
+    suspend fun currentSignatureTimestamp(): Int? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            extractor.currentSignatureTimestamp()
+        }
+
+    suspend fun decodeSignatureCiphers(
+        signatures: List<String>,
+        throttlingParameters: List<String>,
+    ): com.maxrave.kotlinytmusicscraper.extractor.DecodedCipherBatch? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            extractor.decodeSignatureCiphers(signatures, throttlingParameters)
+        }
+
     fun getLiveHlsUrl(videoId: String): String? = extractor.liveHlsUrl(videoId)
 
     fun mergeAudioVideoDownload(filePath: String): DownloadProgress = extractor.mergeAudioVideoDownload(filePath)

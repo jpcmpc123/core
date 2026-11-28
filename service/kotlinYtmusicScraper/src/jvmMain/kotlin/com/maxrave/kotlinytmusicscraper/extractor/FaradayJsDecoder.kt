@@ -147,6 +147,25 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
     /** Pay the engine's one-time setup ahead of the first decode; see [FaradayCipherEngine.warmUp]. */
     fun warmUp() = runBlocking { engine().warmUp() }
 
+    fun signatureTimestampOrNull(): Int? =
+        runCatching {
+            runBlocking { engine().playerInfo()?.signatureTimestamp }
+        }.getOrNull()
+
+    fun decodeBatchOrNull(
+        signatures: List<String>,
+        nParameters: List<String>,
+    ): DecodedCipherBatch? =
+        runCatching {
+            val wantedSignatures = signatures.distinct()
+            val wantedN = nParameters.distinct()
+            runBlocking {
+                val info = engine().playerInfo() ?: return@runBlocking null
+                val result = engine().decode(info.playerId, wantedSignatures, wantedN)
+                DecodedCipherBatch(result.signatures, result.nParameters)
+            }
+        }.getOrNull()
+
     private val bridgedLogger =
         InnerTubeLogger { event ->
             val message = event.message + event.details.entries.joinToString(prefix = " [", postfix = "]") { "${it.key}=${it.value}" }

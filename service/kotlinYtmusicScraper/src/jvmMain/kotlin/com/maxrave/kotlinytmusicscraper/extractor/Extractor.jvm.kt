@@ -44,6 +44,13 @@ actual class Extractor {
 
     actual fun probeStreamUrl(url: String): StreamProbeResult = com.maxrave.kotlinytmusicscraper.extractor.probeStreamUrl(url)
 
+    actual fun currentSignatureTimestamp(): Int? = faradayDecoder.signatureTimestampOrNull()
+
+    actual fun decodeSignatureCiphers(
+        signatures: List<String>,
+        throttlingParameters: List<String>,
+    ): DecodedCipherBatch? = faradayDecoder.decodeBatchOrNull(signatures, throttlingParameters)
+
     actual fun logIn(cookie: String?) {
         ServiceList.YouTube.tokens = cookie ?: ""
     }

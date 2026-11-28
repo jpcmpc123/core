@@ -1,7 +1,13 @@
 package com.maxrave.kotlinytmusicscraper.extractor
 
+import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
+
+data class DecodedCipherBatch(
+    val signatures: Map<String, String>,
+    val nParameters: Map<String, String>,
+)
 
 /**
  * The pieces of one format's `signatureCipher` — the obfuscated signature, the query parameter
@@ -53,4 +59,103 @@ internal fun SignatureCipherParts.assembleUrl(
         builder.parameters["n"] = decodedNParameter
     }
     return builder.toString()
+}
+
+internal fun applyDecodedCiphersToFormats(
+    formats: List<PlayerResponse.StreamingData.Format>,
+    decode: (signatures: List<String>, nParams: List<String>) -> DecodedCipherBatch?,
+): List<PlayerResponse.StreamingData.Format>? {
+    val parsedByIndex =
+        formats.mapIndexedNotNull { index, format ->
+            if (!format.isAudio || !format.url.isNullOrEmpty()) return@mapIndexedNotNull null
+            val cipher = format.signatureCipher?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+            val parts = parseSignatureCipher(cipher) ?: return@mapIndexedNotNull null
+            index to parts
+        }
+    if (parsedByIndex.isEmpty()) return null
+
+    val signatures = parsedByIndex.map { it.second.signature }.distinct()
+    val nParameters = parsedByIndex.mapNotNull { it.second.nParameter }.distinct()
+    val batch = decode(signatures, nParameters) ?: return null
+
+    val partsMap = parsedByIndex.toMap()
+    var solvedAny = false
+    val updated =
+        formats.mapIndexed { index, format ->
+            val parts = partsMap[index] ?: return@mapIndexed format
+            val solvedSig = batch.signatures[parts.signature] ?: return@mapIndexed format
+            val solvedN =
+                if (parts.nParameter != null) {
+                    batch.nParameters[parts.nParameter] ?: return@mapIndexed format
+                } else {
+                    null
+                }
+            val assembled = parts.assembleUrl(solvedSig, solvedN)
+            solvedAny = true
+            format.copy(
+                url = assembled,
+                contentLength = contentLengthOf(assembled) ?: format.contentLength,
+            )
+        }
+    return updated.takeIf { solvedAny }
+}
+
+internal fun decodeFormatWithBatch(
+    format: PlayerResponse.StreamingData.Format,
+    parsedByKey: Map<String, SignatureCipherParts>,
+    batch: DecodedCipherBatch,
+): PlayerResponse.StreamingData.Format? {
+    if (!format.isAudio || !format.url.isNullOrEmpty()) return null
+    val cipher = format.signatureCipher ?: return null
+    val parts = parsedByKey[cipher] ?: return null
+    val solvedSig = batch.signatures[parts.signature] ?: return null
+    val solvedN =
+        if (parts.nParameter != null) {
+            batch.nParameters[parts.nParameter] ?: return null
+        } else {
+            null
+        }
+    val assembled = parts.assembleUrl(solvedSig, solvedN)
+    return format.copy(
+        url = assembled,
+        contentLength = contentLengthOf(assembled) ?: format.contentLength,
+    )
+}
+
+internal inline fun applyDecodedCiphersToPlayerResponse(
+    response: PlayerResponse,
+    decode: (signatures: List<String>, nParams: List<String>) -> DecodedCipherBatch?,
+): PlayerResponse? {
+    if (response.playabilityStatus.status != "OK") return null
+    val streamingData = response.streamingData ?: return null
+    val allFormats = streamingData.adaptiveFormats + streamingData.formats.orEmpty()
+    val parsedByKey =
+        allFormats.mapNotNull { format ->
+            if (!format.isAudio || !format.url.isNullOrEmpty()) return@mapNotNull null
+            val cipher = format.signatureCipher?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            parseSignatureCipher(cipher)?.let { cipher to it }
+        }.toMap()
+    if (parsedByKey.isEmpty()) return null
+
+    val signatures = parsedByKey.values.map { it.signature }.distinct()
+    val nParameters = parsedByKey.values.mapNotNull { it.nParameter }.distinct()
+    val batch = decode(signatures, nParameters) ?: return null
+
+    var solvedAny = false
+    val updatedAdaptive =
+        streamingData.adaptiveFormats.map { format ->
+            decodeFormatWithBatch(format, parsedByKey, batch)?.also { solvedAny = true } ?: format
+        }
+    val updatedFormats =
+        streamingData.formats?.map { format ->
+            decodeFormatWithBatch(format, parsedByKey, batch)?.also { solvedAny = true } ?: format
+        }
+    if (!solvedAny) return null
+    return response.copy(
+        streamingData =
+            streamingData.copy(
+                adaptiveFormats = updatedAdaptive,
+                formats = updatedFormats,
+            ),
+    )
 }

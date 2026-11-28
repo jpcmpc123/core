@@ -46,6 +46,13 @@ actual class Extractor {
 
     actual fun probeStreamUrl(url: String): StreamProbeResult = StreamProbeResult.Reachable
 
+    actual fun currentSignatureTimestamp(): Int? = null
+
+    actual fun decodeSignatureCiphers(
+        signatures: List<String>,
+        throttlingParameters: List<String>,
+    ): DecodedCipherBatch? = null
+
     actual fun mergeAudioVideoDownload(filePath: String): DownloadProgress = DownloadProgress.failed("Not supported on iOS")
 
     actual fun saveAudioWithThumbnail(

@@ -46,7 +46,7 @@ data class YouTubeClient(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
         private const val USER_AGENT_ANDROID =
             "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip"
-        private const val USER_AGENT_IOS = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+        private const val USER_AGENT_IOS = "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_6_0 like Mac OS X;)"
         private const val USER_AGENT_MWEB =
             "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)"
 
@@ -168,13 +168,13 @@ data class YouTubeClient(
         val IOS =
             YouTubeClient(
                 clientName = "IOS",
-                clientVersion = "19.45.4",
+                clientVersion = "21.26.4",
                 deviceMake = "Apple",
                 deviceModel = "iPhone16,2",
                 userAgent = USER_AGENT_IOS,
                 api_key = "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
                 osName = "iPhone",
-                osVersion = "17.5.1.21F90",
+                osVersion = "18.6.22G90",
                 timeZone = "UTC",
                 utcOffsetMinutes = 0,
                 xClientName = 5,
