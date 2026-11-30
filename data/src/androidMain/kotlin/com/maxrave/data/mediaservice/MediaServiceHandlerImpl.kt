@@ -252,9 +252,11 @@ internal class MediaServiceHandlerImpl(
             }
 
             override fun onAvailable(network: Network) {
-                val switchedNetwork = lastConnectedNetwork != null && lastConnectedNetwork != network
+                val previousNetwork = lastConnectedNetwork
+                val switchedNetwork = previousNetwork != null && previousNetwork != network
                 lastConnectedNetwork = network
                 if (!networkWasLost && !switchedNetwork) return
+                val wasLost = networkWasLost
                 networkWasLost = false
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 val isValidated =
@@ -267,6 +269,10 @@ internal class MediaServiceHandlerImpl(
                     val shouldResume = resumeWhenNetworkReturns
                     resumeWhenNetworkReturns = false
                     val mediaIdAtReconnect = player.currentMediaItem?.mediaId
+                    Logger.i(
+                        "Stream",
+                        "Invalidating stored format URLs (reason=${if (switchedNetwork) "network_switched:$previousNetwork->$network" else "network_restored:wasLost=$wasLost"})",
+                    )
                     streamRepository.invalidateAllFormats()
                     if (isValidated) {
                         pendingNetworkRestoredEmit = false
@@ -1251,9 +1257,21 @@ internal class MediaServiceHandlerImpl(
     }
 
     private fun updateNextPreviousTrackAvailability() {
+        val currentQueue = queueData.value
+        val trackIds = currentQueue.data.listTracks.map { it.videoId }
+        val nextAvailable =
+            computeNextTrackAvailable(
+                hasPlayerNextMediaItem = player.hasNextMediaItem(),
+                previousNextAvailable = _controlState.value.isNextAvailable,
+                queueState = currentQueue.queueState,
+                repeatMode = player.repeatMode,
+                currentMediaId = player.currentMediaItem?.mediaId,
+                trackIds = trackIds,
+                playerMediaItemCount = player.mediaItemCount,
+            )
         _controlState.value =
             _controlState.value.copy(
-                isNextAvailable = player.hasNextMediaItem(),
+                isNextAvailable = nextAvailable,
                 // On the first track of the queue Previous restarts it, so the button stays usable there,
                 // except under Repeat All in a radio or a mix, where it would wrap round to the end of a
                 // queue that keeps loading more.
@@ -1262,7 +1280,7 @@ internal class MediaServiceHandlerImpl(
                         !(
                             player.repeatMode == PlayerConstants.REPEAT_MODE_ALL &&
                                 currentOrderIndex() == 0 &&
-                                queueData.value.data.playlistId?.isEndlessQueueId() == true
+                                currentQueue.data.playlistId?.isEndlessQueueId() == true
                         ),
             )
     }

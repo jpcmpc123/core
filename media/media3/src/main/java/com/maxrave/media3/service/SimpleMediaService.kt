@@ -125,7 +125,9 @@ internal class SimpleMediaService :
         flags: Int,
         startId: Int,
     ): Int {
-        Logger.w("Service", "Simple Media Service Received Action: ${intent?.action}")
+        intent?.action?.let { action ->
+            Logger.d("Service", "Simple Media Service Received Action: $action")
+        }
         return super.onStartCommand(intent, flags, startId)
     }
 

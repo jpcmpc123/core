@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
@@ -49,7 +50,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.math.abs
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.ExperimentalTime
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -66,6 +70,7 @@ internal class StreamRepositoryImpl(
     private val tidalMutex = Mutex()
     private var tidalCooldownEnd: TimeMark? = null
     private var tidalConsecutive429s: Int = 0
+    private var tidalStateHydrated: Boolean = false
 
     private val lastUnrecoverableErrors = MutableStateFlow<Map<String, String>>(emptyMap())
 
@@ -1055,11 +1060,28 @@ internal class StreamRepositoryImpl(
         }
     }
 
+    @OptIn(ExperimentalTime::class)
+    private suspend fun ensureTidalCooldownHydrated() {
+        if (tidalStateHydrated) return
+        tidalStateHydrated = true
+        val manager = activeDataStoreManager ?: return
+        val raw = runCatching { manager.getString(TIDAL_429_STATE_KEY).firstOrNull() }.getOrNull()
+        val parsed = parseTidal429State(raw, Clock.System.now().toEpochMilliseconds())
+        if (parsed != null) {
+            val (remainingMs, streak) = parsed
+            tidalConsecutive429s = streak
+            tidalCooldownEnd = TimeSource.Monotonic.markNow() + remainingMs.milliseconds
+        } else if (!raw.isNullOrBlank()) {
+            runCatching { manager.putString(TIDAL_429_STATE_KEY, "") }
+        }
+    }
+
     /**
      * The Tidal BPM/key lookup for AutoMix, run in the background after a resolve:
      * searches Tidal and patches the stored format row once the answer arrives. A miss
      * or a failure just leaves the fields empty, exactly like a failed inline search did.
      */
+    @OptIn(ExperimentalTime::class)
     private fun fetchTidalMetadataAsync(
         videoId: String,
         title: String,
@@ -1068,6 +1090,7 @@ internal class StreamRepositoryImpl(
     ) {
         backgroundScope.launch {
             tidalMutex.withLock {
+                ensureTidalCooldownHydrated()
                 if (tidalCooldownEnd?.hasPassedNow() == false) {
                     Logger.d("Stream", "Tidal metadata skipped for $videoId: rate-limit cooldown")
                     return@withLock
@@ -1090,7 +1113,11 @@ internal class StreamRepositoryImpl(
                 youTube
                     .searchTidalMetadata(q, durationSecond)
                     .onSuccess { metadata ->
-                        tidalConsecutive429s = 0
+                        if (tidalConsecutive429s > 0 || tidalCooldownEnd != null) {
+                            tidalConsecutive429s = 0
+                            tidalCooldownEnd = null
+                            runCatching { activeDataStoreManager?.putString(TIDAL_429_STATE_KEY, "") }
+                        }
                         Logger.d("Stream", "Tidal metadata: $metadata")
                         formatDbMutex.withLock {
                             localDataSource.updateNewFormatTidalMetadata(
@@ -1122,6 +1149,13 @@ internal class StreamRepositoryImpl(
                             tidalConsecutive429s++
                             val cooldownSec = computeTidal429CooldownSeconds(tidalConsecutive429s)
                             tidalCooldownEnd = TimeSource.Monotonic.markNow() + cooldownSec.seconds
+                            val untilEpochMs = Clock.System.now().toEpochMilliseconds() + cooldownSec * 1000L
+                            runCatching {
+                                activeDataStoreManager?.putString(
+                                    TIDAL_429_STATE_KEY,
+                                    formatTidal429State(untilEpochMs, tidalConsecutive429s),
+                                )
+                            }
                             Logger.w(
                                 "Stream",
                                 "Tidal rate-limited (429): pausing metadata lookups for ${cooldownSec}s (streak=$tidalConsecutive429s)",
@@ -1141,8 +1175,28 @@ internal class StreamRepositoryImpl(
 
     private companion object {
         const val TIDAL_COOLDOWN_SECONDS = 120
+        const val TIDAL_429_STATE_KEY = "tidal_429_state"
     }
 }
+
+internal fun parseTidal429State(
+    raw: String?,
+    nowEpochMs: Long,
+): Pair<Long, Int>? {
+    if (raw.isNullOrBlank()) return null
+    val parts = raw.split(':')
+    if (parts.size != 2) return null
+    val untilMs = parts[0].toLongOrNull() ?: return null
+    val streak = parts[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+    val remainingMs = untilMs - nowEpochMs
+    if (remainingMs <= 0L) return null
+    return remainingMs to streak
+}
+
+internal fun formatTidal429State(
+    untilEpochMs: Long,
+    streak: Int,
+): String = "$untilEpochMs:$streak"
 
 internal fun computeTidal429CooldownSeconds(consecutive429s: Int): Int =
     when {

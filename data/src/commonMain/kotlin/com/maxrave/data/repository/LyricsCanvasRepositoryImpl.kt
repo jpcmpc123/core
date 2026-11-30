@@ -335,7 +335,10 @@ internal class LyricsCanvasRepositoryImpl(
                     albumName?.let { name ->
                         simpMusicLyrics
                             .searchAMAlbum("$name $artist".cleanForSearch(), limit = AM_SEARCH_LIMIT)
-                            .onFailure { Logger.e(AM_ARTWORK_TAG, "album search failed: ${it.message}") }
+                            .onFailure {
+                                if (it is CancellationException) throw it
+                                Logger.e(AM_ARTWORK_TAG, "album search failed: ${it.message}")
+                            }
                             .getOrNull()
                             ?.pickAlbumMatch(name, artist)
                     }
@@ -347,7 +350,10 @@ internal class LyricsCanvasRepositoryImpl(
                 val album =
                     byAlbum ?: simpMusicLyrics
                         .searchAMSongsWithAlbums("${song.title} $artist".cleanForSearch(), limit = AM_SEARCH_LIMIT)
-                        .onFailure { Logger.e(AM_ARTWORK_TAG, "song search failed: ${it.message}") }
+                        .onFailure {
+                            if (it is CancellationException) throw it
+                            Logger.e(AM_ARTWORK_TAG, "song search failed: ${it.message}")
+                        }
                         .getOrNull()
                         ?.pickSongMatch(
                             title = song.title,

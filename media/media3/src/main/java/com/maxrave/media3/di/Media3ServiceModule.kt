@@ -383,7 +383,11 @@ private fun provideResolvingDataSourceFactory(
             withTimeoutOrNull(STREAM_RESOLVE_TIMEOUT_MS) {
                 if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
                     val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                    (streamRepository.getNewFormat(mediaId).lastOrNull() ?: streamRepository.getNewFormat(id).lastOrNull())?.let {
+                    val storedVideoFormat =
+                        streamRepository.getNewFormat(mediaId).lastOrNull()
+                            ?: streamRepository.getNewFormat(id).lastOrNull()
+                    var videoResolveReason = "missing_format"
+                    storedVideoFormat?.let {
                         val videoUrl = it.videoUrl
                         // Stored URLs are trusted until shortly before they expire instead of
                         // being probed with a HEAD on every chunk: they only die early when
@@ -399,7 +403,9 @@ private fun provideResolvingDataSourceFactory(
                             resolved = true
                             return@withTimeoutOrNull
                         }
+                        videoResolveReason = if (videoUrl == null) "null_video_url" else "expired_or_invalidated"
                     }
+                    Logger.i("Stream", "Resolving video stream for $id (reason=$videoResolveReason, pos=${dataSpec.position})")
                     streamRepository
                         .getStream(
                             dataStoreManager,
@@ -414,7 +420,9 @@ private fun provideResolvingDataSourceFactory(
                             resolved = true
                         }
                 } else {
-                    streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
+                    val storedAudioFormat = streamRepository.getNewFormat(mediaId).lastOrNull()
+                    var audioResolveReason = "missing_format"
+                    storedAudioFormat?.let {
                         val audioUrl = it.audioUrl
                         // See the video branch above: no HEAD probe on stored URLs — trust
                         // the stored expiry (with margin), invalidate on network switches,
@@ -426,7 +434,9 @@ private fun provideResolvingDataSourceFactory(
                             resolved = true
                             return@withTimeoutOrNull
                         }
+                        audioResolveReason = if (audioUrl == null) "null_audio_url" else "expired_or_invalidated"
                     }
+                    Logger.i("Stream", "Resolving audio stream for $mediaId (reason=$audioResolveReason, pos=${dataSpec.position})")
                     streamRepository
                         .getStream(
                             dataStoreManager,
