@@ -237,8 +237,9 @@ internal class HomeRepositoryImpl(
                                 }
                             }
                         }
-                        val nativeQuickPicks =
+                        val rawNativeQuickPicks =
                             list.firstOrNull { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
+                        val nativeQuickPicks = rawNativeQuickPicks?.let { sanitizeNativeQuickPicksShelf(it) }
                         val quickPicksSource: String
                         val prioritized: List<HomeItem>
                         if (nativeQuickPicks != null) {
@@ -281,32 +282,24 @@ internal class HomeRepositoryImpl(
 
     private suspend fun fetchSupermixTracks(playlistId: String): List<Content> =
         withTimeoutOrNull(QUICK_PICKS_SUPERMIX_TIMEOUT_MS) {
-            youTube
-                .next(WatchEndpoint(playlistId = playlistId))
-                .getOrNull()
-                ?.items
-                ?.asSequence()
-                ?.filter { it.id.isNotBlank() && !it.isLive }
-                ?.distinctBy { it.id }
-                ?.take(MAX_QUICK_PICKS_ITEMS * 2)
-                ?.map { it.toHomeContent() }
-                ?.toList()
-                .orEmpty()
+            val rawItems =
+                youTube
+                    .next(WatchEndpoint(playlistId = playlistId))
+                    .getOrNull()
+                    ?.items
+                    .orEmpty()
+            normalizeQuickPicksQueueItems(rawItems, limit = MAX_QUICK_PICKS_ITEMS * 2)
         }.orEmpty()
 
     private suspend fun fetchQuickPicksRadio(seedVideoId: String): List<Content> =
         withTimeoutOrNull(QUICK_PICKS_RADIO_TIMEOUT_MS) {
-            youTube
-                .next(WatchEndpoint(videoId = seedVideoId))
-                .getOrNull()
-                ?.items
-                ?.asSequence()
-                ?.filter { it.id.isNotBlank() && !it.isLive }
-                ?.distinctBy { it.id }
-                ?.take(MAX_QUICK_PICKS_ITEMS)
-                ?.map { it.toHomeContent() }
-                ?.toList()
-                .orEmpty()
+            val rawItems =
+                youTube
+                    .next(WatchEndpoint(videoId = seedVideoId))
+                    .getOrNull()
+                    ?.items
+                    .orEmpty()
+            normalizeQuickPicksQueueItems(rawItems, limit = MAX_QUICK_PICKS_ITEMS)
         }.orEmpty()
 
     private suspend fun persistQuickPicksSnapshot(
@@ -363,7 +356,13 @@ internal class HomeRepositoryImpl(
                             dataContinue,
                             viewString,
                             songString,
-                        )
+                        ).mapNotNull { shelf ->
+                            if (!shelf.isSyntheticQuickPicks && shelf.isQuickPicksShelf()) {
+                                sanitizeNativeQuickPicksShelf(shelf)
+                            } else {
+                                shelf
+                            }
+                        }
                     val nativeQuickPicks =
                         list.firstOrNull { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
                     if (nativeQuickPicks != null) {

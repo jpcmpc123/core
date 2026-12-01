@@ -568,6 +568,12 @@ internal fun parseMixedContent(
                                     playlistId = null,
                                     browseId = null,
                                     views = null,
+                                    videoType =
+                                        multiRow.onTap
+                                            ?.watchEndpoint
+                                            ?.watchEndpointMusicSupportedConfigs
+                                            ?.watchEndpointMusicConfig
+                                            ?.musicVideoType,
                                 )
                             listContent.add(content)
                         } else {
@@ -658,6 +664,12 @@ internal fun parseMixedContent(
                                             playlistId = null,
                                             browseId = null,
                                             views = null,
+                                            videoType =
+                                                multiRow.onTap
+                                                    ?.watchEndpoint
+                                                    ?.watchEndpointMusicSupportedConfigs
+                                                    ?.watchEndpointMusicConfig
+                                                    ?.musicVideoType,
                                         ),
                                     )
                                 }
@@ -804,6 +816,7 @@ internal fun parseSongFlat(
             // count is now recognised by its shape rather than by "whatever the last run of
             // column 1 happens to be", which picked up the album name on rows laid out differently.
             views = if (columns.albumIndex != null) null else parseSongViews(data) ?: "",
+            videoType = data.musicVideoType,
             isLive = data.isLive,
         )
     } else {

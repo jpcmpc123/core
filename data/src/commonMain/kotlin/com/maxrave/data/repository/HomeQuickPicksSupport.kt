@@ -11,18 +11,21 @@ import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
 import com.maxrave.domain.data.type.RecentlyType
+import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.isLive
+import com.maxrave.kotlinytmusicscraper.models.SongItem
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-internal const val CACHED_QUICK_PICKS_KEY = "cached_quick_picks_v2"
+internal const val CACHED_QUICK_PICKS_KEY = "cached_quick_picks_v3"
 internal const val QUICK_PICKS_CACHE_TTL_MILLIS = 14L * 24 * 60 * 60 * 1000
 internal const val MIN_QUICK_PICKS_ITEMS = 4
 internal const val MAX_QUICK_PICKS_ITEMS = 20
 private const val MAX_MULTI_RADIO_SEEDS = 3
+private const val VIDEO_THUMBNAIL_ASPECT_THRESHOLD = 1.15f
 
 private val quickPicksCacheJson =
     Json {
@@ -44,6 +47,7 @@ internal data class CachedQuickPickTrack(
     val albumName: String? = null,
     val thumbnailUrl: String? = null,
     val isExplicit: Boolean = false,
+    val videoType: String? = null,
 )
 
 @Serializable
@@ -94,6 +98,7 @@ internal fun encodeQuickPicksSnapshot(
                     albumName = content.album?.name,
                     thumbnailUrl = content.thumbnails.lastOrNull()?.url,
                     isExplicit = content.isExplicit == true,
+                    videoType = MusicVideoType.normalize(content.videoType),
                 )
             }.toList()
     if (tracks.isEmpty()) return null
@@ -119,7 +124,6 @@ internal fun decodeQuickPicksSnapshot(
         .asSequence()
         .filter { it.videoId.isNotBlank() && it.title.isNotBlank() && !isLocalDeviceAudioId(it.videoId) }
         .distinctBy { it.videoId }
-        .take(MAX_QUICK_PICKS_ITEMS)
         .map { item ->
             Content(
                 album =
@@ -139,13 +143,157 @@ internal fun decodeQuickPicksSnapshot(
                 title = item.title,
                 videoId = item.videoId,
                 views = null,
+                videoType = MusicVideoType.normalize(item.videoType),
             )
-        }.toList()
+        }.filter { isPlayableQuickPickTrack(it) }
+        .take(MAX_QUICK_PICKS_ITEMS)
+        .toList()
 }
 
-private fun isPlayableQuickPickTrack(content: Content): Boolean {
+private fun hasRectangularVideoThumbnail(thumbnails: List<Thumbnail>): Boolean {
+    val sized =
+        thumbnails.lastOrNull { it.width > 0 && it.height > 0 }
+            ?: thumbnails.firstOrNull { it.width > 0 && it.height > 0 }
+            ?: return false
+    return sized.width.toFloat() / sized.height.toFloat() > VIDEO_THUMBNAIL_ASPECT_THRESHOLD
+}
+
+private fun isYouTubeVideoThumbnailUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val lower = url.lowercase()
+    return lower.contains("i.ytimg.com/vi/") ||
+        lower.contains("i9.ytimg.com/vi/") ||
+        lower.contains("img.youtube.com/vi/")
+}
+
+private fun looksLikeVideoViewCount(views: String?): Boolean {
+    val normalized = views?.trim()?.lowercase() ?: return false
+    if (normalized.isEmpty()) return false
+    return normalized.contains("view") ||
+        normalized.contains("visualiza") ||
+        normalized.contains("vista") ||
+        normalized.contains("aufruf") ||
+        normalized.contains("vue") ||
+        normalized.contains("просмотр") ||
+        normalized.contains("回視聴") ||
+        normalized.contains("조회수")
+}
+
+internal fun isPlayableQuickPickTrack(content: Content): Boolean {
     val videoId = content.videoId?.takeIf { it.isNotBlank() } ?: return false
-    return !content.isLive && !isLocalDeviceAudioId(videoId) && content.title.isNotBlank()
+    if (content.isLive || isLocalDeviceAudioId(videoId) || content.title.isBlank()) return false
+
+    // Explicitly reject any YouTube-classified video or podcast (OMV, UGC, PODCAST, etc.).
+    if (MusicVideoType.isVideoSong(content.videoType) || MusicVideoType.isPodcast(content.videoType)) {
+        return false
+    }
+
+    // Explicitly accept tracks YouTube classified as official audio (ATV).
+    if (MusicVideoType.isAudio(content.videoType)) {
+        return true
+    }
+
+    // When YouTube omitted musicVideoType, reject items with unmistakable video signals:
+    // 16:9 / 4:3 thumbnail aspect ratio, "views" label without an album, or raw ytimg video frame without an album.
+    if (hasRectangularVideoThumbnail(content.thumbnails)) return false
+    val hasAlbum = !content.album?.name.isNullOrBlank()
+    if (!hasAlbum && looksLikeVideoViewCount(content.views)) return false
+    val thumbUrl = content.thumbnails.lastOrNull()?.url
+    if (!hasAlbum && isYouTubeVideoThumbnailUrl(thumbUrl)) return false
+
+    return true
+}
+
+internal fun normalizeQuickPicksQueueItems(
+    items: List<SongItem>,
+    limit: Int,
+): List<Content> {
+    if (items.isEmpty() || limit <= 0) return emptyList()
+    val result = ArrayList<Content>(minOf(items.size, limit))
+    val seenIds = HashSet<String>()
+    for (item in items) {
+        if (result.size >= limit) break
+        if (item.id.isBlank() || item.isLive) continue
+        val audioCounterpart =
+            item.counterpart?.takeIf {
+                it.id.isNotBlank() && !it.isLive && MusicVideoType.isAudio(it.musicVideoType)
+            }
+        val resolved =
+            when {
+                MusicVideoType.isAudio(item.musicVideoType) -> item
+                audioCounterpart != null -> audioCounterpart
+                MusicVideoType.isVideoSong(item.musicVideoType) || MusicVideoType.isPodcast(item.musicVideoType) -> null
+                else -> item
+            } ?: continue
+        if (!seenIds.add(resolved.id)) continue
+        val mappedThumbnails =
+            resolved.thumbnails
+                ?.thumbnails
+                ?.mapNotNull { t ->
+                    t.url.takeIf { it.isNotBlank() }?.let { url ->
+                        Thumbnail(
+                            height = t.height ?: 0,
+                            url = url,
+                            width = t.width ?: 0,
+                        )
+                    }
+                }.orEmpty()
+                .ifEmpty {
+                    resolved.thumbnail
+                        .takeIf { it.isNotBlank() }
+                        ?.let { listOf(Thumbnail(height = 544, url = it, width = 544)) }
+                        .orEmpty()
+                }
+        val content =
+            Content(
+                album = resolved.album?.let { Album(id = it.id, name = it.name) },
+                artists = resolved.artists.map { Artist(id = it.id, name = it.name) },
+                description = null,
+                isExplicit = resolved.explicit,
+                playlistId = null,
+                browseId = null,
+                thumbnails = mappedThumbnails,
+                title = resolved.title,
+                videoId = resolved.id,
+                views = null,
+                durationSeconds = resolved.duration,
+                videoType = MusicVideoType.normalize(resolved.musicVideoType),
+                isLive = resolved.isLive,
+            )
+        if (isPlayableQuickPickTrack(content)) {
+            result.add(content)
+        }
+    }
+    return result
+}
+
+internal fun sanitizeNativeQuickPicksShelf(shelf: HomeItem): HomeItem? {
+    val audioTracks =
+        shelf.contents
+            .asSequence()
+            .filterNotNull()
+            .filter { isPlayableQuickPickTrack(it) }
+            .distinctBy { it.videoId }
+            .toList()
+    if (audioTracks.size < MIN_QUICK_PICKS_ITEMS) return null
+    val updatedPlayAll =
+        shelf.playAllEndpoint?.let { endpoint ->
+            val endpointVideoId = endpoint.videoId
+            if (!endpointVideoId.isNullOrBlank() && audioTracks.none { it.videoId == endpointVideoId }) {
+                val firstAudioId = audioTracks.firstOrNull()?.videoId
+                if (!firstAudioId.isNullOrBlank()) {
+                    YouTubeWatchEndpoint(videoId = firstAudioId, playlistId = "RDAMVM$firstAudioId")
+                } else {
+                    null
+                }
+            } else {
+                endpoint
+            }
+        }
+    return shelf.copy(
+        contents = audioTracks,
+        playAllEndpoint = updatedPlayAll,
+    )
 }
 
 private fun Content.extractWatchPlaylistId(): String? =
@@ -182,15 +330,35 @@ internal fun findSupermixPlaylistId(shelves: List<HomeItem>): String? {
     return null
 }
 
-private fun isEditorialOrGenericHomeShelf(title: String): Boolean =
-    title.contains("all-time essentials", ignoreCase = true) ||
-        title.contains("essentials", ignoreCase = true) ||
+private fun isVideoOrPodcastHomeShelf(title: String): Boolean =
+    title.contains("music video", ignoreCase = true) ||
+        title.contains("videoclipe", ignoreCase = true) ||
+        title.contains("video clip", ignoreCase = true) ||
+        title.contains("videos for you", ignoreCase = true) ||
+        title.contains("vídeos para você", ignoreCase = true) ||
+        title.contains("vídeos musicais", ignoreCase = true) ||
+        title.contains("videos musicales", ignoreCase = true) ||
+        title.contains("vídeos recomendados", ignoreCase = true) ||
+        title.contains("videos recomendados", ignoreCase = true) ||
+        title.contains("musikvideo", ignoreCase = true) ||
+        title.contains("live performance", ignoreCase = true) ||
+        title.contains("apresentações ao vivo", ignoreCase = true) ||
+        title.contains("shows ao vivo", ignoreCase = true) ||
         title.contains("shorts", ignoreCase = true) ||
+        title.contains("podcast", ignoreCase = true) ||
+        title.contains("episodes", ignoreCase = true) ||
+        title.contains("episódios", ignoreCase = true) ||
+        title.contains("shows for you", ignoreCase = true) ||
+        title.contains("programas para você", ignoreCase = true)
+
+private fun isEditorialOrGenericHomeShelf(title: String): Boolean =
+    isVideoOrPodcastHomeShelf(title) ||
+        title.contains("all-time essentials", ignoreCase = true) ||
+        title.contains("essentials", ignoreCase = true) ||
         title.contains("new releases", ignoreCase = true) ||
         title.contains("lançamentos", ignoreCase = true) ||
         title.contains("from the community", ignoreCase = true) ||
         title.contains("da comunidade", ignoreCase = true) ||
-        title.contains("live performances", ignoreCase = true) ||
         title.contains("charts", ignoreCase = true) ||
         title.contains("paradas", ignoreCase = true)
 
@@ -250,7 +418,7 @@ internal fun extractPlayableHomeSongs(
     val seen = HashSet<String>()
     val result = ArrayList<Content>(limit)
     for (shelf in shelves) {
-        if (shelf.isSyntheticQuickPicks) continue
+        if (shelf.isSyntheticQuickPicks || isVideoOrPodcastHomeShelf(shelf.title)) continue
         for (item in shelf.contents) {
             if (item == null || !isPlayableQuickPickTrack(item)) continue
             val videoId = item.videoId ?: continue
@@ -349,7 +517,7 @@ internal fun pickDiverseRadioSeeds(
         seeds.add(id)
     }
     if (seeds.size < maxSeeds) {
-        for (item in fallbackPool.rotateFrom(rotationIndex)) {
+        for (item in fallbackPool.filter { isPlayableQuickPickTrack(it) }.rotateFrom(rotationIndex)) {
             if (seeds.size >= maxSeeds) break
             val id = item.videoId?.takeIf { it.isNotBlank() && !isLocalDeviceAudioId(it) } ?: continue
             if (id !in seeds) seeds.add(id)
@@ -367,24 +535,26 @@ internal fun songEntityToQuickPickContent(entity: SongEntity): Content? {
         names.mapIndexedNotNull { idx, name ->
             name.takeIf { it.isNotBlank() }?.let { Artist(id = ids.getOrNull(idx), name = it) }
         }
-    return Content(
-        album = entity.albumName?.takeIf { it.isNotBlank() }?.let { Album(id = entity.albumId.orEmpty(), name = it) },
-        artists = artists,
-        description = null,
-        isExplicit = entity.isExplicit,
-        playlistId = null,
-        browseId = null,
-        thumbnails =
-            entity.thumbnails
-                ?.takeIf { it.isNotBlank() }
-                ?.let { listOf(Thumbnail(544, it, 544)) }
-                ?: emptyList(),
-        title = entity.title,
-        videoId = videoId,
-        views = null,
-        durationSeconds = entity.durationSeconds.takeIf { it > 0 },
-        videoType = entity.videoType.takeIf { it.isNotBlank() },
-    )
+    val content =
+        Content(
+            album = entity.albumName?.takeIf { it.isNotBlank() }?.let { Album(id = entity.albumId.orEmpty(), name = it) },
+            artists = artists,
+            description = null,
+            isExplicit = entity.isExplicit,
+            playlistId = null,
+            browseId = null,
+            thumbnails =
+                entity.thumbnails
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { listOf(Thumbnail(544, it, 544)) }
+                    ?: emptyList(),
+            title = entity.title,
+            videoId = videoId,
+            views = null,
+            durationSeconds = entity.durationSeconds.takeIf { it > 0 },
+            videoType = MusicVideoType.normalize(entity.videoType),
+        )
+    return content.takeIf { isPlayableQuickPickTrack(it) }
 }
 
 internal fun collectLocalFallbackSongs(
@@ -415,9 +585,13 @@ internal fun buildSyntheticQuickPicksShelf(
     tracks: List<Content>,
     seedVideoId: String?,
 ): HomeItem {
-    val resolvedSeed = seedVideoId ?: tracks.firstOrNull()?.videoId
+    val cleanTracks = tracks.filter { isPlayableQuickPickTrack(it) }.distinctBy { it.videoId }
+    val resolvedSeed =
+        seedVideoId
+            ?.takeIf { id -> cleanTracks.any { it.videoId == id } }
+            ?: cleanTracks.firstOrNull()?.videoId
     return HomeItem(
-        contents = tracks,
+        contents = cleanTracks,
         title = "Quick picks",
         subtitle = "Start radio from a song",
         itemsPerColumn = 4,
@@ -530,7 +704,7 @@ internal suspend fun resolveFallbackQuickPicks(
         }
     }
 
-    // Layer 4C: Blend personalized Home shelves (or all Home songs if only generic shelves exist)
+    // Layer 4C: Blend personalized Home shelves (or all Home audio songs if only generic shelves exist)
     val homeBlendBuckets =
         buildList {
             if (partialRadio.isNotEmpty()) add(partialRadio)
@@ -555,7 +729,7 @@ internal suspend fun resolveFallbackQuickPicks(
     }
 
     // Layer 4D: Cached snapshot for the current account
-    val cached = loadCached()
+    val cached = loadCached().filter { isPlayableQuickPickTrack(it) }
     if (cached.isNotEmpty()) {
         val local = getLocalSongs()
         val withCache =
@@ -565,13 +739,15 @@ internal suspend fun resolveFallbackQuickPicks(
                 rotationIndex = 0,
                 limit = MAX_QUICK_PICKS_ITEMS,
             )
-        return QuickPicksFallbackResult(
-            shelf = buildSyntheticQuickPicksShelf(withCache, seedVideoId = withCache.firstOrNull()?.videoId),
-            sourceTag = "cached_fallback:${withCache.size}",
-        )
+        if (withCache.isNotEmpty()) {
+            return QuickPicksFallbackResult(
+                shelf = buildSyntheticQuickPicksShelf(withCache, seedVideoId = withCache.firstOrNull()?.videoId),
+                sourceTag = "cached_fallback:${withCache.size}",
+            )
+        }
     }
 
-    // Layer 4E: Room local listening history / most played / liked songs
+    // Layer 4E: Room local listening history / most played / liked audio songs
     val local = getLocalSongs()
     val localCombined =
         interleaveWithArtistDiversity(
@@ -594,7 +770,15 @@ internal fun finalizeHomeShelvesWithQuickPicks(
     shelves: List<HomeItem>,
     fallbackShelf: HomeItem?,
 ): List<HomeItem> {
-    val cleaned = shelves.normalizeQuickPicksShelves()
+    val sanitizedShelves =
+        shelves.mapNotNull { shelf ->
+            if (!shelf.isSyntheticQuickPicks && shelf.isQuickPicksShelf()) {
+                sanitizeNativeQuickPicksShelf(shelf)
+            } else {
+                shelf
+            }
+        }
+    val cleaned = sanitizedShelves.normalizeQuickPicksShelves()
     val hasNativeQuickPicks = cleaned.any { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
     val withFallback =
         if (!hasNativeQuickPicks && fallbackShelf != null && fallbackShelf.isQuickPicksShelf()) {

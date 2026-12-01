@@ -8,12 +8,19 @@ import com.maxrave.domain.data.model.home.isQuickPicksShelf
 import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
-import com.maxrave.domain.data.type.RecentlyType
+import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_ATV
+import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_OMV
+import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_UGC
+import com.maxrave.kotlinytmusicscraper.models.Artist as ScraperArtist
+import com.maxrave.kotlinytmusicscraper.models.SongItem
+import com.maxrave.kotlinytmusicscraper.models.Thumbnail as ScraperThumbnail
+import com.maxrave.kotlinytmusicscraper.models.Thumbnails as ScraperThumbnails
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class HomeQuickPicksFallbackTest {
@@ -22,6 +29,9 @@ class HomeQuickPicksFallbackTest {
         artistName: String = "Artist $id",
         title: String = "Track $id",
         isLive: Boolean = false,
+        videoType: String? = MUSIC_VIDEO_TYPE_ATV,
+        views: String? = null,
+        thumbnails: List<Thumbnail> = listOf(Thumbnail(544, "https://lh3.googleusercontent.com/$id=w544-h544", 544)),
     ) = Content(
         album = null,
         artists = listOf(Artist(id = "art_$artistName", name = artistName)),
@@ -29,11 +39,32 @@ class HomeQuickPicksFallbackTest {
         isExplicit = false,
         playlistId = null,
         browseId = null,
-        thumbnails = listOf(Thumbnail(544, "https://example.com/$id.jpg", 544)),
+        thumbnails = thumbnails,
         title = title,
         videoId = id,
-        views = null,
+        views = views,
+        videoType = videoType,
         isLive = isLive,
+    )
+
+    private fun scraperSong(
+        id: String,
+        title: String = "Track $id",
+        artist: String = "Artist $id",
+        musicVideoType: String? = MUSIC_VIDEO_TYPE_ATV,
+        counterpart: SongItem? = null,
+        width: Int = 544,
+        height: Int = 544,
+        thumbUrl: String = "https://lh3.googleusercontent.com/$id=w$width-h$height",
+    ) = SongItem(
+        id = id,
+        title = title,
+        artists = listOf(ScraperArtist(name = artist, id = "art_$artist")),
+        duration = 180,
+        thumbnail = thumbUrl,
+        thumbnails = ScraperThumbnails(listOf(ScraperThumbnail(url = thumbUrl, width = width, height = height))),
+        musicVideoType = musicVideoType,
+        counterpart = counterpart,
     )
 
     private fun playlistShelf(title: String = "Song mixes") =
@@ -80,6 +111,8 @@ class HomeQuickPicksFallbackTest {
     private fun songEntity(
         id: String,
         title: String = "Local $id",
+        videoType: String = MUSIC_VIDEO_TYPE_ATV,
+        thumbnail: String = "https://lh3.googleusercontent.com/$id=w544-h544",
     ) = SongEntity(
         videoId = id,
         albumId = null,
@@ -91,9 +124,9 @@ class HomeQuickPicksFallbackTest {
         isAvailable = true,
         isExplicit = false,
         likeStatus = "LIKE",
-        thumbnails = "https://example.com/$id.jpg",
+        thumbnails = thumbnail,
         title = title,
-        videoType = "MUSIC_VIDEO_TYPE_ATV",
+        videoType = videoType,
         category = null,
         resultType = null,
         liked = true,
@@ -249,6 +282,7 @@ class HomeQuickPicksFallbackTest {
                             song("c2", artistName = "Cache B"),
                             song("c3", artistName = "Cache C"),
                             song("c4", artistName = "Cache D"),
+                            song("vid_omv", artistName = "Video Channel", videoType = MUSIC_VIDEO_TYPE_OMV),
                         ),
                     title = "Quick picks",
                 )
@@ -276,11 +310,14 @@ class HomeQuickPicksFallbackTest {
         }
 
     @Test
-    fun `fallback E uses Room local history and filters out local device audio ids`() =
+    fun `fallback E uses Room local history and filters out local device audio ids and video entities`() =
         runBlocking {
             val localEntities =
                 listOf(
                     songEntity("${LOCAL_DEVICE_AUDIO_PREFIX}1001", title = "Local MP3"),
+                    songEntity("omv_local", title = "Teto - Paypal", videoType = MUSIC_VIDEO_TYPE_OMV),
+                    songEntity("ugc_local", title = "Fan Video", videoType = MUSIC_VIDEO_TYPE_UGC),
+                    songEntity("ytimg_legacy", title = "Legacy Video", videoType = "", thumbnail = "https://i.ytimg.com/vi/abc/hqdefault.jpg"),
                     songEntity("yt1"),
                     songEntity("yt2"),
                     songEntity("yt3"),
@@ -302,6 +339,156 @@ class HomeQuickPicksFallbackTest {
             assertEquals("local_fallback:4", result.sourceTag)
             assertEquals(listOf("yt1", "yt2", "yt3", "yt4"), result.shelf?.contents?.mapNotNull { it?.videoId })
         }
+
+    @Test
+    fun `normalizeQuickPicksQueueItems swaps OMV for audio counterpart and drops videos without audio counterpart`() {
+        val paypalAudio = scraperSong(id = "paypal_atv", title = "Paypal", artist = "Teto", musicVideoType = MUSIC_VIDEO_TYPE_ATV)
+        val paypalVideo =
+            scraperSong(
+                id = "ti0i3AWqOYQ",
+                title = "Teto - Paypal",
+                artist = "30PRAUM",
+                musicVideoType = MUSIC_VIDEO_TYPE_OMV,
+                counterpart = paypalAudio,
+                width = 1280,
+                height = 720,
+                thumbUrl = "https://i.ytimg.com/vi/ti0i3AWqOYQ/maxresdefault.jpg",
+            )
+        val ugcOnly =
+            scraperSong(
+                id = "ugc_only",
+                title = "Live Clip (Official Video)",
+                artist = "Channel X",
+                musicVideoType = MUSIC_VIDEO_TYPE_UGC,
+                counterpart = null,
+                width = 1280,
+                height = 720,
+            )
+        val omvWithoutCounterpart =
+            scraperSong(
+                id = "omv_only",
+                title = "Music Video Only",
+                artist = "Channel Y",
+                musicVideoType = MUSIC_VIDEO_TYPE_OMV,
+                counterpart = null,
+            )
+        val untyped16x9 =
+            scraperSong(
+                id = "untyped_16_9",
+                title = "Untyped Video",
+                artist = "Channel Z",
+                musicVideoType = null,
+                width = 400,
+                height = 225,
+                thumbUrl = "https://i.ytimg.com/vi/untyped_16_9/hqdefault.jpg",
+            )
+        val pureAudio = scraperSong(id = "atv_1", title = "Pedro Pedreiro", artist = "Quarteto Em Cy", musicVideoType = MUSIC_VIDEO_TYPE_ATV)
+
+        val normalized =
+            normalizeQuickPicksQueueItems(
+                items = listOf(pureAudio, paypalVideo, ugcOnly, omvWithoutCounterpart, untyped16x9),
+                limit = 20,
+            )
+
+        assertEquals(listOf("atv_1", "paypal_atv"), normalized.mapNotNull { it.videoId })
+        assertEquals("Paypal", normalized[1].title)
+        assertEquals("Teto", normalized[1].artists?.firstOrNull()?.name)
+        assertEquals(MUSIC_VIDEO_TYPE_ATV, normalized[1].videoType)
+    }
+
+    @Test
+    fun `video shelves like Music videos for you and video items never enter Quick picks or radio seeds`() =
+        runBlocking {
+            val musicVideosShelf =
+                HomeItem(
+                    contents =
+                        listOf(
+                            song("mv1", artistName = "30PRAUM", title = "Teto - Paypal", videoType = MUSIC_VIDEO_TYPE_OMV),
+                            song(
+                                "mv2",
+                                artistName = "Channel",
+                                title = "Clip 16:9",
+                                videoType = null,
+                                thumbnails = listOf(Thumbnail(180, "https://i.ytimg.com/vi/mv2/hqdefault.jpg", 320)),
+                            ),
+                            song("mv3", artistName = "Channel 2", title = "Video in Video Shelf", videoType = null),
+                        ),
+                    title = "Music videos for you",
+                )
+            val dailyDiscoverWithMixedVideo =
+                HomeItem(
+                    contents =
+                        listOf(
+                            song("s1", artistName = "Artist 1"),
+                            song("s2", artistName = "Artist 2"),
+                            song("s3", artistName = "Artist 3"),
+                            song("s4", artistName = "Artist 4"),
+                            song("vid_in_dd", artistName = "30PRAUM", title = "Teto - Paypal", videoType = MUSIC_VIDEO_TYPE_UGC),
+                            song("vid_views", artistName = "Channel V", title = "Official Video", videoType = null, views = "12M views"),
+                        ),
+                    title = "Your daily discover",
+                )
+
+            val result =
+                resolveFallbackQuickPicks(
+                    shelves = listOf(musicVideosShelf, dailyDiscoverWithMixedVideo),
+                    seedRotationIndex = 0,
+                    fetchSupermix = { emptyList() },
+                    fetchRadio = { emptyList() },
+                    loadCached = { emptyList() },
+                    loadLocalFallback = { emptyList() },
+                )
+
+            assertEquals("home_blend:4", result.sourceTag)
+            val ids = assertNotNull(result.shelf).contents.mapNotNull { it?.videoId }
+            assertEquals(setOf("s1", "s2", "s3", "s4"), ids.toSet())
+            assertFalse("mv1" in ids)
+            assertFalse("mv2" in ids)
+            assertFalse("mv3" in ids)
+            assertFalse("vid_in_dd" in ids)
+            assertFalse("vid_views" in ids)
+        }
+
+    @Test
+    fun `sanitizeNativeQuickPicksShelf strips videos and falls back if too few audio tracks remain`() {
+        val mixedNative =
+            HomeItem(
+                contents =
+                    listOf(
+                        song("omv1", videoType = MUSIC_VIDEO_TYPE_OMV),
+                        song("a1"),
+                        song("a2"),
+                        song("ugc1", videoType = MUSIC_VIDEO_TYPE_UGC),
+                        song("a3"),
+                        song("a4"),
+                    ),
+                title = "Quick picks",
+                subtitle = "Start radio from a song",
+                playAllEndpoint = YouTubeWatchEndpoint(videoId = "omv1", playlistId = "RDAMVMomv1"),
+            )
+        val sanitized = assertNotNull(sanitizeNativeQuickPicksShelf(mixedNative))
+        assertEquals(listOf("a1", "a2", "a3", "a4"), sanitized.contents.mapNotNull { it?.videoId })
+        assertEquals("a1", sanitized.playAllEndpoint?.videoId)
+
+        val videoOnlyNative =
+            HomeItem(
+                contents =
+                    listOf(
+                        song("omv1", videoType = MUSIC_VIDEO_TYPE_OMV),
+                        song("ugc1", videoType = MUSIC_VIDEO_TYPE_UGC),
+                        song("a1"),
+                    ),
+                title = "Quick picks",
+                subtitle = "Start radio from a song",
+            )
+        assertNull(sanitizeNativeQuickPicksShelf(videoOnlyNative))
+
+        val fallback = buildSyntheticQuickPicksShelf(listOf(song("f1"), song("f2"), song("f3"), song("f4")), seedVideoId = "f1")
+        val finalized = finalizeHomeShelvesWithQuickPicks(listOf(videoOnlyNative, playlistShelf()), fallbackShelf = fallback)
+        assertEquals(2, finalized.size)
+        assertTrue(finalized[0].isSyntheticQuickPicks)
+        assertEquals(listOf("f1", "f2", "f3", "f4"), finalized[0].contents.mapNotNull { it?.videoId })
+    }
 
     @Test
     fun `finalizeHomeShelvesWithQuickPicks drops empty native shelf and puts fallback first`() {
