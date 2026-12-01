@@ -1,5 +1,6 @@
 package com.maxrave.data.repository
 
+import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.mapping.toHomeContent
 import com.maxrave.data.parser.parseChart
 import com.maxrave.data.parser.parseGenreObject
@@ -7,10 +8,10 @@ import com.maxrave.data.parser.parseMixedContent
 import com.maxrave.data.parser.parseMoodsMomentObject
 import com.maxrave.data.parser.parseNewRelease
 import com.maxrave.domain.data.model.home.BrowsePage
+import com.maxrave.domain.data.model.home.Content
 import com.maxrave.domain.data.model.home.HomeItem
 import com.maxrave.domain.data.model.home.chart.Chart
-import com.maxrave.domain.data.model.home.isQuickPicksTitle
-import com.maxrave.domain.data.model.home.prioritizeQuickPicksFirst
+import com.maxrave.domain.data.model.home.isQuickPicksShelf
 import com.maxrave.domain.data.model.mood.Mood
 import com.maxrave.domain.data.model.mood.MoodItem
 import com.maxrave.domain.data.model.mood.MoodSection
@@ -20,18 +21,22 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.HomeRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
+import com.maxrave.kotlinytmusicscraper.models.WatchEndpoint
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import kotlin.time.Clock
-import kotlin.time.ExperimentalTime
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlin.concurrent.Volatile
+import kotlin.time.Clock
+import kotlin.time.ExperimentalTime
 
 /**
  * One resolved category cover plus when it was fetched.
@@ -54,6 +59,7 @@ private const val MOOD_ARTWORK_TTL_MILLIS = 7L * 24 * 60 * 60 * 1000
 internal class HomeRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
     private val youTube: YouTube,
+    private val localDataSource: LocalDataSource,
 ) : HomeRepository {
     /**
      * Same posture as the Room converters: a cache written by an older build must not crash the
@@ -63,6 +69,9 @@ internal class HomeRepositoryImpl(
         Json {
             ignoreUnknownKeys = true
         }
+
+    @Volatile
+    private var fallbackSeedCursor: Int = 0
 
     override fun getHomeData(
         params: String?,
@@ -81,6 +90,7 @@ internal class HomeRepositoryImpl(
                 if (storedCookie.isNotEmpty() && youTube.cookie != storedCookie) {
                     youTube.cookie = storedCookie
                 }
+                val accountKey = computeHomeAccountKey(storedCookie)
                 youTube
                     .customQuery(browseId = "FEmusic_home", params = params)
                     .onSuccess { result ->
@@ -176,40 +186,87 @@ internal class HomeRepositoryImpl(
                         // on a continuation page rather than page 1. On the main Home feed (params == null),
                         // prefetch up to MAX_QUICK_PICKS_PREFETCH_PAGES until Quick picks arrives so it loads
                         // and renders first while the QuickPicks shimmer is still visible.
-                        if (params == null && list.none { isQuickPicksTitle(it.title) }) {
-                            var prefetchPages = 0
+                        var prefetchPages = 0
+                        if (params == null && list.none { it.isQuickPicksShelf() }) {
                             while (continueParam != null &&
                                 prefetchPages < MAX_QUICK_PICKS_PREFETCH_PAGES &&
-                                list.none { isQuickPicksTitle(it.title) }
+                                list.none { it.isQuickPicksShelf() }
                             ) {
                                 prefetchPages++
                                 var fetchedContinue = false
-                                youTube
-                                    .customQuery(browseId = "", continuation = continueParam)
-                                    .onSuccess { response ->
-                                        fetchedContinue = true
-                                        continueParam =
-                                            response.continuationContents
-                                                ?.sectionListContinuation
-                                                ?.continuations
-                                                ?.firstOrNull()
-                                                ?.nextContinuationData
-                                                ?.continuation
-                                        val dataContinue =
-                                            response.continuationContents?.sectionListContinuation?.contents
-                                        list.addAll(
-                                            parseMixedContent(
-                                                dataContinue,
-                                                viewString,
-                                                songString,
-                                            ),
+                                var lastError: Throwable? = null
+                                for (attempt in 0..1) {
+                                    youTube
+                                        .customQuery(browseId = "", continuation = continueParam)
+                                        .onSuccess { response ->
+                                            fetchedContinue = true
+                                            continueParam =
+                                                response.continuationContents
+                                                    ?.sectionListContinuation
+                                                    ?.continuations
+                                                    ?.firstOrNull()
+                                                    ?.nextContinuationData
+                                                    ?.continuation
+                                            val dataContinue =
+                                                response.continuationContents?.sectionListContinuation?.contents
+                                            list.addAll(
+                                                parseMixedContent(
+                                                    dataContinue,
+                                                    viewString,
+                                                    songString,
+                                                ),
+                                            )
+                                        }.onFailure { err ->
+                                            lastError = err
+                                        }
+                                    if (fetchedContinue) break
+                                    if (attempt == 0) {
+                                        Logger.w(
+                                            "Home",
+                                            "Prefetch page $prefetchPages failed (${lastError?.message}); retrying once",
                                         )
+                                        delay(250)
                                     }
-                                if (!fetchedContinue) break
+                                }
+                                if (!fetchedContinue) {
+                                    Logger.w(
+                                        "Home",
+                                        "Stopping Quick picks prefetch on page $prefetchPages: ${lastError?.message}",
+                                    )
+                                    break
+                                }
                             }
                         }
-                        val prioritized = list.prioritizeQuickPicksFirst()
-                        Logger.d("Repository", "List size: ${prioritized.size}")
+                        val nativeQuickPicks =
+                            list.firstOrNull { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
+                        val quickPicksSource: String
+                        val prioritized: List<HomeItem>
+                        if (nativeQuickPicks != null) {
+                            persistQuickPicksSnapshot(nativeQuickPicks, accountKey)
+                            val count = nativeQuickPicks.contents.count { !it?.videoId.isNullOrBlank() }
+                            quickPicksSource = "native:$count"
+                            prioritized = finalizeHomeShelvesWithQuickPicks(list, fallbackShelf = null)
+                        } else if (params == null) {
+                            val cursor = fallbackSeedCursor
+                            fallbackSeedCursor = (cursor + 1) and 0x7fffffff
+                            val fallback =
+                                resolveFallbackQuickPicks(
+                                    shelves = list,
+                                    seedRotationIndex = cursor,
+                                    fetchRadio = { seed -> fetchQuickPicksRadio(seed) },
+                                    loadCached = { loadCachedQuickPicks(accountKey) },
+                                    loadLocalFallback = { loadLocalFallbackQuickPicks() },
+                                )
+                            quickPicksSource = fallback.sourceTag
+                            prioritized = finalizeHomeShelvesWithQuickPicks(list, fallbackShelf = fallback.shelf)
+                        } else {
+                            quickPicksSource = "skipped_mood"
+                            prioritized = finalizeHomeShelvesWithQuickPicks(list, fallbackShelf = null)
+                        }
+                        Logger.i(
+                            "Home",
+                            "Loaded ${prioritized.size} shelves (params=${params != null}, prefetchPages=$prefetchPages, quickPicks=$quickPicksSource, titles=${prioritized.map { it.title }})",
+                        )
                         val background = result.background?.musicThumbnailRenderer?.getThumbnailUrl()
                         emit(Resource.Success(Triple(continueParam, prioritized, background)))
                     }.onFailure { error ->
@@ -221,8 +278,48 @@ internal class HomeRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
+    private suspend fun fetchQuickPicksRadio(seedVideoId: String): List<Content> =
+        withTimeoutOrNull(QUICK_PICKS_RADIO_TIMEOUT_MS) {
+            youTube
+                .next(WatchEndpoint(videoId = seedVideoId))
+                .getOrNull()
+                ?.items
+                ?.asSequence()
+                ?.filter { it.id.isNotBlank() && !it.isLive }
+                ?.distinctBy { it.id }
+                ?.take(MAX_QUICK_PICKS_ITEMS)
+                ?.map { it.toHomeContent() }
+                ?.toList()
+                .orEmpty()
+        }.orEmpty()
+
+    private suspend fun persistQuickPicksSnapshot(
+        shelf: HomeItem,
+        accountKey: String,
+    ) {
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        val encoded = encodeQuickPicksSnapshot(shelf, accountKey, nowMs) ?: return
+        runCatching { dataStoreManager.putString(CACHED_QUICK_PICKS_KEY, encoded) }
+            .onFailure { e -> Logger.w("Home", "Failed to save Quick picks cache: ${e.message}") }
+    }
+
+    private suspend fun loadCachedQuickPicks(accountKey: String): List<Content> =
+        runCatching {
+            val raw = dataStoreManager.getString(CACHED_QUICK_PICKS_KEY).first()
+            decodeQuickPicksSnapshot(raw, accountKey, Clock.System.now().toEpochMilliseconds())
+        }.getOrDefault(emptyList())
+
+    private suspend fun loadLocalFallbackQuickPicks(): List<Content> =
+        runCatching {
+            val recent = runCatching { localDataSource.getAllRecentData() }.getOrDefault(emptyList())
+            val mostPlayed = runCatching { localDataSource.getMostPlayedSongs().first() }.getOrDefault(emptyList())
+            val liked = runCatching { localDataSource.getLikedSongs(limit = MAX_QUICK_PICKS_ITEMS, offset = 0) }.getOrDefault(emptyList())
+            collectLocalFallbackSongs(recent = recent, mostPlayed = mostPlayed, liked = liked, limit = MAX_QUICK_PICKS_ITEMS)
+        }.getOrDefault(emptyList())
+
     private companion object {
-        const val MAX_QUICK_PICKS_PREFETCH_PAGES = 3
+        const val MAX_QUICK_PICKS_PREFETCH_PAGES = 6
+        const val QUICK_PICKS_RADIO_TIMEOUT_MS = 3_500L
     }
 
     override fun getHomeDataContinue(
@@ -250,6 +347,16 @@ internal class HomeRepositoryImpl(
                             viewString,
                             songString,
                         )
+                    val nativeQuickPicks =
+                        list.firstOrNull { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
+                    if (nativeQuickPicks != null) {
+                        val accountKey = computeHomeAccountKey(dataStoreManager.cookie.first())
+                        persistQuickPicksSnapshot(nativeQuickPicks, accountKey)
+                    }
+                    Logger.i(
+                        "Home",
+                        "Loaded continuation: ${list.size} shelves (nativeQuickPicks=${nativeQuickPicks != null})",
+                    )
                     emit(Resource.Success(newContinueParam to list))
                 }.onFailure {
                     emit(Resource.Error<Pair<String?, List<HomeItem>>>(it.message.toString()))

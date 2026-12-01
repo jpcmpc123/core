@@ -3293,7 +3293,7 @@ internal class MediaServiceHandlerImpl(
                 streamRecoveryJob = null
             }
             resumeWhenNetworkReturns = false
-            audioTrackRecoveryMediaId = null
+            hardwareRecoveryMediaId = null
             val timingVideoId = playTimingVideoId
             val expectedVideoId = currentId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
             if (timingVideoId != null &&
@@ -3515,8 +3515,8 @@ internal class MediaServiceHandlerImpl(
     private var streamRecoveryMediaId: String? = null
     private var streamRecoveryJob: Job? = null
 
-    /** Item that already spent its single AudioTrack recovery attempt (see onPlayerError). */
-    private var audioTrackRecoveryMediaId: String? = null
+    /** Item that already spent its single AudioTrack/MediaCodec recovery attempt (see onPlayerError). */
+    private var hardwareRecoveryMediaId: String? = null
 
     private fun flushPendingQualityEvictions(keepBaseId: String?) {
         if (pendingQualityEvictVideoIds.isEmpty()) return
@@ -3538,11 +3538,15 @@ internal class MediaServiceHandlerImpl(
 
     override fun onPlayerError(error: PlayerError) {
         Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-        if (isAudioTrackError(error.errorCode)) {
+        if (isSingleShotHardwareRecoveryError(error.errorCode)) {
             val mediaId = player.currentMediaItem?.mediaId
-            if (mediaId != null && audioTrackRecoveryMediaId != mediaId) {
-                audioTrackRecoveryMediaId = mediaId
-                if (tryScheduleStreamRecovery()) {
+            if (mediaId != null && hardwareRecoveryMediaId != mediaId) {
+                hardwareRecoveryMediaId = mediaId
+                Logger.w(
+                    "Player Error",
+                    "Hardware/decoder error (${error.errorCode}) on $mediaId; scheduling single re-prepare",
+                )
+                if (tryScheduleStreamRecovery(allowLocalDevice = true)) {
                     return
                 }
             }
@@ -3580,12 +3584,9 @@ internal class MediaServiceHandlerImpl(
             else -> false
         }
 
-    /** Media3's 5000-range codes are all AudioTrack failures (5001 init, 5002 write). */
-    private fun isAudioTrackError(errorCode: Int): Boolean = errorCode in 5000..5999
-
-    private fun tryScheduleStreamRecovery(): Boolean {
+    private fun tryScheduleStreamRecovery(allowLocalDevice: Boolean = false): Boolean {
         val mediaItem = player.currentMediaItem ?: return false
-        if (isLocalDeviceAudioId(mediaItem.mediaId)) return false
+        if (!allowLocalDevice && isLocalDeviceAudioId(mediaItem.mediaId)) return false
         if (streamRecoveryMediaId != mediaItem.mediaId) {
             streamRecoveryMediaId = mediaItem.mediaId
             streamRecoveryAttempts = 0
@@ -3605,7 +3606,7 @@ internal class MediaServiceHandlerImpl(
             coroutineScope.launch {
                 delay(streamRecoveryDelayMs(attempt))
                 if (player.currentMediaItem?.mediaId != mediaId) return@launch
-                if (attempt == CACHE_SELF_HEAL_ATTEMPT) {
+                if (!isLocalDeviceAudioId(mediaId) && attempt == CACHE_SELF_HEAL_ATTEMPT) {
                     val videoId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                     withContext(Dispatchers.IO) {
                         if (cacheRepository.getFullyCachedSongIds().contains(videoId)) {

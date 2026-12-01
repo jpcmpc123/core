@@ -56,10 +56,12 @@ data class RelatedPage(
                         ?.runs
                         ?.firstOrNull()
                         ?.let {
-                            Album(
-                                name = it.text,
-                                id = it.navigationEndpoint?.browseEndpoint?.browseId ?: return null,
-                            )
+                            it.navigationEndpoint?.browseEndpoint?.browseId?.let { id ->
+                                Album(
+                                    name = it.text,
+                                    id = id,
+                                )
+                            }
                         },
                 duration = null,
                 thumbnail =

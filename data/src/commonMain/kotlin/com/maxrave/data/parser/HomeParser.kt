@@ -520,9 +520,25 @@ internal fun parseMixedContent(
                                         videoId = ytItem.id,
                                         views = "",
                                         radio = null,
+                                        videoType = ytItem.musicVideoType,
                                         isLive = renderer.isLive,
                                     )
                                 listContent.add(content)
+                            } else {
+                                parseSongFlat(renderer, viewString)
+                                    ?.takeIf { it.title.isNotEmpty() || !it.videoId.isNullOrEmpty() }
+                                    ?.let { flat ->
+                                        val isExplicit =
+                                            renderer.badges?.any {
+                                                it.musicInlineBadgeRenderer?.icon?.iconType == "MUSIC_EXPLICIT_BADGE"
+                                            } ?: flat.isExplicit
+                                        listContent.add(
+                                            flat.copy(
+                                                isExplicit = isExplicit,
+                                                videoType = renderer.musicVideoType ?: flat.videoType,
+                                            ),
+                                        )
+                                    }
                             }
                         } else if (result1.musicMultiRowListItemRenderer != null) {
                             val multiRow = result1.musicMultiRowListItemRenderer ?: break

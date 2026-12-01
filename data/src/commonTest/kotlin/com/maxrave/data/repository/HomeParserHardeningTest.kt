@@ -288,4 +288,111 @@ class HomeParserHardeningTest {
         assertEquals("Lofi Girl Radio", parsed.title)
         assertTrue(parsed.isLive)
     }
+
+    @Test
+    fun parseMixedContentKeepsCarouselSongWhenThirdColumnLacksBrowseId() {
+        val songRow =
+            MusicResponsiveListItemRenderer(
+                badges = null,
+                fixedColumns = null,
+                flexColumns =
+                    listOf(
+                        MusicResponsiveListItemRenderer.FlexColumn(
+                            musicResponsiveListItemFlexColumnRenderer =
+                                MusicResponsiveListItemRenderer.FlexColumn.MusicResponsiveListItemFlexColumnRenderer(
+                                    text =
+                                        Runs(
+                                            listOf(
+                                                Run(
+                                                    text = "Pura Adrenalina",
+                                                    navigationEndpoint = NavigationEndpoint(watchEndpoint = WatchEndpoint(videoId = "song123")),
+                                                ),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                        MusicResponsiveListItemRenderer.FlexColumn(
+                            musicResponsiveListItemFlexColumnRenderer =
+                                MusicResponsiveListItemRenderer.FlexColumn.MusicResponsiveListItemFlexColumnRenderer(
+                                    text =
+                                        Runs(
+                                            listOf(
+                                                Run(text = "Ryu, The Runner", navigationEndpoint = null),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                        MusicResponsiveListItemRenderer.FlexColumn(
+                            musicResponsiveListItemFlexColumnRenderer =
+                                MusicResponsiveListItemRenderer.FlexColumn.MusicResponsiveListItemFlexColumnRenderer(
+                                    text =
+                                        Runs(
+                                            listOf(
+                                                Run(text = "10M plays", navigationEndpoint = null),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                    ),
+                thumbnail =
+                    ThumbnailRenderer(
+                        musicThumbnailRenderer =
+                            ThumbnailRenderer.MusicThumbnailRenderer(
+                                thumbnail = Thumbnails(listOf(Thumbnail(url = "https://example.com/song.jpg", width = 120, height = 120))),
+                                thumbnailCrop = null,
+                                thumbnailScale = null,
+                            ),
+                        musicAnimatedThumbnailRenderer = null,
+                        croppedSquareThumbnailRenderer = null,
+                    ),
+                menu = null,
+                playlistItemData = MusicResponsiveListItemRenderer.PlaylistItemData(playlistSetVideoId = null, videoId = "song123"),
+                overlay = null,
+                navigationEndpoint = null,
+            )
+        val row =
+            SectionListRenderer.Content(
+                musicCarouselShelfRenderer =
+                    MusicCarouselShelfRenderer(
+                        header =
+                            MusicCarouselShelfRenderer.Header(
+                                musicCarouselShelfBasicHeaderRenderer =
+                                    MusicCarouselShelfRenderer.Header.MusicCarouselShelfBasicHeaderRenderer(
+                                        strapline = Runs(listOf(Run(text = "START RADIO FROM A SONG", navigationEndpoint = null))),
+                                        title = Runs(listOf(Run(text = "Quick picks", navigationEndpoint = null))),
+                                        thumbnail = null,
+                                        moreContentButton = null,
+                                    ),
+                            ),
+                        contents =
+                            listOf(
+                                MusicCarouselShelfRenderer.Content(
+                                    musicTwoRowItemRenderer = null,
+                                    musicResponsiveListItemRenderer = songRow,
+                                    musicNavigationButtonRenderer = null,
+                                    musicMultiRowListItemRenderer = null,
+                                ),
+                            ),
+                        itemSize = "MRLIR",
+                        numItemsPerColumn = "4",
+                    ),
+                musicShelfRenderer = null,
+                musicCardShelfRenderer = null,
+                musicPlaylistShelfRenderer = null,
+                musicDescriptionShelfRenderer = null,
+                musicResponsiveHeaderRenderer = null,
+                musicEditablePlaylistDetailHeaderRenderer = null,
+                gridRenderer = null,
+            )
+
+        val result = parseMixedContent(listOf(row), viewString = "views", songString = "songs")
+        assertEquals(1, result.size)
+        assertEquals("Quick picks", result[0].title)
+        assertEquals(4, result[0].itemsPerColumn)
+        assertEquals(1, result[0].contents.size)
+        val parsed = assertNotNull(result[0].contents[0])
+        assertEquals("song123", parsed.videoId)
+        assertEquals("Pura Adrenalina", parsed.title)
+        assertEquals(listOf("Ryu, The Runner"), parsed.artists?.map { it.name })
+    }
 }

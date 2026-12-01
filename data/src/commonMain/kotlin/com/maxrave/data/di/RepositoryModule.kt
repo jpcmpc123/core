@@ -85,7 +85,7 @@ val repositoryModule =
         }
 
         single<HomeRepository> {
-            HomeRepositoryImpl(get(), get())
+            HomeRepositoryImpl(get(), get(), get())
         }
 
         single<ImportRepository> {

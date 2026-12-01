@@ -99,4 +99,18 @@ class NextTrackAvailabilityAndTidalCooldownTest {
         assertNull(parseTidal429State("bad_value", nowEpochMs = nowMs))
         assertEquals(1800, computeTidal429CooldownSeconds(3))
     }
+
+    @Test
+    fun `single-shot hardware recovery covers reclaimed MediaCodec 4006 and AudioTrack errors only`() {
+        assertTrue(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(4006))
+        assertTrue(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(4001))
+        assertTrue(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(4003))
+        assertTrue(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(5001))
+        assertTrue(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(5002))
+
+        assertFalse(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(4002))
+        assertFalse(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(4004))
+        assertFalse(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(4005))
+        assertFalse(com.maxrave.data.mediaservice.isSingleShotHardwareRecoveryError(2001))
+    }
 }
