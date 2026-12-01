@@ -253,6 +253,7 @@ internal class HomeRepositoryImpl(
                                 resolveFallbackQuickPicks(
                                     shelves = list,
                                     seedRotationIndex = cursor,
+                                    fetchSupermix = { playlistId -> fetchSupermixTracks(playlistId) },
                                     fetchRadio = { seed -> fetchQuickPicksRadio(seed) },
                                     loadCached = { loadCachedQuickPicks(accountKey) },
                                     loadLocalFallback = { loadLocalFallbackQuickPicks() },
@@ -277,6 +278,21 @@ internal class HomeRepositoryImpl(
                 emit(Resource.Error<Triple<String?, List<HomeItem>, String?>>(error.message.toString()))
             }
         }.flowOn(Dispatchers.IO)
+
+    private suspend fun fetchSupermixTracks(playlistId: String): List<Content> =
+        withTimeoutOrNull(QUICK_PICKS_SUPERMIX_TIMEOUT_MS) {
+            youTube
+                .next(WatchEndpoint(playlistId = playlistId))
+                .getOrNull()
+                ?.items
+                ?.asSequence()
+                ?.filter { it.id.isNotBlank() && !it.isLive }
+                ?.distinctBy { it.id }
+                ?.take(MAX_QUICK_PICKS_ITEMS * 2)
+                ?.map { it.toHomeContent() }
+                ?.toList()
+                .orEmpty()
+        }.orEmpty()
 
     private suspend fun fetchQuickPicksRadio(seedVideoId: String): List<Content> =
         withTimeoutOrNull(QUICK_PICKS_RADIO_TIMEOUT_MS) {
@@ -319,6 +335,7 @@ internal class HomeRepositoryImpl(
 
     private companion object {
         const val MAX_QUICK_PICKS_PREFETCH_PAGES = 6
+        const val QUICK_PICKS_SUPERMIX_TIMEOUT_MS = 3_000L
         const val QUICK_PICKS_RADIO_TIMEOUT_MS = 3_500L
     }
 
