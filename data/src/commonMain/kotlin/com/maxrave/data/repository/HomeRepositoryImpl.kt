@@ -355,7 +355,7 @@ internal class HomeRepositoryImpl(
                     }
                     Logger.i(
                         "Home",
-                        "Loaded continuation: ${list.size} shelves (nativeQuickPicks=${nativeQuickPicks != null})",
+                        "Loaded continuation: ${list.size} shelves (nativeQuickPicks=${nativeQuickPicks != null}, titles=${list.map { it.title }})",
                     )
                     emit(Resource.Success(newContinueParam to list))
                 }.onFailure {

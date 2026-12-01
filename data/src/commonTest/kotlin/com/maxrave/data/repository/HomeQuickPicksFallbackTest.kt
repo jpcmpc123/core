@@ -208,4 +208,31 @@ class HomeQuickPicksFallbackTest {
         assertFalse(finalized[1].isQuickPicksShelf())
         assertEquals("Song mixes", finalized[1].title)
     }
+
+    @Test
+    fun `finalizeHomeShelvesWithQuickPicks preserves Song mixes and never duplicates native Quick picks`() {
+        val songMixes =
+            HomeItem(
+                contents = listOf(song("sm1"), song("sm2"), song("sm3"), song("sm4")),
+                title = "Song mixes",
+                itemsPerColumn = 4,
+            )
+        val nativeQuickPicks1 =
+            HomeItem(
+                contents = listOf(song("qp1"), song("qp2"), song("qp3"), song("qp4")),
+                title = "Quick picks",
+                subtitle = "Start radio from a song",
+            )
+        val nativeQuickPicks2 =
+            HomeItem(
+                contents = listOf(song("qp5"), song("qp6")),
+                title = "Quick picks",
+                subtitle = "Start radio from a song",
+            )
+
+        val finalized = finalizeHomeShelvesWithQuickPicks(listOf(songMixes, nativeQuickPicks1, nativeQuickPicks2), fallbackShelf = null)
+        assertEquals(listOf("Quick picks", "Song mixes"), finalized.map { it.title })
+        assertEquals(1, finalized.count { it.isQuickPicksShelf() })
+        assertEquals("qp1", finalized[0].contents.first()?.videoId)
+    }
 }

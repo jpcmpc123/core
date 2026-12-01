@@ -144,7 +144,7 @@ data class BrowseResponse(
         @Serializable
         data class MusicVisualHeaderRenderer(
             val title: Runs,
-            val foregroundThumbnail: ThumbnailRenderer,
+            val foregroundThumbnail: ThumbnailRenderer? = null,
             val thumbnail: ThumbnailRenderer?,
         )
 

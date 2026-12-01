@@ -10,7 +10,9 @@ import com.maxrave.domain.repository.ArtistRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.logger.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import com.maxrave.domain.manager.DataStoreManager
 import kotlinx.coroutines.IO
@@ -152,14 +154,28 @@ internal class ArtistRepositoryImpl(
     override fun getArtistData(channelId: String): Flow<Resource<ArtistBrowse>> =
         flow {
             runCatching {
-                youTube
-                    .artist(channelId)
-                    .onSuccess { result ->
-                        emit(Resource.Success<ArtistBrowse>(parseArtistData(result)))
-                    }.onFailure { e ->
-                        Logger.d("Artist", "Error: ${e.message}")
-                        emit(Resource.Error<ArtistBrowse>(e.message.toString()))
+                var lastError: Throwable? = null
+                for (attempt in 0..1) {
+                    var succeeded = false
+                    youTube
+                        .artist(channelId)
+                        .onSuccess { result ->
+                            succeeded = true
+                            emit(Resource.Success<ArtistBrowse>(parseArtistData(result)))
+                        }.onFailure { e ->
+                            lastError = e
+                            Logger.w("Artist", "getArtistData($channelId) failed (attempt ${attempt + 1}/2): ${e.message}")
+                        }
+                    if (succeeded) return@runCatching
+                    if (attempt == 0) {
+                        delay(400)
                     }
+                }
+                emit(Resource.Error<ArtistBrowse>(lastError?.message ?: "Error"))
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Logger.w("Artist", "getArtistData($channelId) unexpected error: ${error.message}")
+                emit(Resource.Error<ArtistBrowse>(error.message ?: "Error"))
             }
         }.flowOn(Dispatchers.IO)
 }

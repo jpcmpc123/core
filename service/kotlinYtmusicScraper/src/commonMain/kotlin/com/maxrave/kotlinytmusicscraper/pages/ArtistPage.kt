@@ -15,7 +15,85 @@ import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.VideoItem
 import com.maxrave.kotlinytmusicscraper.models.YTItem
 import com.maxrave.kotlinytmusicscraper.models.oddElements
+import com.maxrave.kotlinytmusicscraper.models.response.BrowseResponse
 import com.maxrave.kotlinytmusicscraper.models.splitBySeparator
+
+internal fun parseArtistBrowseResponse(
+    browseId: String,
+    response: BrowseResponse,
+): ArtistPage {
+    val header = response.header
+    val immersive = header?.musicImmersiveHeaderRenderer
+    val visual = header?.musicVisualHeaderRenderer
+    val musicHeader = header?.musicHeaderRenderer
+    val detail = header?.musicDetailHeaderRenderer
+    val title =
+        immersive?.title?.runs?.firstOrNull()?.text
+            ?: visual?.title?.runs?.firstOrNull()?.text
+            ?: musicHeader?.title?.runs?.firstOrNull()?.text
+            ?: detail?.title?.runs?.firstOrNull()?.text
+            ?: ""
+    val thumbnail =
+        immersive?.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl()
+            ?: visual?.foregroundThumbnail?.musicThumbnailRenderer?.getThumbnailUrl()
+            ?: visual?.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl()
+            ?: detail?.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl()
+            ?: ""
+    val sectionContents =
+        response.contents
+            ?.singleColumnBrowseResultsRenderer
+            ?.tabs
+            ?.firstOrNull()
+            ?.tabRenderer
+            ?.content
+            ?.sectionListRenderer
+            ?.contents
+            .orEmpty()
+    val descriptionRuns =
+        immersive?.description?.runs
+            ?: detail?.description?.runs
+    val description =
+        descriptionRuns?.joinToString(separator = "") { run ->
+            run.navigationEndpoint?.urlEndpoint?.url ?: run.text
+        }
+    val subscribers =
+        immersive?.subscriptionButton
+            ?.subscribeButtonRenderer
+            ?.longSubscriberCountText
+            ?.runs
+            ?.firstOrNull()
+            ?.text
+    val view =
+        sectionContents
+            .lastOrNull()
+            ?.musicDescriptionShelfRenderer
+            ?.subheader
+            ?.runs
+            ?.firstOrNull()
+            ?.text
+    return ArtistPage(
+        artist =
+            ArtistItem(
+                id = browseId,
+                title = title,
+                thumbnail = thumbnail,
+                shuffleEndpoint =
+                    immersive?.playButton
+                        ?.buttonRenderer
+                        ?.navigationEndpoint
+                        ?.watchEndpoint,
+                radioEndpoint =
+                    immersive?.startRadioButton
+                        ?.buttonRenderer
+                        ?.navigationEndpoint
+                        ?.watchEndpoint,
+            ),
+        sections = sectionContents.mapNotNull(ArtistPage::fromSectionListRendererContent),
+        description = description,
+        subscribers = subscribers,
+        view = view,
+    )
+}
 
 data class ArtistSection(
     val title: String,

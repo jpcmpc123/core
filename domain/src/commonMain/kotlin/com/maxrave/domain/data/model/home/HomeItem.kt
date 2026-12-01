@@ -61,7 +61,15 @@ fun isQuickPicksTitle(
         title.contains("sélection r", ignoreCase = true) ||
         title.contains("schnellauswahl", ignoreCase = true) ||
         title.contains("scelte rapide", ignoreCase = true) ||
-        title.contains("pilihan cepat", ignoreCase = true)
+        title.contains("pilihan cepat", ignoreCase = true) ||
+        title.contains("szybki wybór", ignoreCase = true) ||
+        title.contains("hızlı seçim", ignoreCase = true) ||
+        title.contains("snelle keuze", ignoreCase = true) ||
+        title.contains("lựa chọn nhanh", ignoreCase = true) ||
+        title.contains("クイック", ignoreCase = true) ||
+        title.contains("빠른 선곡", ignoreCase = true) ||
+        title.contains("быстр", ignoreCase = true) && title.contains("подбор", ignoreCase = true) ||
+        title.contains("rychlý výběr", ignoreCase = true)
 
 fun isQuickPicksStrapline(subtitle: String?): Boolean {
     val normalized = subtitle?.trim() ?: return false
@@ -81,49 +89,41 @@ fun HomeItem.isQuickPicksShelf(localizedQuickPicksTitle: String? = null): Boolea
     if (!hasPlayableSongs()) return false
     if (isSyntheticQuickPicks) return true
     if (isQuickPicksTitle(title, localizedQuickPicksTitle)) return true
-    if (isQuickPicksStrapline(subtitle)) return true
-    val isShortsShelf = title.contains("shorts", ignoreCase = true)
-    if (itemsPerColumn == 4 && moreEndpoint == null && playAllEndpoint != null && !isShortsShelf) {
-        val nonNull = contents.filterNotNull()
-        val songCount = nonNull.count { !it.videoId.isNullOrBlank() }
-        if (nonNull.isNotEmpty() && songCount * 2 >= nonNull.size) {
-            return true
+    return isQuickPicksStrapline(subtitle)
+}
+
+fun List<HomeItem>.normalizeQuickPicksShelves(
+    localizedQuickPicksTitle: String? = null,
+): List<HomeItem> {
+    if (isEmpty()) return this
+    var winnerIdx = indexOfFirst { !it.isSyntheticQuickPicks && it.isQuickPicksShelf(localizedQuickPicksTitle) }
+    if (winnerIdx < 0) {
+        winnerIdx = indexOfFirst { it.isQuickPicksShelf(localizedQuickPicksTitle) }
+    }
+    return buildList(size) {
+        if (winnerIdx >= 0) {
+            add(this@normalizeQuickPicksShelves[winnerIdx])
+        }
+        for (i in this@normalizeQuickPicksShelves.indices) {
+            if (i == winnerIdx) continue
+            val item = this@normalizeQuickPicksShelves[i]
+            val isDuplicateQuickPicks = item.isQuickPicksShelf(localizedQuickPicksTitle)
+            val isEmptyQuickPicksStub =
+                !item.hasPlayableSongs() &&
+                    (isQuickPicksTitle(item.title, localizedQuickPicksTitle) || isQuickPicksStrapline(item.subtitle))
+            if (!isDuplicateQuickPicks && !isEmptyQuickPicksStub) {
+                add(item)
+            }
         }
     }
-    return false
 }
 
 fun List<HomeItem>.prioritizeQuickPicksFirst(
     localizedQuickPicksTitle: String? = null,
-): List<HomeItem> {
-    val nativeIdx = indexOfFirst { !it.isSyntheticQuickPicks && it.isQuickPicksShelf(localizedQuickPicksTitle) }
-    val idx =
-        if (nativeIdx >= 0) {
-            nativeIdx
-        } else {
-            indexOfFirst { it.isQuickPicksShelf(localizedQuickPicksTitle) }
-        }
-    if (idx <= 0) return this
-    return buildList(size) {
-        add(this@prioritizeQuickPicksFirst[idx])
-        for (i in this@prioritizeQuickPicksFirst.indices) {
-            if (i != idx) add(this@prioritizeQuickPicksFirst[i])
-        }
-    }
-}
+): List<HomeItem> = normalizeQuickPicksShelves(localizedQuickPicksTitle)
 
 fun mergeHomeShelvesWithQuickPicks(
     existing: List<HomeItem>,
     incoming: List<HomeItem>,
     localizedQuickPicksTitle: String? = null,
-): List<HomeItem> {
-    val incomingHasNativeQuickPicks =
-        incoming.any { !it.isSyntheticQuickPicks && it.isQuickPicksShelf(localizedQuickPicksTitle) }
-    val base =
-        if (incomingHasNativeQuickPicks) {
-            existing.filterNot { it.isSyntheticQuickPicks }
-        } else {
-            existing
-        }
-    return (base + incoming).prioritizeQuickPicksFirst(localizedQuickPicksTitle)
-}
+): List<HomeItem> = (existing + incoming).normalizeQuickPicksShelves(localizedQuickPicksTitle)

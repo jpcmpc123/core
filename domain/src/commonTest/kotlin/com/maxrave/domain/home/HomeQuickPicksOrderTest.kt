@@ -6,6 +6,7 @@ import com.maxrave.domain.data.model.home.isQuickPicksShelf
 import com.maxrave.domain.data.model.home.isQuickPicksStrapline
 import com.maxrave.domain.data.model.home.isQuickPicksTitle
 import com.maxrave.domain.data.model.home.mergeHomeShelvesWithQuickPicks
+import com.maxrave.domain.data.model.home.normalizeQuickPicksShelves
 import com.maxrave.domain.data.model.home.prioritizeQuickPicksFirst
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
 import kotlin.test.Test
@@ -14,19 +15,21 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class HomeQuickPicksOrderTest {
-    private fun songContent(videoId: String, title: String = "Track $videoId") =
-        Content(
-            album = null,
-            artists = emptyList(),
-            description = null,
-            isExplicit = false,
-            playlistId = null,
-            browseId = null,
-            thumbnails = emptyList(),
-            title = title,
-            videoId = videoId,
-            views = null,
-        )
+    private fun songContent(
+        videoId: String,
+        title: String = "Track $videoId",
+    ) = Content(
+        album = null,
+        artists = emptyList(),
+        description = null,
+        isExplicit = false,
+        playlistId = null,
+        browseId = null,
+        thumbnails = emptyList(),
+        title = title,
+        videoId = videoId,
+        views = null,
+    )
 
     @Test
     fun recognizesQuickPicksTitlesAcrossLocalizedYouTubeVariants() {
@@ -38,11 +41,12 @@ class HomeQuickPicksOrderTest {
         assertTrue(isQuickPicksTitle("Sélection rapide"))
         assertTrue(isQuickPicksTitle("Custom Title", localizedQuickPicksTitle = "Custom Title"))
         assertFalse(isQuickPicksTitle("Ouvir novamente"))
+        assertFalse(isQuickPicksTitle("Song mixes"))
         assertFalse(isQuickPicksTitle("Trending songs"))
     }
 
     @Test
-    fun recognizesQuickPicksByStraplineAndStructuralSignature() {
+    fun recognizesQuickPicksByStraplineAndNeverMatchesSongMixesOrShorts() {
         val byStrapline =
             HomeItem(
                 contents = listOf(songContent("v1")),
@@ -52,15 +56,16 @@ class HomeQuickPicksOrderTest {
         assertTrue(isQuickPicksStrapline("INICIE UM RÁDIO A PARTIR DE UMA MÚSICA"))
         assertTrue(byStrapline.isQuickPicksShelf())
 
-        val byStructure =
+        // Exact shape of YouTube's "Song mixes" from v1.0.63 log: 4 rows per column, Play all, no More.
+        val songMixes =
             HomeItem(
-                contents = listOf(songContent("v1"), songContent("v2")),
-                title = "Totally Unseen Title",
+                contents = List(20) { idx -> songContent("sm$idx") },
+                title = "Song mixes",
                 itemsPerColumn = 4,
                 moreEndpoint = null,
-                playAllEndpoint = YouTubeWatchEndpoint(videoId = "v1", playlistId = "RDAMVMv1"),
+                playAllEndpoint = YouTubeWatchEndpoint(videoId = "sm0", playlistId = "RDAMVMsm0"),
             )
-        assertTrue(byStructure.isQuickPicksShelf())
+        assertFalse(songMixes.isQuickPicksShelf())
 
         val shortsShelf =
             HomeItem(
@@ -100,31 +105,46 @@ class HomeQuickPicksOrderTest {
     }
 
     @Test
-    fun mergeHomeShelvesWithQuickPicksReplacesSyntheticWhenNativeArrivesLater() {
+    fun normalizeQuickPicksShelvesDeduplicatesAnyDuplicateOrSyntheticQuickPicks() {
         val synthetic =
             HomeItem(
                 contents = listOf(songContent("syn1")),
                 title = "Quick picks",
                 isSyntheticQuickPicks = true,
             )
-        val listenAgain = HomeItem(contents = listOf(songContent("la1")), title = "Listen again")
-        val nativeQuickPicks =
+        val songMixes =
+            HomeItem(
+                contents = listOf(songContent("sm1")),
+                title = "Song mixes",
+                itemsPerColumn = 4,
+                playAllEndpoint = YouTubeWatchEndpoint(videoId = "sm1", playlistId = "RDAMVMsm1"),
+            )
+        val nativeFirst =
             HomeItem(
                 contents = listOf(songContent("nat1")),
                 title = "Quick picks",
                 subtitle = "Start radio from a song",
-                isSyntheticQuickPicks = false,
             )
-        val charts = HomeItem(contents = listOf(songContent("ch1")), title = "Charts")
+        val nativeDuplicate =
+            HomeItem(
+                contents = listOf(songContent("nat2")),
+                title = "Quick picks",
+                subtitle = "Start radio from a song",
+            )
 
         val merged =
             mergeHomeShelvesWithQuickPicks(
-                existing = listOf(synthetic, listenAgain),
-                incoming = listOf(charts, nativeQuickPicks),
+                existing = listOf(synthetic, songMixes),
+                incoming = listOf(nativeFirst, nativeDuplicate),
             )
 
-        assertEquals(listOf("Quick picks", "Listen again", "Charts"), merged.map { it.title })
+        assertEquals(listOf("Quick picks", "Song mixes"), merged.map { it.title })
+        assertEquals(1, merged.count { it.isQuickPicksShelf() })
         assertFalse(merged.first().isSyntheticQuickPicks)
         assertEquals("nat1", merged.first().contents.first()?.videoId)
+
+        val directNormalized = listOf(songMixes, nativeFirst, nativeDuplicate).normalizeQuickPicksShelves()
+        assertEquals(listOf("Quick picks", "Song mixes"), directNormalized.map { it.title })
+        assertEquals(1, directNormalized.count { it.isQuickPicksShelf() })
     }
 }

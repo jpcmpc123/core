@@ -7,6 +7,7 @@ import com.maxrave.domain.data.model.home.HomeItem
 import com.maxrave.domain.data.model.home.isQuickPicksShelf
 import com.maxrave.domain.data.model.home.isQuickPicksStrapline
 import com.maxrave.domain.data.model.home.isQuickPicksTitle
+import com.maxrave.domain.data.model.home.normalizeQuickPicksShelves
 import com.maxrave.domain.data.model.home.prioritizeQuickPicksFirst
 import com.maxrave.domain.data.model.searchResult.songs.Album
 import com.maxrave.domain.data.model.searchResult.songs.Artist
@@ -17,7 +18,7 @@ import com.maxrave.domain.utils.isLive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-internal const val CACHED_QUICK_PICKS_KEY = "cached_quick_picks_v1"
+internal const val CACHED_QUICK_PICKS_KEY = "cached_quick_picks_v2"
 internal const val QUICK_PICKS_CACHE_TTL_MILLIS = 14L * 24 * 60 * 60 * 1000
 internal const val MIN_QUICK_PICKS_ITEMS = 4
 internal const val MAX_QUICK_PICKS_ITEMS = 20
@@ -317,12 +318,7 @@ internal fun finalizeHomeShelvesWithQuickPicks(
     shelves: List<HomeItem>,
     fallbackShelf: HomeItem?,
 ): List<HomeItem> {
-    val cleaned =
-        shelves.filterNot { shelf ->
-            // Drop any empty shelf that pretended to be Quick picks so it doesn't shadow fallback.
-            !shelf.isQuickPicksShelf() &&
-                (isQuickPicksTitle(shelf.title) || isQuickPicksStrapline(shelf.subtitle))
-        }
+    val cleaned = shelves.normalizeQuickPicksShelves()
     val hasNativeQuickPicks = cleaned.any { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
     val withFallback =
         if (!hasNativeQuickPicks && fallbackShelf != null && fallbackShelf.isQuickPicksShelf()) {
@@ -330,5 +326,5 @@ internal fun finalizeHomeShelvesWithQuickPicks(
         } else {
             cleaned
         }
-    return withFallback.prioritizeQuickPicksFirst()
+    return withFallback.normalizeQuickPicksShelves()
 }
