@@ -529,4 +529,62 @@ class HomeQuickPicksFallbackTest {
         assertEquals(1, finalized.count { it.isQuickPicksShelf() })
         assertEquals("qp1", finalized[0].contents.first()?.videoId)
     }
+
+    @Test
+    fun `pt-BR home shelves exclude generic Brazilian editorial shelves and deprioritize Ouvir de novo`() =
+        runBlocking {
+            val ouvirDeNovo =
+                HomeItem(
+                    contents = listOf(song("odn1", artistName = "ODN 1"), song("odn2", artistName = "ODN 2")),
+                    title = "Ouvir de novo",
+                )
+            val favoritosAntigos =
+                HomeItem(
+                    contents = listOf(song("fa1", artistName = "FavAnt 1"), song("fa2", artistName = "FavAnt 2")),
+                    title = "Favoritos antigos",
+                )
+            val descobertas =
+                HomeItem(
+                    contents = listOf(song("dd1", artistName = "Desc 1"), song("dd2", artistName = "Desc 2")),
+                    title = "Suas descobertas diárias",
+                )
+            val hitsAtemporais = HomeItem(contents = listOf(song("ha1", artistName = "Hits 1")), title = "Hits atemporais")
+            val coversRemixes = HomeItem(contents = listOf(song("cr1", artistName = "Cover 1")), title = "Covers e remixes")
+            val emAlta = HomeItem(contents = listOf(song("tr1", artistName = "Trending 1")), title = "Músicas em alta para você")
+            val especialSamba = HomeItem(contents = listOf(song("es1", artistName = "Samba 1")), title = "Especial Samba e Pagode")
+
+            val result =
+                resolveFallbackQuickPicks(
+                    shelves =
+                        listOf(
+                            hitsAtemporais,
+                            coversRemixes,
+                            emAlta,
+                            especialSamba,
+                            ouvirDeNovo,
+                            favoritosAntigos,
+                            descobertas,
+                        ),
+                    seedRotationIndex = 0,
+                    fetchSupermix = { emptyList() },
+                    fetchRadio = { emptyList() },
+                    loadCached = { emptyList() },
+                    loadLocalFallback = { emptyList() },
+                )
+
+            val ids = assertNotNull(result.shelf).contents.mapNotNull { it?.videoId }
+            assertEquals(listOf("dd1", "fa1", "dd2", "fa2", "odn1", "odn2"), ids)
+            assertFalse("ha1" in ids)
+            assertFalse("cr1" in ids)
+            assertFalse("tr1" in ids)
+            assertFalse("es1" in ids)
+
+            val ptBrNative =
+                HomeItem(
+                    contents = listOf(song("p1"), song("p2"), song("p3"), song("p4")),
+                    title = "Destaques",
+                    subtitle = "Inicie uma rádio com uma música",
+                )
+            assertTrue(ptBrNative.isQuickPicksShelf())
+        }
 }

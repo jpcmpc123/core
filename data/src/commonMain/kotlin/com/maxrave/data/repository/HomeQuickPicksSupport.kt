@@ -317,6 +317,7 @@ internal fun findSupermixPlaylistId(shelves: List<HomeItem>): String? {
         val isMixedShelf =
             t.contains("mixed for you", ignoreCase = true) ||
                 t.contains("mixes para", ignoreCase = true) ||
+                t.contains("mixtapes", ignoreCase = true) ||
                 t.contains("para você", ignoreCase = true) ||
                 t.contains("combinados", ignoreCase = true) ||
                 t.contains("mix für dich", ignoreCase = true) ||
@@ -355,6 +356,17 @@ private fun isEditorialOrGenericHomeShelf(title: String): Boolean =
     isVideoOrPodcastHomeShelf(title) ||
         title.contains("all-time essentials", ignoreCase = true) ||
         title.contains("essentials", ignoreCase = true) ||
+        title.contains("hits atemporais", ignoreCase = true) ||
+        title.contains("éxitos atemporales", ignoreCase = true) ||
+        title.contains("covers e remixes", ignoreCase = true) ||
+        title.contains("covers and remixes", ignoreCase = true) ||
+        title.contains("covers y remixes", ignoreCase = true) ||
+        title.contains("trending", ignoreCase = true) ||
+        title.contains("em alta", ignoreCase = true) ||
+        title.contains("playlists em destaque", ignoreCase = true) ||
+        title.contains("featured playlists", ignoreCase = true) ||
+        title.contains("recaps", ignoreCase = true) ||
+        title.startsWith("especial ", ignoreCase = true) ||
         title.contains("new releases", ignoreCase = true) ||
         title.contains("lançamentos", ignoreCase = true) ||
         title.contains("from the community", ignoreCase = true) ||
@@ -367,11 +379,14 @@ private fun personalizedShelfPriority(title: String): Int =
         title.contains("daily discover", ignoreCase = true) ||
             title.contains("descobertas", ignoreCase = true) -> 0
         title.contains("forgotten", ignoreCase = true) ||
-            title.contains("esquecid", ignoreCase = true) -> 1
+            title.contains("esquecid", ignoreCase = true) ||
+            title.contains("favoritos antigos", ignoreCase = true) -> 1
         title.contains("song mixes", ignoreCase = true) ||
             title.contains("mixes de músicas", ignoreCase = true) -> 2
         title.contains("listen again", ignoreCase = true) ||
-            title.contains("ouvir novamente", ignoreCase = true) -> 3
+            title.contains("ouvir novamente", ignoreCase = true) ||
+            title.contains("ouvir de novo", ignoreCase = true) ||
+            title.contains("volver a escuchar", ignoreCase = true) -> 3
         title.contains("from your library", ignoreCase = true) ||
             title.contains("sua biblioteca", ignoreCase = true) -> 4
         else -> 5
@@ -380,6 +395,7 @@ private fun personalizedShelfPriority(title: String): Int =
 private fun isListenAgainShelf(title: String): Boolean =
     title.contains("listen again", ignoreCase = true) ||
         title.contains("ouvir novamente", ignoreCase = true) ||
+        title.contains("ouvir de novo", ignoreCase = true) ||
         title.contains("volver a escuchar", ignoreCase = true)
 
 internal fun extractPersonalizedHomeSongBuckets(shelves: List<HomeItem>): List<List<Content>> {

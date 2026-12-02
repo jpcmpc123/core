@@ -76,7 +76,10 @@ fun isQuickPicksStrapline(subtitle: String?): Boolean {
     if (normalized.isEmpty()) return false
     return normalized.contains("start radio from a song", ignoreCase = true) ||
         normalized.contains("inicie um rádio", ignoreCase = true) ||
+        normalized.contains("inicie uma rádio", ignoreCase = true) ||
         normalized.contains("comece um rádio", ignoreCase = true) ||
+        normalized.contains("comece uma rádio", ignoreCase = true) ||
+        normalized.contains("iniciar uma rádio", ignoreCase = true) ||
         normalized.contains("iniciar radio", ignoreCase = true) ||
         normalized.contains("empezar una radio", ignoreCase = true) ||
         normalized.contains("démarrer une radio", ignoreCase = true) ||
