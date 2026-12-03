@@ -86,4 +86,41 @@ class LyricsTranslationSyncValidatorTest {
             )
         assertTrue(LyricsTranslationSyncValidator.isOutOfSync(original, mergedIncomplete))
     }
+
+    @Test
+    fun detectsUntranslatedEchoWhileAllowingRealTranslations() {
+        val english =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        Line("3000", "1000", words = "Just like her daddy taught her"),
+                        Line("6000", "4000", words = "She don't seem the same"),
+                        Line("9000", "7000", words = "Sexy villain on the floor"),
+                    ),
+            )
+        val echoed =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        Line("3000", "1000", words = "Just like her daddy taught her"),
+                        Line("6000", "4000", words = "She don't seem the same"),
+                        Line("9000", "7000", words = "Sexy villain on the floor"),
+                    ),
+            )
+        val portuguese =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        Line("3000", "1000", words = "Assim como o pai dela a ensinou"),
+                        Line("6000", "4000", words = "Ela não parece a mesma"),
+                        Line("9000", "7000", words = "Vilã sexy na pista"),
+                    ),
+            )
+
+        assertTrue(LyricsTranslationSyncValidator.isUntranslatedEcho(english, echoed, "pt-BR"))
+        assertFalse(LyricsTranslationSyncValidator.isUntranslatedEcho(english, portuguese, "pt-BR"))
+    }
 }

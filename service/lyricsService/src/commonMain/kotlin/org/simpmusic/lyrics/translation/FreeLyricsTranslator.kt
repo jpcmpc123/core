@@ -36,6 +36,9 @@ import kotlin.time.TimeSource
 
 private const val TAG = "FreeLyricsTranslator"
 
+// Info-level tag captured by the in-app `app.log` exporter (which drops D/ logs).
+private const val LOG_TAG = "LyricsTranslation"
+
 // DeepL free neural endpoint (Chrome Extension keyless gateway) -> Microsoft Edge -> Google Translate.
 private const val DEEPL_TRANSLATE_URL = "https://oneshot-free.www.deepl.com/v1/translate"
 private const val DEEPL_EXTENSION_ORIGIN = "chrome-extension://cofdbpoegempjloogbagkncekinflcnj"
@@ -124,11 +127,13 @@ private val EN_LYRIC_REPLACEMENTS: List<Pair<Regex, String>> =
         Regex("""\b(\w{2,})in['’](?=\s|$|[,.!?])""", RegexOption.IGNORE_CASE) to "$1ing",
     )
 
+// NOTE: "her" is intentionally absent: it is also an object pronoun that legitimately ends clauses
+// ("Just like her daddy taught her"), and treating it as dangling shifted it onto the next line.
 private val ENJAMBMENT_TRAILING_WORDS =
     setOf(
         "a", "an", "the", "and", "or", "but", "so", "for", "of", "to", "in", "on", "at",
         "by", "with", "from", "into", "about", "through", "over", "under", "like", "as",
-        "if", "when", "while", "that", "which", "who", "my", "your", "his", "her", "our",
+        "if", "when", "while", "that", "which", "who", "my", "your", "his", "our",
         "their", "its", "this", "these", "those", "some", "any", "every", "no", "not",
         "be", "is", "am", "are", "was", "were", "been", "have", "has", "had",
         "we'd", "i'd", "you'd", "they'd", "he'd", "she'd", "i'm", "you're", "we're", "they're",
@@ -252,6 +257,47 @@ internal class FreeLyricsTranslator {
         }
         val uniqueList = uniqueStanzas.values.toList()
 
+        val sourceAlreadyInTarget = {
+            com.maxrave.domain.lyrics.LyricsLanguageDetector
+                .detectBaseLanguage(lyrics) == targetBase
+        }
+
+        // Validates an engine outcome: returns the final result, or null to fall through to the next engine.
+        fun acceptOrNull(
+            engine: String,
+            outcome: StanzaTranslationOutcome?,
+        ): LyricsTranslationResult? {
+            return when (outcome) {
+                null -> null
+
+                is StanzaTranslationOutcome.AlreadyInTarget -> {
+                    Logger.i(LOG_TAG, "[$engine] source already in target '$targetBase' (detected=${outcome.detectedLanguage})")
+                    LyricsTranslationResult.AlreadyInTargetLanguage(outcome.detectedLanguage)
+                }
+
+                is StanzaTranslationOutcome.Success -> {
+                    if (isUntranslatedOutput(uniqueList, outcome.translatedByKey, targetBase)) {
+                        if (engine == "deepl") deepLCooldownMark = TimeSource.Monotonic.markNow()
+                        Logger.w(
+                            LOG_TAG,
+                            "[$engine] rejected untranslated echo (target=$targetBase, detected=${outcome.detectedLanguage}); falling back",
+                        )
+                        null
+                    } else {
+                        Logger.i(
+                            LOG_TAG,
+                            "[$engine] translated ${outcome.detectedLanguage ?: "?"} -> $targetBase (${uniqueList.size} unique stanzas)",
+                        )
+                        LyricsTranslationResult.Translated(
+                            lyrics = buildTranslatedLyrics(lyrics, stanzas, outcome.translatedByKey),
+                            detectedSourceLanguage = outcome.detectedLanguage,
+                            sourceEngine = engine,
+                        )
+                    }
+                }
+            }
+        }
+
         // 1) Primary: DeepL keyless neural translator (highest nuance & zero line-alignment drift).
         val deepLOnCooldown = deepLCooldownMark?.let { it.elapsedNow() < DEEPL_RATE_LIMIT_COOLDOWN } == true
         val deepLResult =
@@ -267,26 +313,13 @@ internal class FreeLyricsTranslator {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
-                    Logger.d(TAG, "DeepL translation skipped, falling back to Edge: ${t.message}")
+                    Logger.i(LOG_TAG, "[deepl] skipped (target=$normalizedDeepLTarget), falling back to Edge: ${t.message}")
                     null
                 }
             } else {
                 null
             }
-
-        if (deepLResult != null) {
-            return when (deepLResult) {
-                is StanzaTranslationOutcome.AlreadyInTarget ->
-                    LyricsTranslationResult.AlreadyInTargetLanguage(deepLResult.detectedLanguage)
-
-                is StanzaTranslationOutcome.Success ->
-                    LyricsTranslationResult.Translated(
-                        lyrics = buildTranslatedLyrics(lyrics, stanzas, deepLResult.translatedByKey),
-                        detectedSourceLanguage = deepLResult.detectedLanguage,
-                        sourceEngine = "deepl",
-                    )
-            }
-        }
+        acceptOrNull("deepl", deepLResult)?.let { return it }
 
         // 2) Secondary: Microsoft Edge zero-auth neural translator with stanza & enjambment context.
         val edgeResult =
@@ -301,37 +334,22 @@ internal class FreeLyricsTranslator {
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                Logger.w(TAG, "Edge neural translation failed, falling back to Google: ${t.message}")
+                Logger.w(LOG_TAG, "[microsoft] failed, falling back to Google: ${t.message}")
                 null
             }
-
-        if (edgeResult != null) {
-            return when (edgeResult) {
-                is StanzaTranslationOutcome.AlreadyInTarget ->
-                    LyricsTranslationResult.AlreadyInTargetLanguage(edgeResult.detectedLanguage)
-
-                is StanzaTranslationOutcome.Success ->
-                    LyricsTranslationResult.Translated(
-                        lyrics = buildTranslatedLyrics(lyrics, stanzas, edgeResult.translatedByKey),
-                        detectedSourceLanguage = edgeResult.detectedLanguage,
-                        sourceEngine = "microsoft",
-                    )
-            }
-        }
+        acceptOrNull("microsoft", edgeResult)?.let { return it }
 
         // 3) Fallback: Google Translate (gtx batch -> clients5 stanza HTML context).
         val googleResult = translateViaGoogle(transport, uniqueList, normalizedGoogleTarget, targetBase)
-        return when (googleResult) {
-            is StanzaTranslationOutcome.AlreadyInTarget ->
-                LyricsTranslationResult.AlreadyInTargetLanguage(googleResult.detectedLanguage)
+        acceptOrNull("google", googleResult)?.let { return it }
 
-            is StanzaTranslationOutcome.Success ->
-                LyricsTranslationResult.Translated(
-                    lyrics = buildTranslatedLyrics(lyrics, stanzas, googleResult.translatedByKey),
-                    detectedSourceLanguage = googleResult.detectedLanguage,
-                    sourceEngine = "google",
-                )
+        // Every engine echoed the source text back. If the lyrics really are in the target language,
+        // report that; otherwise fail loudly rather than display/cache an English -> English "translation".
+        if (sourceAlreadyInTarget()) {
+            Logger.i(LOG_TAG, "All engines echoed source; offline detector says lyrics already in '$targetBase'")
+            return LyricsTranslationResult.AlreadyInTargetLanguage(targetBase)
         }
+        throw IllegalStateException("All translation engines returned untranslated text for target '$targetBase'")
     }
 
     private sealed interface StanzaTranslationOutcome {
@@ -964,7 +982,7 @@ private val SPLIT_DANGLING_WORDS =
         "meu", "minha", "meus", "minhas", "teu", "tua", "seu", "sua", "seus", "suas",
         "nosso", "nossa", "nossos", "nossas", "te", "me", "se", "lhe", "lhes",
         "não", "nao", "que", "ou", "nem",
-        "of", "to", "in", "on", "at", "for", "with", "the", "an", "my", "your", "his", "her", "our", "their",
+        "of", "to", "in", "on", "at", "for", "with", "the", "an", "my", "your", "his", "our", "their",
     )
 
 internal fun splitTranslatedProportionally(
@@ -1068,9 +1086,14 @@ internal fun splitTranslatedProportionally(
     return result
 }
 
+/**
+ * The keyless `oneshot-free.www.deepl.com/v1/translate` gateway (Chrome extension protocol) expects
+ * BCP-47 codes with a lowercase language prefix (`pt-BR`, `en-US`, `zh-Hans`, `es`), unlike the paid
+ * v2 REST API (`PT-BR`). Sending uppercase codes made DeepL echo the source text untouched.
+ */
 internal fun normalizeDeepLTargetLanguage(language: String): String? {
     val cleaned = language.trim().replace('_', '-').uppercase()
-    if (cleaned.isEmpty()) return "PT-BR"
+    if (cleaned.isEmpty()) return "pt-BR"
     val candidate =
         when (cleaned) {
             "PT", "PT-BR" -> "PT-BR"
@@ -1082,9 +1105,24 @@ internal fun normalizeDeepLTargetLanguage(language: String): String? {
             "IN" -> "ID"
             else -> cleaned
         }
-    if (candidate in DEEP_L_SUPPORTED_TARGETS) return candidate
-    val base = candidate.substringBefore('-')
-    return if (base in DEEP_L_SUPPORTED_TARGETS) base else null
+    val supported =
+        when {
+            candidate in DEEP_L_SUPPORTED_TARGETS -> candidate
+            candidate.substringBefore('-') in DEEP_L_SUPPORTED_TARGETS -> candidate.substringBefore('-')
+            else -> return null
+        }
+    return toDeepLBcp47(supported)
+}
+
+private fun toDeepLBcp47(upperCode: String): String {
+    val parts = upperCode.split('-')
+    val lang = parts[0].lowercase()
+    if (parts.size < 2) return lang
+    val region = parts[1]
+    // Script subtags are Title-case (Hans/Hant); region subtags stay uppercase (BR/PT/US/GB).
+    val formattedRegion =
+        if (region.length == 4) region.lowercase().replaceFirstChar { it.uppercaseChar() } else region.uppercase()
+    return "$lang-$formattedRegion"
 }
 
 private fun generateDeepLInstanceId(): String {
@@ -1274,7 +1312,9 @@ internal fun buildTranslatedLyrics(
             val translated =
                 com.maxrave.domain.lyrics.LyricsHeaderSanitizer
                     .cleanTranslatedLinePunctuation(translatedLines.getOrNull(localIdx).orEmpty())
-            if (translated.isNotEmpty()) {
+            if (translated.isNotEmpty() &&
+                (!isSameTextNormalized(origLine.cleanedText, translated) || isShortIdenticalKeepable(translated))
+            ) {
                 translatedByIndex[origLine.originalIndex] = translated
             }
         }
@@ -1316,6 +1356,60 @@ private fun isSameTextNormalized(
         }
     val na = norm(a)
     return na.isNotEmpty() && na == norm(b)
+}
+
+private const val UNTRANSLATED_ECHO_RATIO = 0.45f
+
+private fun countLyricWords(text: String): Int = text.split(MULTI_SPACE_REGEX).count { token -> token.any { it.isLetter() } }
+
+/** Identical source/translation lines worth keeping: interjections & proper nouns ("Yeah", "Baby", "Oh, Lord"). */
+internal fun isShortIdenticalKeepable(text: String): Boolean {
+    val trimmed = text.trim()
+    return trimmed.length <= 16 && countLyricWords(trimmed) <= 2
+}
+
+/**
+ * Detects an "untranslated echo": the engine answered HTTP 200 but returned the source text verbatim
+ * (e.g. DeepL with an unsupported target code, or Edge/Google failing to detect the source). Only
+ * substantive lines (>= 3 words) from stanzas NOT already written in [targetBase] are counted, so
+ * bilingual songs (half pt-BR, half English) are not falsely rejected.
+ */
+internal fun isUntranslatedOutput(
+    uniqueStanzas: List<LyricStanza>,
+    translatedByKey: Map<String, List<String>>,
+    targetBase: String,
+): Boolean {
+    var substantive = 0
+    var echoed = 0
+    uniqueStanzas.forEach { stanza ->
+        val translated = translatedByKey[stanza.dedupeKey] ?: return@forEach
+        val stanzaLyrics =
+            Lyrics(
+                error = false,
+                lines = stanza.lines.map { Line(startTimeMs = "0", endTimeMs = "0", syllables = null, words = it.cleanedText) },
+                syncType = "UNSYNCED",
+                simpMusicLyrics = null,
+            )
+        val stanzaLanguage =
+            com.maxrave.domain.lyrics.LyricsLanguageDetector
+                .detectBaseLanguage(stanzaLyrics)
+        if (stanzaLanguage != null && stanzaLanguage == targetBase) return@forEach
+        stanza.lines.forEachIndexed { idx, line ->
+            if (countLyricWords(line.cleanedText) < 3) return@forEachIndexed
+            substantive++
+            val out = translated.getOrNull(idx).orEmpty()
+            if (out.isNotBlank() &&
+                (
+                    isSameTextNormalized(line.cleanedText, out) ||
+                        isSameTextNormalized(preNormalizeForTranslation(line.cleanedText, targetBase), out)
+                )
+            ) {
+                echoed++
+            }
+        }
+    }
+    if (substantive == 0) return false
+    return echoed.toFloat() / substantive >= UNTRANSLATED_ECHO_RATIO
 }
 
 internal fun parseEdgeTranslateResponse(

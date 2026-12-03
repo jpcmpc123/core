@@ -626,6 +626,114 @@ fun parseTtmlLyrics(data: String): Lyrics {
     )
 }
 
+private val TTML_TRANSLATION_BLOCK_REGEX =
+    Regex("""<translation\b([^>]*)>([\s\S]*?)</translation\s*>""", RegexOption.IGNORE_CASE)
+private val TTML_TEXT_FOR_REGEX =
+    Regex("""<text\b[^>]*\bfor\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)</text\s*>""", RegexOption.IGNORE_CASE)
+private val TTML_XML_LANG_REGEX = Regex("""\bxml:lang\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val TTML_ITUNES_KEY_REGEX = Regex("""\bitunes:key\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val TTML_INLINE_TRANSLATION_SPAN_REGEX =
+    Regex(
+        """<span\b([^>]*\b(?:ttm:)?role\s*=\s*["']\s*x-translation\s*["'][^>]*)>([\s\S]*?)</span\s*>""",
+        RegexOption.IGNORE_CASE,
+    )
+
+private fun cleanTtmlTranslationText(raw: String): String {
+    val withSpaces = TTML_BR_TAG_REGEX.replace(raw, " ")
+    return decodeHtmlEntities(TTML_ANY_TAG_REGEX.replace(withSpaces, ""))
+        .replace(MULTI_SPACE_REGEX, " ")
+        .trim()
+}
+
+/**
+ * Extracts the native (human, editorial) translation embedded in Apple Music style TTML, as served by
+ * Paxsenix / BetterLyrics. Two layouts are supported:
+ *
+ * 1. `<head><metadata><iTunesMetadata><translations><translation xml:lang="pt-BR"><text for="L1">…</text>`
+ *    linked to `<p itunes:key="L1">` lines in `<body>`.
+ * 2. Inline `<span ttm:role="x-translation" xml:lang="pt-BR">…</span>` inside each `<p>`.
+ *
+ * Returns translations keyed by line begin time (ms), computed exactly like [parseTtmlLyrics]
+ * (`<p begin>` or the earliest timed word span), or an empty map when no translation matches the
+ * base language of [targetLanguage]. `pt` targets prefer `pt-BR` over `pt-PT`.
+ */
+fun extractTtmlEmbeddedTranslation(
+    ttml: String,
+    targetLanguage: String,
+): Map<Long, String> {
+    val normalizedTarget = targetLanguage.trim().replace('_', '-').lowercase()
+    val targetBase = normalizedTarget.substringBefore('-')
+    if (targetBase.isEmpty() || "translation" !in ttml.lowercase()) return emptyMap()
+
+    fun languageScore(lang: String): Int {
+        val norm = lang.trim().replace('_', '-').lowercase()
+        if (norm.substringBefore('-') != targetBase) return 0
+        return when {
+            norm == normalizedTarget -> 3
+            targetBase == "pt" && norm == "pt-br" -> 2
+            else -> 1
+        }
+    }
+
+    // Layout 1: <iTunesMetadata><translations> head block.
+    var headTranslations: Map<String, String> = emptyMap()
+    var headScore = 0
+    for (block in TTML_TRANSLATION_BLOCK_REGEX.findAll(ttml)) {
+        val lang = TTML_XML_LANG_REGEX.find(block.groupValues[1])?.groupValues?.get(1) ?: continue
+        val score = languageScore(lang)
+        if (score <= headScore) continue
+        val byKey = LinkedHashMap<String, String>()
+        TTML_TEXT_FOR_REGEX.findAll(block.groupValues[2]).forEach { match ->
+            val text = cleanTtmlTranslationText(match.groupValues[2])
+            if (text.isNotEmpty()) byKey[match.groupValues[1].trim()] = text
+        }
+        if (byKey.isNotEmpty()) {
+            headTranslations = byKey
+            headScore = score
+        }
+    }
+
+    val result = LinkedHashMap<Long, String>()
+    for (pOpen in TTML_P_OPEN_REGEX.findAll(ttml)) {
+        val attrs = pOpen.groupValues[1]
+        if (attrs.trimEnd().endsWith("/")) continue
+        if (TTML_IGNORED_ROLE_REGEX.containsMatchIn(attrs)) continue
+        val pClose = TTML_P_CLOSE_REGEX.find(ttml, pOpen.range.last + 1) ?: continue
+        val innerContent = ttml.substring(pOpen.range.last + 1, pClose.range.first)
+
+        val begin =
+            TTML_BEGIN_ATTR_REGEX.find(attrs)?.groupValues?.get(1)?.let(::parseTtmlTime)
+                ?: extractTtmlLeafSpans(innerContent).minOfOrNull { it.beginMs }
+                ?: continue
+
+        val headText =
+            TTML_ITUNES_KEY_REGEX
+                .find(attrs)
+                ?.groupValues
+                ?.get(1)
+                ?.trim()
+                ?.let { headTranslations[it] }
+
+        // Layout 2: inline x-translation span(s) inside the <p>.
+        var inlineText: String? = null
+        var inlineScore = 0
+        for (span in TTML_INLINE_TRANSLATION_SPAN_REGEX.findAll(innerContent)) {
+            val lang = TTML_XML_LANG_REGEX.find(span.groupValues[1])?.groupValues?.get(1) ?: continue
+            val score = languageScore(lang)
+            if (score <= inlineScore) continue
+            val text = cleanTtmlTranslationText(span.groupValues[2])
+            if (text.isNotEmpty()) {
+                inlineText = text
+                inlineScore = score
+            }
+        }
+
+        val chosen = headText ?: inlineText ?: continue
+        result[begin] = chosen
+    }
+    return result
+}
+
 /**
  * Parse TTML time format to milliseconds.
  * Supports: "M:SS.mmm", "MM:SS.mmm", "H:MM:SS.mmm", "SS.mmm"

@@ -346,6 +346,20 @@ class LetrasTranslationFetcherTest {
                 ),
                 result.lyrics.lines!!.map { it.words },
             )
+
+            // Same song with a `(Live at Electric Lady)` suffix falls back to the studio slug cleanly.
+            val liveVariants = buildLetrasTitleVariants("Liz (Live at Electric Lady)")
+            assertEquals(listOf("Liz (Live at Electric Lady)", "Liz"), liveVariants)
+            val liveResult =
+                fetcher.fetchTranslation(
+                    transport,
+                    "Liz (Live at Electric Lady)",
+                    "Remi Wolf",
+                    originalSynced,
+                    "pt-BR",
+                )
+            assertNotNull(liveResult)
+            assertEquals(3, liveResult.lyrics.lines!!.size)
         }
     }
 

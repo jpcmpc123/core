@@ -419,10 +419,17 @@ internal fun buildLetrasArtistSlugs(artistName: String): List<String> {
     }.filter { it.isNotEmpty() }.distinct()
 }
 
+private val LIVE_VERSION_PAREN_REGEX =
+    Regex(
+        """\s*[\(\[](?:live(?:\s+(?:at|in|from|on|@)\s+[^\)\]]*|\s+\d{4})?|ao\s+vivo(?:\s+(?:em|no|na|@)\s+[^\)\]]*)?|acoustic(?:\s+version)?|ac[úu]stico(?:\s+em[^\)\]]*)?)[\)\]]""",
+        RegexOption.IGNORE_CASE,
+    )
+
 internal fun buildLetrasTitleVariants(songTitle: String): List<String> {
     val stripped = NOISE_TITLE_PAREN_REGEX.replace(FEAT_TAIL_REGEX.replace(songTitle, ""), "").trim()
     val beforeDash = stripped.substringBefore(" - ").trim()
-    return listOf(stripped, beforeDash, songTitle.trim())
+    val withoutLive = LIVE_VERSION_PAREN_REGEX.replace(beforeDash, "").trim()
+    return listOf(stripped, beforeDash, withoutLive, songTitle.trim())
         .filter { it.isNotEmpty() }
         .distinct()
 }

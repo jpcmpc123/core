@@ -230,4 +230,74 @@ class LrcTextParserTest {
         assertEquals("RICH_SYNCED", parsed?.syncType)
         assertEquals("<00:01.00>Hello <00:01.90>world!", parsed?.lines?.single()?.words)
     }
+
+    @Test
+    fun extractsAppleMusicTtmlTranslationsHeadAndInlineAndAlignsSafely() {
+        val ttmlWithHeadAndInline =
+            """
+            <tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <head>
+                <metadata>
+                  <iTunesMetadata>
+                    <translations>
+                      <translation type="subtitle" xml:lang="pt-PT">
+                        <text for="L1">Olá mundo (PT)</text>
+                        <text for="L2">Estou bem (PT)</text>
+                      </translation>
+                      <translation type="subtitle" xml:lang="pt-BR">
+                        <text for="L1">Olá, mundo!</text>
+                        <text for="L2">Está tudo bem</text>
+                      </translation>
+                    </translations>
+                  </iTunesMetadata>
+                </metadata>
+              </head>
+              <body>
+                <div>
+                  <p begin="00:01.000" end="00:03.000" itunes:key="L1"><span begin="00:01.000" end="00:02.000">Hello</span> <span begin="00:02.000" end="00:03.000">world</span></p>
+                  <p begin="00:04.000" end="00:06.000" itunes:key="L2">Everything is fine</p>
+                  <p begin="00:07.000" end="00:09.000">See you soon<span ttm:role="x-translation" xml:lang="pt-BR">Até breve</span></p>
+                </div>
+              </body>
+            </tt>
+            """.trimIndent()
+
+        val extractedPt = extractTtmlEmbeddedTranslation(ttmlWithHeadAndInline, "pt")
+        assertEquals(
+            mapOf(
+                1000L to "Olá, mundo!",
+                4000L to "Está tudo bem",
+                7000L to "Até breve",
+            ),
+            extractedPt,
+        )
+        assertTrue(extractTtmlEmbeddedTranslation(ttmlWithHeadAndInline, "ja").isEmpty())
+
+        val ttmlParsed = parseTtmlLyrics(ttmlWithHeadAndInline).lyrics!!
+        val domainLyrics =
+            com.maxrave.domain.data.model.metadata.Lyrics(
+                error = false,
+                syncType = ttmlParsed.syncType,
+                lines =
+                    ttmlParsed.lines!!.map { l ->
+                        com.maxrave.domain.data.model.metadata.Line(
+                            endTimeMs = l.endTimeMs,
+                            startTimeMs = l.startTimeMs,
+                            syllables = emptyList(),
+                            words = l.words,
+                        )
+                    },
+            )
+        val aligned = alignNativeTranslationToLyrics(domainLyrics, extractedPt)
+        assertEquals(listOf("Olá, mundo!", "Está tudo bem", "Até breve"), aligned?.lines?.map { it.words })
+
+        // Echoed same-language translation must be rejected
+        val echoedMap =
+            mapOf(
+                1000L to "Hello world",
+                4000L to "Everything is fine",
+                7000L to "See you soon",
+            )
+        assertEquals(null, alignNativeTranslationToLyrics(domainLyrics, echoedMap))
+    }
 }

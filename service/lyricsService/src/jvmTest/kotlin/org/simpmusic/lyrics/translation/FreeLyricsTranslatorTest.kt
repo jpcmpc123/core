@@ -734,7 +734,7 @@ class FreeLyricsTranslatorTest {
         runBlocking {
             val transport = FakeTransport()
             transport.deepLHandler = { texts, target ->
-                assertEquals("PT-BR", target)
+                assertEquals("pt-BR", target)
                 val translations =
                     texts.map { text ->
                         when (text) {
@@ -793,5 +793,104 @@ class FreeLyricsTranslatorTest {
             assertEquals(1, fallbackTransport.deepLCalls)
             assertEquals(2, fallbackTransport.edgeCalls)
         }
+    }
+
+    @Test
+    fun normalizesDeepLTargetsToOneshotBcp47Codes() {
+        assertEquals("pt-BR", normalizeDeepLTargetLanguage("pt"))
+        assertEquals("pt-BR", normalizeDeepLTargetLanguage("pt_BR"))
+        assertEquals("pt-PT", normalizeDeepLTargetLanguage("pt-pt"))
+        assertEquals("en-US", normalizeDeepLTargetLanguage("en"))
+        assertEquals("en-GB", normalizeDeepLTargetLanguage("en-GB"))
+        assertEquals("es", normalizeDeepLTargetLanguage("es"))
+        assertEquals("es", normalizeDeepLTargetLanguage("es-419"))
+        assertEquals("zh-Hans", normalizeDeepLTargetLanguage("zh"))
+        assertEquals("zh-Hant", normalizeDeepLTargetLanguage("zh-TW"))
+        assertEquals("pt-BR", normalizeDeepLTargetLanguage(""))
+        assertNull(normalizeDeepLTargetLanguage("xx"))
+    }
+
+    @Test
+    fun doesNotTreatObjectPronounHerAsEnjambment() {
+        val segments = buildLogicalSegments(listOf("Just like her daddy taught her", "She don't seem the same"))
+        assertEquals(2, segments.size)
+        assertEquals("Just like her daddy taught her", segments[0].mergedText)
+        assertEquals("She don't seem the same", segments[1].mergedText)
+    }
+
+    private val echoLyrics =
+        Lyrics(
+            error = false,
+            syncType = "LINE_SYNCED",
+            lines =
+                listOf(
+                    line("1000", "Just like her daddy taught her"),
+                    line("3000", "She don't seem the same"),
+                    line("5000", "I know you want me back"),
+                ),
+        )
+
+    private fun deepLEcho(texts: List<String>): Pair<Int, String> {
+        val items = texts.joinToString(",") { """{"detected_source_language":"EN","text":"$it"}""" }
+        return 200 to """{"translations":[$items]}"""
+    }
+
+    @Test
+    fun rejectsDeepLUntranslatedEchoAndFallsBackToEdge() {
+        runBlocking {
+            val transport = FakeTransport()
+            transport.deepLHandler = { texts, _ -> deepLEcho(texts) }
+            transport.edgeHandler = { _, _ ->
+                200 to
+                    """[{"detectedLanguage":{"language":"en","score":1.0},"translations":[{"text":"Assim como o pai dela a ensinou\nEla não parece a mesma\nEu sei que você me quer de volta","to":"pt"}]}]"""
+            }
+            val translator = FreeLyricsTranslator()
+            val result = assertIs<LyricsTranslationResult.Translated>(translator.translateWithTransport(transport, echoLyrics, "pt"))
+            assertEquals("microsoft", result.sourceEngine)
+            assertEquals("Assim como o pai dela a ensinou", result.lyrics.lines!![0].words)
+            assertEquals("Ela não parece a mesma", result.lyrics.lines!![1].words)
+            // Echoing DeepL is put on cooldown so the next song goes straight to Edge.
+            translator.translateWithTransport(transport, echoLyrics, "pt")
+            assertEquals(1, transport.deepLCalls)
+        }
+    }
+
+    @Test
+    fun failsInsteadOfReturningEnglishToEnglishWhenEveryEngineEchoes() {
+        runBlocking {
+            val transport = FakeTransport()
+            transport.deepLHandler = { texts, _ -> deepLEcho(texts) }
+            transport.edgeHandler = { texts, _ ->
+                val items =
+                    texts.joinToString(",") { text ->
+                        val escaped = text.replace("\n", "\\n")
+                        """{"detectedLanguage":{"language":"en","score":1.0},"translations":[{"text":"$escaped","to":"pt"}]}"""
+                    }
+                200 to "[$items]"
+            }
+            val translator = FreeLyricsTranslator()
+            val outcome = runCatching { translator.translateWithTransport(transport, echoLyrics, "pt") }
+            assertTrue(outcome.isFailure, "Expected failure but got ${outcome.getOrNull()}")
+        }
+    }
+
+    @Test
+    fun untranslatedOutputIgnoresStanzasAlreadyInTargetLanguageAndShortLines() {
+        val stanzas = groupIntoStanzas(echoLyrics.lines!!)
+        val echoed = stanzas.associate { it.dedupeKey to it.lines.map { l -> l.cleanedText } }
+        assertTrue(isUntranslatedOutput(stanzas, echoed, "pt"))
+
+        val ptLines =
+            listOf(
+                line("1000", "Eu não sei mais o que fazer da minha vida"),
+                line("3000", "Você é tudo que eu quero agora"),
+            )
+        val ptStanzas = groupIntoStanzas(ptLines)
+        val ptEcho = ptStanzas.associate { it.dedupeKey to it.lines.map { l -> l.cleanedText } }
+        assertFalse(isUntranslatedOutput(ptStanzas, ptEcho, "pt"))
+
+        assertTrue(isShortIdenticalKeepable("Yeah"))
+        assertTrue(isShortIdenticalKeepable("Oh, baby"))
+        assertFalse(isShortIdenticalKeepable("I know you want me back"))
     }
 }

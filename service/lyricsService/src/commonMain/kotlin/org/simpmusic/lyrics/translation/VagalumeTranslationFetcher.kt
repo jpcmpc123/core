@@ -110,6 +110,12 @@ internal class VagalumeTranslationFetcher {
     }
 }
 
+private val LIVE_VERSION_PAREN_REGEX =
+    Regex(
+        """\s*[\(\[](?:live(?:\s+(?:at|in|from|on|@)\s+[^\)\]]*|\s+\d{4})?|ao\s+vivo(?:\s+(?:em|no|na|@)\s+[^\)\]]*)?|acoustic(?:\s+version)?|ac[úu]stico(?:\s+em[^\)\]]*)?)[\)\]]""",
+        RegexOption.IGNORE_CASE,
+    )
+
 internal fun buildCandidateUrls(
     artistName: String,
     songTitle: String,
@@ -126,10 +132,12 @@ internal fun buildCandidateUrls(
 
     val strippedTitle = NOISE_TITLE_PAREN_REGEX.replace(FEAT_TAIL_REGEX.replace(songTitle, ""), "").trim()
     val beforeDashTitle = strippedTitle.substringBefore(" - ").trim()
+    val withoutLiveTitle = LIVE_VERSION_PAREN_REGEX.replace(beforeDashTitle, "").trim()
     val titleSlugs =
         listOf(
             toVagalumeSlug(strippedTitle),
             toVagalumeSlug(beforeDashTitle),
+            toVagalumeSlug(withoutLiveTitle),
         ).filter { it.isNotEmpty() }.distinct()
 
     val artistSlugs =

@@ -90,6 +90,8 @@ sealed interface UnisonSearchResult {
 sealed interface PaxsenixSearchResult {
     data class Found(
         val lyrics: org.simpmusic.lyrics.domain.Lyrics,
+        /** Raw Apple Music TTML (when synced) so native embedded translations can be extracted. */
+        val ttmlContent: String? = null,
     ) : PaxsenixSearchResult
 
     data object NotFound : PaxsenixSearchResult
@@ -874,7 +876,10 @@ class SimpMusicLyricsClient(
                         parsed
                     }
                 if (!finalLyrics.lyrics?.lines.isNullOrEmpty()) {
-                    return@suspendRunCatching PaxsenixSearchResult.Found(finalLyrics)
+                    return@suspendRunCatching PaxsenixSearchResult.Found(
+                        lyrics = finalLyrics,
+                        ttmlContent = payload.ttmlContent?.takeIf { allowSynced && it.isNotBlank() },
+                    )
                 }
             }
             PaxsenixSearchResult.NotFound

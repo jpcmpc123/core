@@ -71,6 +71,8 @@ import org.simpmusic.lyrics.models.request.LyricsBody
 import org.simpmusic.lyrics.models.request.TranslatedLyricsBody
 import org.simpmusic.lyrics.models.response.LyricsResponse
 import org.simpmusic.lyrics.parser.extractLrcEmbeddedMetadata
+import org.simpmusic.lyrics.parser.alignNativeTranslationToLyrics
+import org.simpmusic.lyrics.parser.extractTtmlEmbeddedTranslation
 import org.simpmusic.lyrics.parser.parseTtmlLyrics
 import org.simpmusic.lyrics.parser.parseUnsyncedLyrics
 import kotlin.math.abs
@@ -1049,6 +1051,32 @@ internal class LyricsCanvasRepositoryImpl(
                 }
         }.flowOn(Dispatchers.IO)
 
+    /**
+     * Extracts the human translation Apple Music embeds in TTML (`<iTunesMetadata><translations>` or
+     * inline `ttm:role="x-translation"`) for the user's translation language, aligned by timestamp to
+     * the final [lyrics]. Returned via [ProviderFetchOutcome.Success.translatedLyrics] so it takes the
+     * same native priority slot as YouTube Music caption translations.
+     */
+    private suspend fun extractNativeTtmlTranslation(
+        ttml: String?,
+        lyrics: Lyrics,
+        providerLabel: String,
+    ): Lyrics? {
+        if (ttml.isNullOrBlank()) return null
+        return runCatching {
+            val targetLanguage = dataStoreManager.translationLanguage.first().ifBlank { "pt" }
+            val byStart = extractTtmlEmbeddedTranslation(ttml, targetLanguage)
+            if (byStart.isEmpty()) return@runCatching null
+            alignNativeTranslationToLyrics(lyrics, byStart).also { aligned ->
+                Logger.i(
+                    "LyricsTranslation",
+                    "[$providerLabel] native TTML translation for '$targetLanguage': ${byStart.size} lines, " +
+                        if (aligned != null) "accepted" else "rejected (coverage/echo)",
+                )
+            }
+        }.getOrNull()
+    }
+
     private suspend fun fetchLyricsOutcome(
         source: LyricsSource,
         request: LyricsLookupRequest,
@@ -1128,6 +1156,7 @@ internal class LyricsCanvasRepositoryImpl(
                                 ) {
                                     ProviderFetchOutcome.Success(
                                         lyrics = sanitized,
+                                        translatedLyrics = extractNativeTtmlTranslation(outcome.ttmlContent, sanitized, "Paxsenix"),
                                         attribution = LyricsAttribution(providerLabel = "Apple Music (Paxsenix)"),
                                     )
                                 } else {
@@ -1161,7 +1190,10 @@ internal class LyricsCanvasRepositoryImpl(
                                 !LyricsIdentityGuard.contradictsTrack(lyrics, request.title, request.artist) &&
                                 !LyricsContentQualityGuard.hasInvalidOrMismatchedSyncedTiming(lyrics, request.durationSeconds)
                             ) {
-                                ProviderFetchOutcome.Success(lyrics)
+                                ProviderFetchOutcome.Success(
+                                    lyrics = lyrics,
+                                    translatedLyrics = extractNativeTtmlTranslation(ttml, lyrics, "BetterLyrics"),
+                                )
                             } else {
                                 ProviderFetchOutcome.DefinitiveNotFound
                             }
