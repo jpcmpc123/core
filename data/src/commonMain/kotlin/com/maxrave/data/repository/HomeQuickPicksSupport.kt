@@ -4,7 +4,9 @@ import com.maxrave.common.isLocalDeviceAudioId
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.home.Content
 import com.maxrave.domain.data.model.home.HomeItem
+import com.maxrave.domain.data.model.home.isClassicQuickPicksShelf
 import com.maxrave.domain.data.model.home.isQuickPicksShelf
+import com.maxrave.domain.data.model.home.isSongMixesQuickPicksShelf
 import com.maxrave.domain.data.model.home.normalizeQuickPicksShelves
 import com.maxrave.domain.data.model.searchResult.songs.Album
 import com.maxrave.domain.data.model.searchResult.songs.Artist
@@ -294,6 +296,43 @@ internal fun sanitizeNativeQuickPicksShelf(shelf: HomeItem): HomeItem? {
         contents = audioTracks,
         playAllEndpoint = updatedPlayAll,
     )
+}
+
+internal data class NativeQuickPicksSelection(
+    val sanitizedShelf: HomeItem,
+    val sourceTag: String,
+)
+
+internal fun findWinningNativeQuickPicks(shelves: List<HomeItem>): NativeQuickPicksSelection? {
+    for (shelf in shelves) {
+        if (!shelf.isClassicQuickPicksShelf()) continue
+        val sanitized = sanitizeNativeQuickPicksShelf(shelf) ?: continue
+        val rawCount = shelf.contents.count { !it?.videoId.isNullOrBlank() }
+        val cleanCount = sanitized.contents.size
+        val dropped = (rawCount - cleanCount).coerceAtLeast(0)
+        val tag =
+            if (dropped > 0) {
+                "native_classic:$cleanCount(droppedVideos=$dropped)"
+            } else {
+                "native_classic:$cleanCount"
+            }
+        return NativeQuickPicksSelection(sanitizedShelf = sanitized, sourceTag = tag)
+    }
+    for (shelf in shelves) {
+        if (!shelf.isSongMixesQuickPicksShelf()) continue
+        val sanitized = sanitizeNativeQuickPicksShelf(shelf) ?: continue
+        val rawCount = shelf.contents.count { !it?.videoId.isNullOrBlank() }
+        val cleanCount = sanitized.contents.size
+        val dropped = (rawCount - cleanCount).coerceAtLeast(0)
+        val tag =
+            if (dropped > 0) {
+                "native_song_mixes:$cleanCount(droppedVideos=$dropped)"
+            } else {
+                "native_song_mixes:$cleanCount"
+            }
+        return NativeQuickPicksSelection(sanitizedShelf = sanitized, sourceTag = tag)
+    }
+    return null
 }
 
 private fun Content.extractWatchPlaylistId(): String? =

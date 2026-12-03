@@ -504,13 +504,8 @@ class HomeQuickPicksFallbackTest {
     }
 
     @Test
-    fun `finalizeHomeShelvesWithQuickPicks preserves Song mixes and never duplicates native Quick picks`() {
-        val songMixes =
-            HomeItem(
-                contents = listOf(song("sm1"), song("sm2"), song("sm3"), song("sm4")),
-                title = "Song mixes",
-                itemsPerColumn = 4,
-            )
+    fun `finalizeHomeShelvesWithQuickPicks never duplicates native Quick picks and preserves unrelated shelves`() {
+        val playlistMixes = playlistShelf(title = "Mixes de playlists")
         val nativeQuickPicks1 =
             HomeItem(
                 contents = listOf(song("qp1"), song("qp2"), song("qp3"), song("qp4")),
@@ -524,8 +519,8 @@ class HomeQuickPicksFallbackTest {
                 subtitle = "Start radio from a song",
             )
 
-        val finalized = finalizeHomeShelvesWithQuickPicks(listOf(songMixes, nativeQuickPicks1, nativeQuickPicks2), fallbackShelf = null)
-        assertEquals(listOf("Quick picks", "Song mixes"), finalized.map { it.title })
+        val finalized = finalizeHomeShelvesWithQuickPicks(listOf(playlistMixes, nativeQuickPicks1, nativeQuickPicks2), fallbackShelf = null)
+        assertEquals(listOf("Quick picks", "Mixes de playlists"), finalized.map { it.title })
         assertEquals(1, finalized.count { it.isQuickPicksShelf() })
         assertEquals("qp1", finalized[0].contents.first()?.videoId)
     }
@@ -587,4 +582,91 @@ class HomeQuickPicksFallbackTest {
                 )
             assertTrue(ptBrNative.isQuickPicksShelf())
         }
+
+    @Test
+    fun `Mixes de músicas and Song mixes are promoted to Quick picks in exact YTM order without videos or duplication`() {
+        val otherTopShelf = HomeItem(contents = listOf(song("oa1")), title = "Ouvir de novo")
+        val mixesDeMusicas =
+            HomeItem(
+                contents =
+                    listOf(
+                        song("ytm1", artistName = "Elis Regina", title = "Vento De Maio"),
+                        song("omv_drop", artistName = "Video Channel", title = "Clip OMV", videoType = MUSIC_VIDEO_TYPE_OMV),
+                        song("ytm2", artistName = "City High", title = "What Would You Do?"),
+                        song("ugc_drop", artistName = "Fan Channel", title = "Clip UGC", videoType = MUSIC_VIDEO_TYPE_UGC),
+                        song("ytm3", artistName = "vehlxx e RAINCOATISCOOL", title = "Devil In The Flesh"),
+                        song("ytm4", artistName = "iluminim", title = "E se eu te dissesse tudo?"),
+                    ),
+                title = "Mixes de músicas",
+                itemsPerColumn = 4,
+                playAllEndpoint = YouTubeWatchEndpoint(videoId = "ytm1", playlistId = "RDAMVMytm1"),
+            )
+        val afterShelf = HomeItem(contents = listOf(song("af1")), title = "Suas descobertas diárias")
+
+        val selection = assertNotNull(findWinningNativeQuickPicks(listOf(otherTopShelf, mixesDeMusicas, afterShelf)))
+        assertEquals("native_song_mixes:4(droppedVideos=2)", selection.sourceTag)
+        assertEquals(listOf("ytm1", "ytm2", "ytm3", "ytm4"), selection.sanitizedShelf.contents.mapNotNull { it?.videoId })
+
+        val finalized = finalizeHomeShelvesWithQuickPicks(listOf(otherTopShelf, mixesDeMusicas, afterShelf), fallbackShelf = null)
+        assertEquals(listOf("Mixes de músicas", "Ouvir de novo", "Suas descobertas diárias"), finalized.map { it.title })
+        assertEquals(1, finalized.count { it.isQuickPicksShelf() })
+        assertEquals(listOf("ytm1", "ytm2", "ytm3", "ytm4"), finalized[0].contents.mapNotNull { it?.videoId })
+        assertEquals("ytm1", finalized[0].playAllEndpoint?.videoId)
+    }
+
+    @Test
+    fun `classic Quick picks wins over Song mixes without duplication and playlist-only Song mixes stays untouched`() {
+        val classicQp =
+            HomeItem(
+                contents = listOf(song("c1"), song("c2"), song("c3"), song("c4")),
+                title = "Quick picks",
+                subtitle = "Start radio from a song",
+            )
+        val songMixes =
+            HomeItem(
+                contents = listOf(song("sm1"), song("sm2"), song("sm3"), song("sm4")),
+                title = "Song mixes",
+                itemsPerColumn = 4,
+            )
+
+        val selection = assertNotNull(findWinningNativeQuickPicks(listOf(songMixes, classicQp)))
+        assertEquals("native_classic:4", selection.sourceTag)
+
+        val finalized = finalizeHomeShelvesWithQuickPicks(listOf(songMixes, classicQp), fallbackShelf = null)
+        assertEquals(listOf("Quick picks"), finalized.map { it.title })
+        assertEquals(1, finalized.count { it.isQuickPicksShelf() })
+
+        val playlistCardSongMixes = playlistShelf(title = "Song mixes")
+        assertFalse(playlistCardSongMixes.isQuickPicksShelf())
+        assertNull(findWinningNativeQuickPicks(listOf(playlistCardSongMixes)))
+        val withFallback =
+            finalizeHomeShelvesWithQuickPicks(
+                listOf(playlistCardSongMixes),
+                fallbackShelf = buildSyntheticQuickPicksShelf(listOf(song("f1"), song("f2"), song("f3"), song("f4")), seedVideoId = "f1"),
+            )
+        assertEquals(listOf("Quick picks", "Song mixes"), withFallback.map { it.title })
+    }
+
+    @Test
+    fun `Mixes de músicas with fewer than 4 audio tracks after filtering falls back cleanly`() {
+        val videoHeavySongMixes =
+            HomeItem(
+                contents =
+                    listOf(
+                        song("a1"),
+                        song("omv1", videoType = MUSIC_VIDEO_TYPE_OMV),
+                        song("omv2", videoType = MUSIC_VIDEO_TYPE_OMV),
+                        song("ugc1", videoType = MUSIC_VIDEO_TYPE_UGC),
+                    ),
+                title = "Mixes de músicas",
+                itemsPerColumn = 4,
+            )
+        assertNull(findWinningNativeQuickPicks(listOf(videoHeavySongMixes)))
+
+        val fallback = buildSyntheticQuickPicksShelf(listOf(song("f1"), song("f2"), song("f3"), song("f4")), seedVideoId = "f1")
+        val finalized = finalizeHomeShelvesWithQuickPicks(listOf(videoHeavySongMixes, playlistShelf("Mixes da biblioteca")), fallbackShelf = fallback)
+        assertEquals(2, finalized.size)
+        assertTrue(finalized[0].isSyntheticQuickPicks)
+        assertEquals(listOf("f1", "f2", "f3", "f4"), finalized[0].contents.mapNotNull { it?.videoId })
+    }
 }

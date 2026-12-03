@@ -49,7 +49,7 @@ data class HomeItem(
 
 fun HomeItem.hasPlayableSongs(): Boolean = contents.any { !it?.videoId.isNullOrBlank() }
 
-fun isQuickPicksTitle(
+fun isClassicQuickPicksTitle(
     title: String,
     localizedQuickPicksTitle: String? = null,
 ): Boolean =
@@ -71,6 +71,34 @@ fun isQuickPicksTitle(
         title.contains("быстр", ignoreCase = true) && title.contains("подбор", ignoreCase = true) ||
         title.contains("rychlý výběr", ignoreCase = true)
 
+fun isSongMixesTitle(title: String): Boolean {
+    val trimmed = title.trim()
+    if (trimmed.isEmpty()) return false
+    return trimmed.contains("song mix", ignoreCase = true) ||
+        trimmed.contains("mixes de músicas", ignoreCase = true) ||
+        trimmed.contains("mixes de musicas", ignoreCase = true) ||
+        trimmed.contains("mix de músicas", ignoreCase = true) ||
+        trimmed.contains("mix de canciones", ignoreCase = true) ||
+        trimmed.contains("mixes de canciones", ignoreCase = true) ||
+        trimmed.contains("mix de titres", ignoreCase = true) ||
+        trimmed.contains("titel-mixe", ignoreCase = true) ||
+        trimmed.contains("song-mixe", ignoreCase = true) ||
+        trimmed.contains("mix di brani", ignoreCase = true) ||
+        trimmed.contains("mix lagu", ignoreCase = true) ||
+        trimmed.contains("mixy utworów", ignoreCase = true) ||
+        trimmed.contains("şarkı miks", ignoreCase = true) ||
+        trimmed.contains("nummermix", ignoreCase = true) ||
+        trimmed.contains("ソング ミックス", ignoreCase = true) ||
+        trimmed.contains("노래 믹스", ignoreCase = true) ||
+        trimmed.contains("миксы из треков", ignoreCase = true) ||
+        trimmed.contains("mixy skladeb", ignoreCase = true)
+}
+
+fun isQuickPicksTitle(
+    title: String,
+    localizedQuickPicksTitle: String? = null,
+): Boolean = isClassicQuickPicksTitle(title, localizedQuickPicksTitle)
+
 fun isQuickPicksStrapline(subtitle: String?): Boolean {
     val normalized = subtitle?.trim() ?: return false
     if (normalized.isEmpty()) return false
@@ -88,20 +116,34 @@ fun isQuickPicksStrapline(subtitle: String?): Boolean {
         normalized.contains("mulai radio", ignoreCase = true)
 }
 
+fun HomeItem.isClassicQuickPicksShelf(localizedQuickPicksTitle: String? = null): Boolean {
+    if (!hasPlayableSongs() || isSyntheticQuickPicks) return false
+    return isClassicQuickPicksTitle(title, localizedQuickPicksTitle) || isQuickPicksStrapline(subtitle)
+}
+
+fun HomeItem.isSongMixesQuickPicksShelf(): Boolean {
+    if (!hasPlayableSongs() || isSyntheticQuickPicks) return false
+    if (!isSongMixesTitle(title)) return false
+    val songCount = contents.count { !it?.videoId.isNullOrBlank() }
+    return songCount >= 4 || itemsPerColumn == 4 || playAllEndpoint != null
+}
+
 fun HomeItem.isQuickPicksShelf(localizedQuickPicksTitle: String? = null): Boolean {
     if (!hasPlayableSongs()) return false
     if (isSyntheticQuickPicks) return true
-    if (isQuickPicksTitle(title, localizedQuickPicksTitle)) return true
-    return isQuickPicksStrapline(subtitle)
+    return isClassicQuickPicksShelf(localizedQuickPicksTitle) || isSongMixesQuickPicksShelf()
 }
 
 fun List<HomeItem>.normalizeQuickPicksShelves(
     localizedQuickPicksTitle: String? = null,
 ): List<HomeItem> {
     if (isEmpty()) return this
-    var winnerIdx = indexOfFirst { !it.isSyntheticQuickPicks && it.isQuickPicksShelf(localizedQuickPicksTitle) }
+    var winnerIdx = indexOfFirst { it.isClassicQuickPicksShelf(localizedQuickPicksTitle) }
     if (winnerIdx < 0) {
-        winnerIdx = indexOfFirst { it.isQuickPicksShelf(localizedQuickPicksTitle) }
+        winnerIdx = indexOfFirst { it.isSongMixesQuickPicksShelf() }
+    }
+    if (winnerIdx < 0) {
+        winnerIdx = indexOfFirst { it.isSyntheticQuickPicks && it.hasPlayableSongs() }
     }
     return buildList(size) {
         if (winnerIdx >= 0) {
@@ -113,7 +155,7 @@ fun List<HomeItem>.normalizeQuickPicksShelves(
             val isDuplicateQuickPicks = item.isQuickPicksShelf(localizedQuickPicksTitle)
             val isEmptyQuickPicksStub =
                 !item.hasPlayableSongs() &&
-                    (isQuickPicksTitle(item.title, localizedQuickPicksTitle) || isQuickPicksStrapline(item.subtitle))
+                    (isClassicQuickPicksTitle(item.title, localizedQuickPicksTitle) || isQuickPicksStrapline(item.subtitle))
             if (!isDuplicateQuickPicks && !isEmptyQuickPicksStub) {
                 add(item)
             }

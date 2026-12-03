@@ -182,15 +182,15 @@ internal class HomeRepositoryImpl(
                                 songString,
                             ),
                         )
-                        // YouTube frequently places Quick picks ("Escolha a dedo" / "Escolhas rápidas")
-                        // on a continuation page rather than page 1. On the main Home feed (params == null),
-                        // prefetch up to MAX_QUICK_PICKS_PREFETCH_PAGES until Quick picks arrives so it loads
-                        // and renders first while the QuickPicks shimmer is still visible.
+                        // YouTube frequently places Quick picks or Song mixes ("Mixes de músicas")
+                        // on page 1 or an early continuation page. On the main Home feed (params == null),
+                        // prefetch up to MAX_QUICK_PICKS_PREFETCH_PAGES until a valid audio-only native shelf
+                        // is available so it loads and renders first while the QuickPicks shimmer is visible.
                         var prefetchPages = 0
-                        if (params == null && list.none { it.isQuickPicksShelf() }) {
+                        if (params == null && findWinningNativeQuickPicks(list) == null) {
                             while (continueParam != null &&
                                 prefetchPages < MAX_QUICK_PICKS_PREFETCH_PAGES &&
-                                list.none { it.isQuickPicksShelf() }
+                                findWinningNativeQuickPicks(list) == null
                             ) {
                                 prefetchPages++
                                 var fetchedContinue = false
@@ -237,15 +237,13 @@ internal class HomeRepositoryImpl(
                                 }
                             }
                         }
-                        val rawNativeQuickPicks =
-                            list.firstOrNull { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
-                        val nativeQuickPicks = rawNativeQuickPicks?.let { sanitizeNativeQuickPicksShelf(it) }
+                        val nativeSelection = findWinningNativeQuickPicks(list)
                         val quickPicksSource: String
                         val prioritized: List<HomeItem>
-                        if (nativeQuickPicks != null) {
+                        if (nativeSelection != null) {
+                            val nativeQuickPicks = nativeSelection.sanitizedShelf
                             persistQuickPicksSnapshot(nativeQuickPicks, accountKey)
-                            val count = nativeQuickPicks.contents.count { !it?.videoId.isNullOrBlank() }
-                            quickPicksSource = "native:$count"
+                            quickPicksSource = nativeSelection.sourceTag
                             prioritized = finalizeHomeShelvesWithQuickPicks(list, fallbackShelf = null)
                         } else if (params == null) {
                             val cursor = fallbackSeedCursor
@@ -363,15 +361,14 @@ internal class HomeRepositoryImpl(
                                 shelf
                             }
                         }
-                    val nativeQuickPicks =
-                        list.firstOrNull { !it.isSyntheticQuickPicks && it.isQuickPicksShelf() }
-                    if (nativeQuickPicks != null) {
+                    val nativeSelection = findWinningNativeQuickPicks(list)
+                    if (nativeSelection != null) {
                         val accountKey = computeHomeAccountKey(dataStoreManager.cookie.first())
-                        persistQuickPicksSnapshot(nativeQuickPicks, accountKey)
+                        persistQuickPicksSnapshot(nativeSelection.sanitizedShelf, accountKey)
                     }
                     Logger.i(
                         "Home",
-                        "Loaded continuation: ${list.size} shelves (nativeQuickPicks=${nativeQuickPicks != null}, titles=${list.map { it.title }})",
+                        "Loaded continuation: ${list.size} shelves (nativeQuickPicks=${nativeSelection?.sourceTag ?: "none"}, titles=${list.map { it.title }})",
                     )
                     emit(Resource.Success(newContinueParam to list))
                 }.onFailure {
