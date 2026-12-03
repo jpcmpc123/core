@@ -1027,15 +1027,26 @@ internal class CrossfadeExoPlayerAdapter(
                 }
 
                 InternalState.READY, InternalState.ENDED, InternalState.PAUSED -> {
+                    val activeItem = playlist.getOrNull(localCurrentMediaItemIndex)
+                    val activeMediaId = activeItem?.mediaId
+                    val isLocalOrDownloaded =
+                        activeMediaId != null &&
+                            mediaSourceFactory.isTrackDownloadedLocally(
+                                mediaId = activeMediaId,
+                                description = activeItem.metadata.description,
+                            )
+                    val isCurrentReady = currentPlayer?.playbackState == Player.STATE_READY
                     val longPauseVideoId =
-                        if (internalState == InternalState.PAUSED &&
-                            pausedAtMs > 0L &&
-                            System.currentTimeMillis() - pausedAtMs > LONG_PAUSE_RESUME_MS
+                        if (shouldReloadAfterLongPause(
+                                isPaused = internalState == InternalState.PAUSED,
+                                pausedAtMs = pausedAtMs,
+                                nowMs = System.currentTimeMillis(),
+                                longPauseThresholdMs = LONG_PAUSE_RESUME_MS,
+                                isCurrentPlayerReady = isCurrentReady,
+                                isLocalOrDownloaded = isLocalOrDownloaded,
+                            )
                         ) {
-                            playlist
-                                .getOrNull(localCurrentMediaItemIndex)
-                                ?.mediaId
-                                ?.takeUnless { com.maxrave.common.isLocalDeviceAudioId(it) }
+                            activeMediaId
                         } else {
                             null
                         }
@@ -1090,9 +1101,9 @@ internal class CrossfadeExoPlayerAdapter(
                             }
                             pausedAtMs = 0L
                             player.volume = currentEffectiveVolume()
+                            internalPlayWhenReady = true
                             player.play()
                             transitionToState(InternalState.PLAYING)
-                            internalPlayWhenReady = true
                             syncAudioSessionAndEqualizer(player, notifyEqOpenIfPlaying = true)
                         } ?: Logger.w(TAG, "Play called but currentPlayer is null")
                     }
@@ -1199,13 +1210,17 @@ internal class CrossfadeExoPlayerAdapter(
 
                 when (internalState) {
                     InternalState.PLAYING, InternalState.READY -> {
+                        internalPlayWhenReady = false
                         currentPlayer?.let { player ->
                             val livePos = player.currentPosition
                             if (livePos >= 0L) cachedPosition = livePos
                             player.pause()
-                            transitionToState(InternalState.PAUSED)
-                            internalPlayWhenReady = false
                         }
+                        if (cachedIsLoading) {
+                            cachedIsLoading = false
+                            listeners.forEach { it.onIsLoadingChanged(false) }
+                        }
+                        transitionToState(InternalState.PAUSED)
                     }
 
                     InternalState.PREPARING -> {
@@ -2388,7 +2403,8 @@ internal class CrossfadeExoPlayerAdapter(
             cachedPosition = startPos
             cachedBufferedPosition = adoptedBufferedPos
             cachedDuration = player.duration.takeIf { it > 0L } ?: 0L
-            cachedIsLoading = !precacheAlreadyReady && adoptedBufferedPos <= startPos
+            val wantsPlay = shouldPlay && internalPlayWhenReady
+            cachedIsLoading = wantsPlay && !precacheAlreadyReady && adoptedBufferedPos <= startPos
 
             // 3. Apply settings and seek if needed
             if (shouldPlay && internalPlayWhenReady) {
@@ -2507,6 +2523,14 @@ internal class CrossfadeExoPlayerAdapter(
                         }
 
                         Player.STATE_READY -> {
+                            // Snapshot duration, position, and buffer BEFORE notifying listeners so
+                            // callbacks read consistent live metadata from this adapter.
+                            val dur = player.duration
+                            if (dur > 0) cachedDuration = dur
+                            val pos = player.currentPosition
+                            if (pos >= 0L) cachedPosition = pos
+                            val buf = player.bufferedPosition
+                            if (buf >= 0L) cachedBufferedPosition = buf
                             // Always clear loading state when ExoPlayer is ready
                             if (loadingMediaId == player.currentMediaItem?.mediaId) {
                                 loadingMediaId = null
@@ -2515,9 +2539,9 @@ internal class CrossfadeExoPlayerAdapter(
                                 cachedIsLoading = false
                                 listeners.forEach { it.onIsLoadingChanged(false) }
                             }
-                            // Duration should be available now
-                            val dur = player.duration
-                            if (dur > 0) cachedDuration = dur
+                            if (player === currentPlayer && !isCrossfading) {
+                                listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_READY) }
+                            }
                             // Reset retry counter on successful playback
                             retryCount = 0
                             retryVideoId = null
@@ -4842,4 +4866,18 @@ internal class CrossfadeExoPlayerAdapter(
         val list = getShuffledMediaItemList()
         listeners.forEach { it.onTimelineChanged(list, reason) }
     }
+}
+
+internal fun shouldReloadAfterLongPause(
+    isPaused: Boolean,
+    pausedAtMs: Long,
+    nowMs: Long,
+    longPauseThresholdMs: Long,
+    isCurrentPlayerReady: Boolean,
+    isLocalOrDownloaded: Boolean,
+): Boolean {
+    if (!isPaused || pausedAtMs <= 0L) return false
+    if (nowMs - pausedAtMs <= longPauseThresholdMs) return false
+    if (isCurrentPlayerReady && isLocalOrDownloaded) return false
+    return true
 }

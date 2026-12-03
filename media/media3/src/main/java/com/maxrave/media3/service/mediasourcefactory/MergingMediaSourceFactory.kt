@@ -112,6 +112,16 @@ internal class MergingMediaSourceFactory(
 //        val default = defaultMediaSourceFactory.createMediaSource(mediaItem.buildUpon().setMediaId("AUDIO-${mediaItem.mediaId}").build())
     }
 
+    fun isTrackDownloadedLocally(
+        mediaId: String,
+        description: String?,
+    ): Boolean {
+        if (isLocalDeviceAudioId(mediaId)) return true
+        if (!downloadCache.isFullyCached(mediaId, 0L)) return false
+        val needsVideo = description == MERGING_DATA_TYPE.VIDEO && watchVideoEnabled
+        return !needsVideo || downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$mediaId", 0L)
+    }
+
     // A track downloaded while video playback was off holds its audio only. Offline, its video
     // half can be neither read nor fetched, and one failing half fails the whole merged source.
     private fun isVideoUnreachable(mediaId: String): Boolean =

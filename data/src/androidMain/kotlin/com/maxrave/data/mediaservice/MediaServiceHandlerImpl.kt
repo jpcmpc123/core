@@ -3116,8 +3116,19 @@ internal class MediaServiceHandlerImpl(
             loadPlaylistOrAlbum(index = index)
             loadJob?.join()
             resetCrossfade()
-            _simpleMediaState.value = SimpleMediaState.Progress(savedPosition)
-            if (playWhenReady || playRequestedDuringRestore) requestPlayWhenReady()
+            val shouldStartPlaying = playWhenReady || playRequestedDuringRestore
+            if (shouldStartPlaying) {
+                _simpleMediaState.value = SimpleMediaState.Progress(savedPosition)
+                requestPlayWhenReady()
+            } else {
+                stopBufferedUpdate()
+                _simpleMediaState.value =
+                    if (player.playbackState == PlayerConstants.STATE_READY) {
+                        SimpleMediaState.Ready(player.duration)
+                    } else {
+                        SimpleMediaState.Progress(savedPosition)
+                    }
+            }
             true
         }
 
@@ -3257,6 +3268,7 @@ internal class MediaServiceHandlerImpl(
                     // Nothing buffered and waiting to play means it is still waiting: say Buffering instead.
                     _simpleMediaState.value = SimpleMediaState.Buffering(player.currentPosition)
                 } else {
+                    stopBufferedUpdate()
                     _simpleMediaState.value = SimpleMediaState.Ready(durMs)
                 }
             }
@@ -3731,18 +3743,19 @@ internal class MediaServiceHandlerImpl(
                     SimpleMediaState.Loading(player.bufferedPercentage, player.duration)
             }
         } else {
-            if (player.playbackState == PlayerConstants.STATE_BUFFERING ||
-                player.playbackState == PlayerConstants.STATE_IDLE ||
-                (player.currentPosition == 0L && player.bufferedPosition == 0L && !player.isPlaying)
-            ) {
+            val stalledWaitingToPlay =
+                player.playbackState == PlayerConstants.STATE_BUFFERING ||
+                    player.playbackState == PlayerConstants.STATE_IDLE ||
+                    (player.playWhenReady && player.currentPosition == 0L && player.bufferedPosition == 0L && !player.isPlaying)
+            if (stalledWaitingToPlay) {
                 // The loader stopped because it cannot proceed (no network, a retry
                 // backoff), not because the track is ready. Publishing Ready here
                 // would clear the loading flag and leave the player UI showing a
                 // static bar over a stall that is still waiting on the network.
                 // The same holds when the adapter reports STATE_IDLE (its ERROR
                 // state maps to IDLE) and when it reports STATE_READY with zero
-                // bytes buffered and nothing playing — a load that died before it
-                // started. Stay silent instead: the last Loading/Buffering state
+                // bytes buffered and nothing playing while trying to start playback.
+                // Stay silent instead: the last Loading/Buffering state
                 // stands — and the buffered poll keeps running — until the player
                 // really reaches STATE_READY with something buffered, or the
                 // track changes.
