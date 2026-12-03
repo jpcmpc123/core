@@ -1,6 +1,7 @@
 package org.simpmusic.lyrics
 
 import com.maxrave.domain.data.model.metadata.Lyrics
+import com.maxrave.domain.lyrics.LyricsContentQualityGuard
 import com.maxrave.domain.lyrics.LyricsIdentityGuard
 import com.maxrave.domain.lyrics.LyricsInstrumentalDetector
 import com.maxrave.domain.lyrics.LyricsMetadataMatcher
@@ -16,11 +17,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import org.simpmusic.lyrics.am.AMAlbumResource
+import org.simpmusic.lyrics.am.AMArtistResource
+import org.simpmusic.lyrics.am.AMSearchResponse
+import org.simpmusic.lyrics.am.AMSongResource
 import org.simpmusic.lyrics.am.AMSongWithAlbum
 import org.simpmusic.lyrics.am.parseAMHlsVariants
 import org.simpmusic.lyrics.am.pickAMRendition
-import org.simpmusic.lyrics.am.AMArtistResource
-import org.simpmusic.lyrics.am.AMSearchResponse
 import org.simpmusic.lyrics.models.request.LyricsBody
 import org.simpmusic.lyrics.models.request.TranslatedLyricsBody
 import org.simpmusic.lyrics.models.response.BaseResponse
@@ -30,6 +32,7 @@ import org.simpmusic.lyrics.models.response.LyricsResponse
 import org.simpmusic.lyrics.models.response.NetEaseLyricResponse
 import org.simpmusic.lyrics.models.response.NetEaseSearchResponse
 import org.simpmusic.lyrics.models.response.NetEaseSong
+import org.simpmusic.lyrics.models.response.PaxsenixLyricsResponse
 import org.simpmusic.lyrics.models.response.TranslatedLyricsResponse
 import org.simpmusic.lyrics.models.response.UnisonApiEnvelope
 import org.simpmusic.lyrics.models.response.UnisonLyricsData
@@ -37,6 +40,7 @@ import org.simpmusic.lyrics.parser.extractLrcEmbeddedMetadata
 import org.simpmusic.lyrics.parser.extractTtmlEmbeddedMetadata
 import org.simpmusic.lyrics.parser.parseLrclibLyrics
 import org.simpmusic.lyrics.parser.parseNetEaseYrcLyrics
+import org.simpmusic.lyrics.parser.parsePaxsenixLyrics
 import org.simpmusic.lyrics.parser.parseRichSyncLyrics
 import org.simpmusic.lyrics.parser.parseSyncedLyrics
 import org.simpmusic.lyrics.parser.parseTtmlLyrics
@@ -81,6 +85,14 @@ sealed interface UnisonSearchResult {
     ) : UnisonSearchResult
 
     data object NotFound : UnisonSearchResult
+}
+
+sealed interface PaxsenixSearchResult {
+    data class Found(
+        val lyrics: org.simpmusic.lyrics.domain.Lyrics,
+    ) : PaxsenixSearchResult
+
+    data object NotFound : PaxsenixSearchResult
 }
 
 /** An error the SimpMusic Lyrics API answered with; [code] 404 means nobody has added that song yet. */
@@ -345,54 +357,79 @@ class SimpMusicLyricsClient(
                     }
                 }
 
-                val response =
-                    lyricsService.searchLrclibLyrics(
-                        q_track = track,
-                        q_artist = artist,
-                    )
-                when (response.status.value) {
-                    404, 204 -> Unit
-                    in 200..299 -> {
-                        val rs = response.body<List<LrclibObject>>()
-                        val best =
-                            selectLrclibLyricsRecord(
-                                records = rs,
-                                duration = duration,
-                                expectedTrack = q_track,
-                                expectedArtist = q_artist,
-                            )
-                        if (best != null) {
-                            val bestTitle = best.trackName?.takeIf { it.isNotBlank() } ?: best.name
-                            val bestDurDiff = validDuration?.let { abs(best.duration.toInt() - it) }
-                            val bestEditionOk =
-                                LyricsMetadataMatcher.editionsCompatibleForSync(
-                                    expectedTitle = q_track,
-                                    candidateTitle = bestTitle,
-                                    candidateAlbum = best.albumName,
-                                    durationDiffSeconds = bestDurDiff,
+                val rs =
+                    buildList {
+                        if (artist.isNotBlank()) {
+                            val structuredResponse =
+                                lyricsService.searchLrclibLyricsStructured(
+                                    q_track = track,
+                                    q_artist = artist,
                                 )
-                            val bestHasSync = bestEditionOk && (best.hasWordSync || !best.syncedLyrics.isNullOrBlank())
-                            if (!bestHasSync) {
+                            if (structuredResponse.status.value in 200..299) {
+                                addAll(structuredResponse.body<List<LrclibObject>>())
+                            }
+                        }
+                    }.ifEmpty { null }
+                val response =
+                    if (rs == null) {
+                        lyricsService.searchLrclibLyrics(
+                            q_track = track,
+                            q_artist = artist,
+                        )
+                    } else {
+                        null
+                    }
+                val records =
+                    when {
+                        rs != null -> rs
+                        response != null && response.status.value in 200..299 -> response.body<List<LrclibObject>>()
+                        response != null && (response.status.value == 404 || response.status.value == 204) -> emptyList()
+                        response != null -> {
+                            if (deferredSyncedRecords.isEmpty() && plainFallbackRecord == null && !confirmedInstrumental) {
+                                throw SimpMusicLyricsApiException(response.status.value, "LRCLIB failed: ${response.status.value}")
+                            }
+                            emptyList()
+                        }
+                        else -> emptyList()
+                    }
+                if (records.isNotEmpty()) {
+                    val best =
+                        selectLrclibLyricsRecord(
+                            records = records,
+                            duration = duration,
+                            expectedTrack = q_track,
+                            expectedArtist = q_artist,
+                        )
+                    if (best != null) {
+                        val bestTitle = best.trackName?.takeIf { it.isNotBlank() } ?: best.name
+                        val bestDurDiff = validDuration?.let { abs(best.duration.toInt() - it) }
+                        val bestEditionOk =
+                            LyricsMetadataMatcher.editionsCompatibleForSync(
+                                expectedTitle = q_track,
+                                candidateTitle = bestTitle,
+                                candidateAlbum = best.albumName,
+                                durationDiffSeconds = bestDurDiff,
+                            )
+                        val bestHasSync = bestEditionOk && (best.hasWordSync || !best.syncedLyrics.isNullOrBlank())
+                        if (!bestHasSync) {
+                            if (!best.plainLyrics.isNullOrBlank() && plainFallbackRecord == null) {
+                                plainFallbackRecord = best
+                            }
+                        } else {
+                            val overflowMs = lrclibSyncedOverflowMs(best, validDuration)
+                            val truncated = isLrclibSyncedLikelyTruncated(best, validDuration)
+                            if (overflowMs == 0L && !truncated) {
+                                parseLrclibLyrics(best)?.let { return@suspendRunCatching LrclibSearchResult.Found(it) }
+                            } else {
+                                deferredSyncedRecords.add(best)
                                 if (!best.plainLyrics.isNullOrBlank() && plainFallbackRecord == null) {
                                     plainFallbackRecord = best
                                 }
-                            } else {
-                                val overflowMs = lrclibSyncedOverflowMs(best, validDuration)
-                                val truncated = isLrclibSyncedLikelyTruncated(best, validDuration)
-                                if (overflowMs == 0L && !truncated) {
-                                    parseLrclibLyrics(best)?.let { return@suspendRunCatching LrclibSearchResult.Found(it) }
-                                } else {
-                                    deferredSyncedRecords.add(best)
-                                }
                             }
-                        } else if (hasMatchingInstrumentalRecord(rs, validDuration, q_track, q_artist)) {
-                            confirmedInstrumental = true
                         }
+                    } else if (hasMatchingInstrumentalRecord(records, validDuration, q_track, q_artist)) {
+                        confirmedInstrumental = true
                     }
-                    else ->
-                        if (deferredSyncedRecords.isEmpty() && plainFallbackRecord == null && !confirmedInstrumental) {
-                            throw SimpMusicLyricsApiException(response.status.value, "LRCLIB failed: ${response.status.value}")
-                        }
                 }
             }
 
@@ -410,7 +447,20 @@ class SimpMusicLyricsClient(
                 } else {
                     null
                 }
-            val chosen = bestDeferred ?: plainFallbackRecord
+            val plainCount = countLrclibPlainLines(plainFallbackRecord?.plainLyrics)
+            val deferredSyncedCount = countLrclibSyncedLines(bestDeferred?.syncedLyrics)
+            val preferCompletePlainOverTruncatedSync =
+                bestDeferred != null &&
+                    plainFallbackRecord != null &&
+                    isLrclibSyncedLikelyTruncated(bestDeferred, validDuration) &&
+                    plainCount >= 10 &&
+                    deferredSyncedCount in 1 until (plainCount * 0.72).toInt()
+            val chosen =
+                if (preferCompletePlainOverTruncatedSync) {
+                    plainFallbackRecord!!.copy(syncedLyrics = null, hasWordSync = false)
+                } else {
+                    bestDeferred ?: plainFallbackRecord
+                }
             val chosenTitle = chosen?.trackName?.takeIf { it.isNotBlank() } ?: chosen?.name
             val chosenDurDiff = if (chosen != null && validDuration != null) abs(chosen.duration.toInt() - validDuration) else null
             val chosenSyncOk =
@@ -598,18 +648,30 @@ class SimpMusicLyricsClient(
                 if (lyricRes.status.value !in 200..299) continue
                 val lyricPayload =
                     CLIENT_TOLERANT_JSON.decodeFromString<NetEaseLyricResponse>(lyricRes.bodyAsText())
-                if (lyricPayload.nolyric == true && lyricPayload.yrc?.lyric.isNullOrBlank() && lyricPayload.lrc?.lyric.isNullOrBlank()) {
-                    val durDiff =
-                        validDuration?.let { exp ->
-                            val candSec = ((song.duration + 500L) / 1000L).toInt()
-                            abs(candSec - exp)
-                        }
-                    if (durDiff == null || durDiff <= 5) {
+                val durDiff =
+                    validDuration?.let { exp ->
+                        val candSec = ((song.duration + 500L) / 1000L).toInt()
+                        abs(candSec - exp)
+                    }
+                val durationCompatibleForInstrumental = durDiff == null || durDiff <= 5
+                val isInstrumentalPayload =
+                    (lyricPayload.nolyric == true && lyricPayload.yrc?.lyric.isNullOrBlank() && lyricPayload.lrc?.lyric.isNullOrBlank()) ||
+                        LyricsContentQualityGuard.isInstrumentalPlaceholderText(lyricPayload.lrc?.lyric) ||
+                        LyricsContentQualityGuard.isInstrumentalPlaceholderText(lyricPayload.yrc?.lyric)
+                if (isInstrumentalPayload) {
+                    if (durationCompatibleForInstrumental) {
                         sawConfirmedInstrumental = true
                     }
                     continue
                 }
                 val parsed = parseNetEaseLyricPayload(lyricPayload, allowSynced = allowSynced) ?: continue
+                val parsedText = parsed.lyrics?.lines?.joinToString("\n") { it.words }
+                if (LyricsContentQualityGuard.isInstrumentalPlaceholderText(parsedText)) {
+                    if (durationCompatibleForInstrumental) {
+                        sawConfirmedInstrumental = true
+                    }
+                    continue
+                }
                 return@suspendRunCatching NetEaseSearchResult.Found(parsed)
             }
 
@@ -746,6 +808,78 @@ class SimpMusicLyricsClient(
                 ?.uri
         }
 
+    suspend fun searchPaxsenixLyricsDetailed(
+        q_track: String,
+        q_artist: String,
+        durationSeconds: Int?,
+    ): Result<PaxsenixSearchResult> =
+        suspendRunCatching {
+            val validDuration = durationSeconds?.takeIf { it > 0 }
+            val candidates = LyricsQueryNormalizer.buildQueryCandidates(q_track, q_artist)
+            val rankedSongs = LinkedHashMap<String, Pair<AMSongResource, Boolean>>(8)
+
+            for ((track, artist) in candidates) {
+                if (track.isBlank()) continue
+                val query = if (artist.isBlank()) track else "$track $artist"
+                val response = lyricsService.searchAMSongs(query = query, limit = 6)
+                if (response.status.value !in 200..299) {
+                    if (response.status.value == 404 || response.status.value == 204) continue
+                    if (rankedSongs.isEmpty()) {
+                        throw SimpMusicLyricsApiException(response.status.value, "Apple Music search failed: ${response.status.value}")
+                    }
+                    continue
+                }
+                val parsed = CLIENT_TOLERANT_JSON.decodeFromString<AMSearchResponse>(response.bodyAsText())
+                val songMap = parsed.resources?.songs.orEmpty()
+                val ordered =
+                    parsed.results
+                        ?.songs
+                        ?.data
+                        ?.mapNotNull { songMap[it.id] }
+                        ?: songMap.values.toList()
+                for (entry in rankAMSongsForLyrics(ordered, q_track, q_artist, validDuration)) {
+                    if (!rankedSongs.containsKey(entry.first.id)) {
+                        rankedSongs[entry.first.id] = entry
+                    }
+                }
+                if (rankedSongs.values.any { it.second }) break
+            }
+
+            if (rankedSongs.isEmpty()) {
+                return@suspendRunCatching PaxsenixSearchResult.NotFound
+            }
+
+            for ((song, allowSynced) in rankedSongs.values.take(2)) {
+                val lyricResponse = lyricsService.getPaxsenixAppleMusicLyrics(song.id)
+                when (lyricResponse.status.value) {
+                    404, 204 -> continue
+                    !in 200..299 -> continue
+                }
+                val body = lyricResponse.bodyAsText()
+                if (body.isBlank()) continue
+                val payload = CLIENT_TOLERANT_JSON.decodeFromString<PaxsenixLyricsResponse>(body)
+                val parsed = parsePaxsenixLyrics(payload) ?: continue
+                val text = parsed.lyrics?.lines?.joinToString("\n") { it.words }
+                if (LyricsContentQualityGuard.isInstrumentalPlaceholderText(text)) continue
+                val finalLyrics =
+                    if (!allowSynced && parsed.lyrics?.syncType != "UNSYNCED") {
+                        parsed.copy(
+                            lyrics =
+                                parsed.lyrics?.copy(
+                                    syncType = "UNSYNCED",
+                                    lines = parsed.lyrics?.lines?.map { it.copy(startTimeMs = "0", endTimeMs = "0") },
+                                ),
+                        )
+                    } else {
+                        parsed
+                    }
+                if (!finalLyrics.lyrics?.lines.isNullOrEmpty()) {
+                    return@suspendRunCatching PaxsenixSearchResult.Found(finalLyrics)
+                }
+            }
+            PaxsenixSearchResult.NotFound
+        }
+
     private suspend inline fun <reified T> HttpResponse.bodyOrThrow(): T {
         if (this.status.value == 429) {
             stateMutex.withLock { tooManyRequest = true }
@@ -812,7 +946,7 @@ private val LRCLIB_LINE_TS_REGEX = Regex("""^\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?
 private const val LRCLIB_SUNG_OVERFLOW_TOLERANCE_MS = 300L
 private const val LRCLIB_ANY_OVERFLOW_TOLERANCE_MS = 1_500L
 private const val LRCLIB_TRUNCATED_MIN_DURATION_SEC = 90
-private const val LRCLIB_TRUNCATED_COVERAGE_THRESHOLD = 0.60
+private const val LRCLIB_TRUNCATED_COVERAGE_THRESHOLD = 0.68
 
 internal data class LrclibTimingMetrics(
     val overflowMs: Long,
@@ -872,17 +1006,98 @@ internal fun lrclibSyncedOverflowMs(
 ): Long = analyzeLrclibTiming(record, durationSeconds).overflowMs
 
 /**
- * Returns `true` when synced LRC lines appear to end far too early (< 60% of a >= 90s track),
- * signalling a likely truncated upload that should not short-circuit before scanning `/api/search`.
+ * Returns `true` when synced LRC lines appear to end far too early (< 68% of a >= 90s track)
+ * or miss >28% of the substantive lines present in the record's own [LrclibObject.plainLyrics].
  */
 internal fun isLrclibSyncedLikelyTruncated(
     record: LrclibObject,
     durationSeconds: Int?,
 ): Boolean {
-    val validDuration = durationSeconds?.takeIf { it >= LRCLIB_TRUNCATED_MIN_DURATION_SEC } ?: return false
     if (record.syncedLyrics.isNullOrBlank()) return false
+    val plainCount = countLrclibPlainLines(record.plainLyrics)
+    val syncedCount = countLrclibSyncedLines(record.syncedLyrics)
+    if (plainCount >= 8 && syncedCount in 1 until (plainCount * 0.72).toInt()) {
+        return true
+    }
+    val validDuration = durationSeconds?.takeIf { it >= LRCLIB_TRUNCATED_MIN_DURATION_SEC } ?: return false
     val maxSungStartMs = analyzeLrclibTiming(record, validDuration).maxSungStartMs
     return maxSungStartMs > 0L && maxSungStartMs < (validDuration * 1_000L * LRCLIB_TRUNCATED_COVERAGE_THRESHOLD).toLong()
+}
+
+internal fun countLrclibPlainLines(plainLyrics: String?): Int {
+    if (plainLyrics.isNullOrBlank()) return 0
+    return plainLyrics
+        .lineSequence()
+        .map { it.trim() }
+        .count { line ->
+            line.isNotEmpty() && !LyricsContentQualityGuard.isInstrumentalOnlyMarkerLine(line)
+        }
+}
+
+internal fun countLrclibSyncedLines(syncedLyrics: String?): Int {
+    if (syncedLyrics.isNullOrBlank()) return 0
+    return syncedLyrics
+        .lineSequence()
+        .count { rawLine ->
+            val match = LRCLIB_LINE_TS_REGEX.matchEntire(rawLine.trim()) ?: return@count false
+            val text = match.groupValues[4].trim()
+            text.isNotEmpty() && !LyricsContentQualityGuard.isInstrumentalOnlyMarkerLine(text)
+        }
+}
+
+internal fun rankAMSongsForLyrics(
+    songs: List<AMSongResource>,
+    expectedTrack: String,
+    expectedArtist: String,
+    validDuration: Int?,
+): List<Pair<AMSongResource, Boolean>> {
+    val scored = ArrayList<Triple<AMSongResource, Boolean, Int>>(songs.size)
+    for (song in songs) {
+        val songName = song.attributes?.name?.takeIf { it.isNotBlank() } ?: continue
+        val songArtist = song.attributes.artistName.orEmpty()
+        if (LyricsInstrumentalDetector.isExplicitlyInstrumentalTitle(songName) ||
+            songName.contains("伴奏") ||
+            songName.contains("纯音乐") ||
+            songName.contains("純音樂")
+        ) {
+            continue
+        }
+        if (!LyricsMetadataMatcher.titlesMatch(expectedTrack, songName)) continue
+        if (expectedArtist.isNotBlank() &&
+            songArtist.isNotBlank() &&
+            !LyricsMetadataMatcher.artistsMatch(expectedArtist, songArtist, expectedTrack)
+        ) {
+            continue
+        }
+        val candDurationSec =
+            song.attributes.durationInMillis
+                ?.let { ((it + 500L) / 1000L).toInt() }
+                ?.takeIf { it > 0 }
+        val durDiff =
+            if (validDuration != null && candDurationSec != null) {
+                abs(candDurationSec - validDuration)
+            } else {
+                null
+            }
+        if (durDiff != null && durDiff > 10) continue
+
+        val editionSyncedOk =
+            LyricsMetadataMatcher.editionsCompatibleForSync(
+                expectedTitle = expectedTrack,
+                candidateTitle = songName,
+                candidateAlbum = song.attributes.albumName,
+                durationDiffSeconds = durDiff,
+            )
+        val allowSynced = editionSyncedOk && (durDiff == null || durDiff <= 5)
+        scored.add(Triple(song, allowSynced, durDiff ?: 0))
+    }
+    return scored
+        .sortedWith(
+            compareBy<Triple<AMSongResource, Boolean, Int>>(
+                { !it.second },
+                { it.third },
+            ),
+        ).map { it.first to it.second }
 }
 
 private const val LRCLIB_SYNCED_DURATION_TOLERANCE_SECONDS = 5

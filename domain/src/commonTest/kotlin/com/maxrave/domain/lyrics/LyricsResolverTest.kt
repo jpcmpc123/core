@@ -57,6 +57,7 @@ class LyricsResolverTest {
         assertEquals(
             listOf(
                 LyricsSource.LRCLIB,
+                LyricsSource.PAXSENIX,
                 LyricsSource.UNISON,
                 LyricsSource.NETEASE,
                 LyricsSource.BETTER_LYRICS,
@@ -70,6 +71,7 @@ class LyricsResolverTest {
             listOf(
                 LyricsSource.YTM_OFFICIAL,
                 LyricsSource.LRCLIB,
+                LyricsSource.PAXSENIX,
                 LyricsSource.UNISON,
                 LyricsSource.NETEASE,
                 LyricsSource.SPOTIFY,
@@ -83,6 +85,7 @@ class LyricsResolverTest {
             listOf(
                 LyricsSource.BETTER_LYRICS,
                 LyricsSource.LRCLIB,
+                LyricsSource.PAXSENIX,
                 LyricsSource.UNISON,
                 LyricsSource.NETEASE,
                 LyricsSource.SPOTIFY,
@@ -1015,5 +1018,57 @@ class LyricsResolverTest {
                 ),
                 emittedTimes,
             )
+        }
+
+    @Test
+    fun truncatedSyncedCandidateDoesNotStopScanEarlyAndIsReplacedByCompleteSheet() =
+        runBlocking {
+            val truncatedLrc =
+                Lyrics(
+                    syncType = "RICH_SYNCED",
+                    lines =
+                        List(8) { idx ->
+                            val start = idx * 5_000L + 1_000L
+                            Line("0", start.toString(), words = "<00:01.00>Opening verse line $idx stays")
+                        },
+                )
+            val fullOfficial =
+                Lyrics(
+                    syncType = "UNSYNCED",
+                    lines =
+                        List(20) { idx ->
+                            when (idx) {
+                                18 -> Line("0", "0", words = "Penultimate outro line shining bright")
+                                19 -> Line("0", "0", words = "Final closing chorus forever tonight")
+                                else -> Line("0", "0", words = "Opening verse line $idx stays")
+                            }
+                        },
+                )
+            val resolver =
+                LyricsResolver(
+                    readCache = { null },
+                    fetchSource = { source, _ ->
+                        when (source) {
+                            LyricsSource.LRCLIB -> ProviderFetchOutcome.Success(truncatedLrc)
+                            LyricsSource.YTM_OFFICIAL -> {
+                                delay(40L)
+                                ProviderFetchOutcome.Success(fullOfficial)
+                            }
+                            else -> ProviderFetchOutcome.DefinitiveNotFound
+                        }
+                    },
+                    providerTimeoutMs = 500L,
+                    hedgeDelayMs = 20L,
+                )
+
+            val events =
+                withTimeout(2_000L) {
+                    resolver
+                        .resolve(request(preferred = LyricsSource.LRCLIB).copy(durationSeconds = 200))
+                        .toList()
+                }.filterIsInstance<LyricsResolutionEvent.Found>()
+
+            assertEquals(LyricsSource.YTM_OFFICIAL, events.last().resolution.source)
+            assertEquals(20, events.last().resolution.lyrics.lines?.size)
         }
 }

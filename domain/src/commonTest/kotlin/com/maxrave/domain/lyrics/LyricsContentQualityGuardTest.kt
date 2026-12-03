@@ -131,6 +131,65 @@ class LyricsContentQualityGuardTest {
         assertTrue(LyricsContentQualityGuard.isAcceptableContent(repetitiveChorus))
     }
 
+    @Test
+    fun rejectsChineseAndMultilingualInstrumentalPlaceholdersAsInvalid() {
+        val neteasePureMusic =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines = listOf(line("5940000", "纯音乐，请欣赏")),
+            )
+        assertTrue(LyricsContentQualityGuard.isInstrumentalOnlyLyrics(neteasePureMusic))
+        assertFalse(LyricsContentQualityGuard.isAcceptableContent(neteasePureMusic))
+        assertEquals(LyricsQuality.LEVEL_INVALID, LyricsQuality.level(neteasePureMusic))
+
+        val ptPureMusic =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines = listOf(line("5940000", "Música pura, aproveite")),
+            )
+        assertTrue(LyricsContentQualityGuard.isInstrumentalOnlyLyrics(ptPureMusic))
+        assertEquals(LyricsQuality.LEVEL_INVALID, LyricsQuality.level(ptPureMusic))
+
+        val enNoLyrics =
+            Lyrics(
+                syncType = "UNSYNCED",
+                lines =
+                    listOf(
+                        line("0", "Instrumental"),
+                        line("0", "No lyrics available"),
+                    ),
+            )
+        assertTrue(LyricsContentQualityGuard.isInstrumentalOnlyLyrics(enNoLyrics))
+        assertEquals(LyricsQuality.LEVEL_INVALID, LyricsQuality.level(enNoLyrics))
+    }
+
+    @Test
+    fun detectsTruncatedLyricsEndingComparedToVerifiedReference() {
+        val fullReference =
+            Lyrics(
+                syncType = "UNSYNCED",
+                lines =
+                    List(16) { idx ->
+                        when (idx) {
+                            14 -> line("0", "Final bridge leading home tonight")
+                            15 -> line("0", "We shine into the morning light")
+                            else -> line("0", "Verse line number $idx continues")
+                        }
+                    },
+            )
+        val cutCandidate =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    List(8) { idx ->
+                        line((idx * 4000).toString(), "Verse line number $idx continues")
+                    },
+            )
+        assertTrue(LyricsContentQualityGuard.isSignificantlyTruncatedAgainstReference(cutCandidate, fullReference))
+        assertFalse(LyricsContentQualityGuard.isSignificantlyTruncatedAgainstReference(fullReference, fullReference))
+        assertTrue(LyricsContentQualityGuard.isSyncedEndingPossiblyTruncated(cutCandidate, durationSeconds = 180))
+    }
+
     private fun line(
         startMs: String,
         words: String,

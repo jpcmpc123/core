@@ -17,6 +17,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.Parameters
 import io.ktor.http.contentType
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -28,8 +29,19 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.abs
+import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 private const val TAG = "FreeLyricsTranslator"
+
+// DeepL free neural endpoint (Chrome Extension keyless gateway) -> Microsoft Edge -> Google Translate.
+private const val DEEPL_TRANSLATE_URL = "https://oneshot-free.www.deepl.com/v1/translate"
+private const val DEEPL_EXTENSION_ORIGIN = "chrome-extension://cofdbpoegempjloogbagkncekinflcnj"
+private const val DEEPL_MAX_BATCH_ITEMS = 25
+private const val DEEPL_MAX_BATCH_CHARS = 1_400
+private val DEEPL_RATE_LIMIT_COOLDOWN = 60.seconds
 
 // Microsoft Edge's zero-auth public translation endpoint (replaces the discontinued /translate/auth JWT flow).
 private const val EDGE_TRANSLATE_URL = "https://edge.microsoft.com/translate/translatetext"
@@ -46,6 +58,44 @@ private const val EDGE_MAX_BATCH_CHARS = 35_000
 private const val GOOGLE_MAX_BATCH_ITEMS = 40
 private const val CONNECT_TIMEOUT_MS = 5_000L
 private const val REQUEST_TIMEOUT_MS = 10_000L
+
+@Serializable
+private data class DeepLAppInformation(
+    val app_version: String,
+    val app_build: String,
+    val app_name: String,
+    val os: String,
+    val os_version: String,
+    val device: String,
+    val instance_id: String,
+)
+
+@Serializable
+private data class DeepLTranslateRequest(
+    val text: List<String>,
+    val target_lang: String,
+    val usage_type: String,
+    val app_information: DeepLAppInformation,
+)
+
+@Serializable
+private data class DeepLTranslateResponse(
+    val translations: List<DeepLTranslationItem> = emptyList(),
+)
+
+@Serializable
+private data class DeepLTranslationItem(
+    val detected_source_language: String? = null,
+    val text: String = "",
+)
+
+private val DEEP_L_SUPPORTED_TARGETS =
+    setOf(
+        "AR", "BG", "CS", "DA", "DE", "EL", "EN", "EN-GB", "EN-US", "ES", "ET",
+        "FI", "FR", "HE", "HU", "ID", "IT", "JA", "KO", "LT", "LV", "NB", "NL",
+        "PL", "PT", "PT-BR", "PT-PT", "RO", "RU", "SK", "SL", "SV", "TH", "TR",
+        "UK", "VI", "ZH", "ZH-HANS", "ZH-HANT",
+    )
 
 private val RICH_SYNC_TAG_REGEX = Regex("""<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>""")
 private val SPAN_TAG_REGEX = Regex("""<span\s+id=["']?(\d+)["']?[^>]*>(.*?)</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -121,6 +171,11 @@ internal data class GoogleBatchTranslation(
 )
 
 internal interface FreeTranslationTransport {
+    suspend fun translateDeepL(
+        targetLanguage: String,
+        texts: List<String>,
+    ): Pair<Int, String> = 501 to ""
+
     suspend fun translateEdge(
         targetLanguage: String,
         texts: List<String>,
@@ -141,12 +196,10 @@ internal interface FreeTranslationTransport {
  * Free, zero-API-key neural lyrics translator designed for natural, context-aware translations
  * (especially `pt-BR`) while preserving 100% 1-to-1 line timestamp alignment:
  *
- * 1. **Primary:** Microsoft Edge's public zero-auth neural endpoint
- *    (`edge.microsoft.com/translate/translatetext`), grouping deduplicated stanzas and merging
- *    genuine mid-clause enjambments into complete sentences before splitting back onto the
- *    original timestamps. Colloquial English contractions & common pop idioms are lightly normalized
- *    when targeting Portuguese.
- * 2. **Fallback:** Google Translate (`translate_a/single` -> `clients5.google.com/translate_a/t`
+ * 1. **Primary:** DeepL keyless neural gateway (`oneshot-free.www.deepl.com/v1/translate`) with
+ *    exact 1:1 batch JSON segment arrays, enjambment context, and 60s rate-limit cooldown.
+ * 2. **Secondary:** Microsoft Edge's zero-auth neural endpoint (`edge.microsoft.com/translate/translatetext`).
+ * 3. **Fallback:** Google Translate (`translate_a/single` -> `clients5.google.com/translate_a/t`
  *    with `<span id="k">...</span>` stanza HTML context).
  *
  * Reuses the caller's existing [HttpClient] (zero extra engines/thread pools).
@@ -157,6 +210,7 @@ internal class FreeLyricsTranslator {
             ignoreUnknownKeys = true
             isLenient = true
         }
+    private var deepLCooldownMark: TimeMark? = null
 
     suspend fun translate(
         httpClient: HttpClient,
@@ -184,6 +238,7 @@ internal class FreeLyricsTranslator {
             throw IllegalStateException("No translatable lyrics lines found")
         }
 
+        val normalizedDeepLTarget = normalizeDeepLTargetLanguage(targetLanguage)
         val normalizedEdgeTarget = normalizeEdgeTargetLanguage(targetLanguage)
         val normalizedGoogleTarget = normalizeGoogleTargetLanguage(targetLanguage)
         val targetBase = normalizeBaseLanguage(targetLanguage)
@@ -197,7 +252,43 @@ internal class FreeLyricsTranslator {
         }
         val uniqueList = uniqueStanzas.values.toList()
 
-        // 1) Primary: Microsoft Edge zero-auth neural translator with stanza & enjambment context.
+        // 1) Primary: DeepL keyless neural translator (highest nuance & zero line-alignment drift).
+        val deepLOnCooldown = deepLCooldownMark?.let { it.elapsedNow() < DEEPL_RATE_LIMIT_COOLDOWN } == true
+        val deepLResult =
+            if (!deepLOnCooldown && normalizedDeepLTarget != null) {
+                try {
+                    translateViaDeepL(
+                        transport = transport,
+                        uniqueStanzas = uniqueList,
+                        deepLTarget = normalizedDeepLTarget,
+                        googleTargetLanguage = normalizedGoogleTarget,
+                        targetBase = targetBase,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Logger.d(TAG, "DeepL translation skipped, falling back to Edge: ${t.message}")
+                    null
+                }
+            } else {
+                null
+            }
+
+        if (deepLResult != null) {
+            return when (deepLResult) {
+                is StanzaTranslationOutcome.AlreadyInTarget ->
+                    LyricsTranslationResult.AlreadyInTargetLanguage(deepLResult.detectedLanguage)
+
+                is StanzaTranslationOutcome.Success ->
+                    LyricsTranslationResult.Translated(
+                        lyrics = buildTranslatedLyrics(lyrics, stanzas, deepLResult.translatedByKey),
+                        detectedSourceLanguage = deepLResult.detectedLanguage,
+                        sourceEngine = "deepl",
+                    )
+            }
+        }
+
+        // 2) Secondary: Microsoft Edge zero-auth neural translator with stanza & enjambment context.
         val edgeResult =
             try {
                 translateViaEdge(
@@ -228,7 +319,7 @@ internal class FreeLyricsTranslator {
             }
         }
 
-        // 2) Fallback: Google Translate (gtx batch -> clients5 stanza HTML context).
+        // 3) Fallback: Google Translate (gtx batch -> clients5 stanza HTML context).
         val googleResult = translateViaGoogle(transport, uniqueList, normalizedGoogleTarget, targetBase)
         return when (googleResult) {
             is StanzaTranslationOutcome.AlreadyInTarget ->
@@ -252,6 +343,137 @@ internal class FreeLyricsTranslator {
             val translatedByKey: Map<String, List<String>>,
             val detectedLanguage: String?,
         ) : StanzaTranslationOutcome
+    }
+
+    private suspend fun executeDeepLRequest(
+        transport: FreeTranslationTransport,
+        targetLanguage: String,
+        texts: List<String>,
+    ): List<DeepLTranslationItem> {
+        val (status, body) = transport.translateDeepL(targetLanguage, texts)
+        if (status == 429 || status == 456) {
+            deepLCooldownMark = TimeSource.Monotonic.markNow()
+            throw IllegalStateException("DeepL translator rate-limited HTTP $status")
+        }
+        if (status !in 200..299) {
+            throw IllegalStateException("DeepL translator HTTP $status")
+        }
+        val parsed = json.decodeFromString<DeepLTranslateResponse>(body)
+        if (parsed.translations.size != texts.size) {
+            throw IllegalStateException("DeepL count mismatch: ${parsed.translations.size} != ${texts.size}")
+        }
+        return parsed.translations
+    }
+
+    private suspend fun translateViaDeepL(
+        transport: FreeTranslationTransport,
+        uniqueStanzas: List<LyricStanza>,
+        deepLTarget: String,
+        googleTargetLanguage: String,
+        targetBase: String,
+    ): StanzaTranslationOutcome {
+        val segmentsByStanza =
+            uniqueStanzas.map { stanza ->
+                val preNormalized = stanza.lines.map { preNormalizeForTranslation(it.cleanedText, targetBase) }
+                buildLogicalSegments(preNormalized)
+            }
+        val flatSegments = segmentsByStanza.flatten()
+        val flatTexts = flatSegments.map { it.mergedText }
+        val items = ArrayList<DeepLTranslationItem>(flatTexts.size)
+        var cursor = 0
+        while (cursor < flatTexts.size) {
+            val batch = ArrayList<String>()
+            var batchChars = 0
+            while (cursor < flatTexts.size &&
+                batch.size < DEEPL_MAX_BATCH_ITEMS &&
+                (batch.isEmpty() || batchChars + flatTexts[cursor].length <= DEEPL_MAX_BATCH_CHARS)
+            ) {
+                val entry = flatTexts[cursor]
+                batch.add(entry)
+                batchChars += entry.length
+                cursor++
+            }
+            items.addAll(executeDeepLRequest(transport, deepLTarget, batch))
+        }
+
+        // Compute dominant source language weighted by stanza length.
+        val stanzaLanguages = ArrayList<String?>(uniqueStanzas.size)
+        var langOffset = 0
+        segmentsByStanza.forEach { segs ->
+            val stanzaItems = items.subList(langOffset, langOffset + segs.size)
+            langOffset += segs.size
+            stanzaLanguages.add(stanzaItems.firstNotNullOfOrNull { it.detected_source_language?.takeIf { l -> l.isNotBlank() } })
+        }
+        val dominantLang = detectDominantLanguage(uniqueStanzas, stanzaLanguages)
+        if (dominantLang != null && normalizeBaseLanguage(dominantLang) == targetBase) {
+            return StanzaTranslationOutcome.AlreadyInTarget(dominantLang)
+        }
+
+        val translatedByKey = HashMap<String, List<String>>(uniqueStanzas.size)
+        val unsplitRepairSegments = mutableListOf<Triple<String, Int, LogicalSegment>>()
+        var segCursor = 0
+        uniqueStanzas.forEachIndexed { idx, stanza ->
+            val segments = segmentsByStanza[idx]
+            val segTranslations = items.subList(segCursor, segCursor + segments.size).map { it.text.trim() }
+            segCursor += segments.size
+            val expanded = expandSegmentsToLines(segTranslations, segments)
+            // Track any enjambed line slot that collapsed blank due to short translation.
+            var lineOffset = 0
+            segments.forEach { seg ->
+                if (seg.lineCount > 1) {
+                    val slice = expanded.subList(lineOffset, lineOffset + seg.lineCount)
+                    if (slice.any { it.isBlank() }) {
+                        unsplitRepairSegments.add(Triple(stanza.dedupeKey, lineOffset, seg))
+                    }
+                }
+                lineOffset += seg.lineCount
+            }
+            translatedByKey[stanza.dedupeKey] = expanded
+        }
+
+        // If an enjambed segment produced fewer translated words than lines, translate its lines 1:1.
+        if (unsplitRepairSegments.isNotEmpty()) {
+            val lineBatch = unsplitRepairSegments.flatMap { it.third.lineTexts }
+            val repairedItems =
+                runCatching {
+                    val out = ArrayList<String>(lineBatch.size)
+                    var c = 0
+                    while (c < lineBatch.size) {
+                        val sub = lineBatch.subList(c, minOf(c + DEEPL_MAX_BATCH_ITEMS, lineBatch.size))
+                        out.addAll(executeDeepLRequest(transport, deepLTarget, sub).map { it.text.trim() })
+                        c += sub.size
+                    }
+                    out
+                }.getOrNull()
+            if (repairedItems != null && repairedItems.size == lineBatch.size) {
+                var offset = 0
+                unsplitRepairSegments.forEach { (key, startIdx, seg) ->
+                    val current = translatedByKey[key]?.toMutableList() ?: return@forEach
+                    val slice = repairedItems.subList(offset, offset + seg.lineCount)
+                    offset += seg.lineCount
+                    if (slice.all { it.isNotBlank() }) {
+                        slice.forEachIndexed { localIdx, text ->
+                            current[startIdx + localIdx] = text
+                        }
+                        translatedByKey[key] = current
+                    }
+                }
+            }
+        }
+
+        healArtificialDuplicateTranslations(
+            uniqueStanzas = uniqueStanzas,
+            translatedByKey = translatedByKey,
+            targetBase = targetBase,
+            secondOpinionTranslate = { sources ->
+                translateGooglePlainBatch(transport, googleTargetLanguage, sources).lines
+            },
+        )
+
+        return StanzaTranslationOutcome.Success(
+            translatedByKey = translatedByKey,
+            detectedLanguage = dominantLang,
+        )
     }
 
     private suspend fun executeEdgeRequest(
@@ -518,6 +740,48 @@ internal class FreeLyricsTranslator {
 private class KtorFreeTranslationTransport(
     private val httpClient: HttpClient,
 ) : FreeTranslationTransport {
+    private val instanceId: String by lazy { generateDeepLInstanceId() }
+    private val deepLJson =
+        Json {
+            encodeDefaults = true
+            ignoreUnknownKeys = true
+        }
+
+    override suspend fun translateDeepL(
+        targetLanguage: String,
+        texts: List<String>,
+    ): Pair<Int, String> {
+        val payload =
+            DeepLTranslateRequest(
+                text = texts,
+                target_lang = targetLanguage,
+                usage_type = "translate",
+                app_information =
+                    DeepLAppInformation(
+                        app_version = "1.59.0",
+                        app_build = "10059000",
+                        app_name = "chromeExtension",
+                        os = "macOS",
+                        os_version = "10.15.7",
+                        device = "MacIntel",
+                        instance_id = instanceId,
+                    ),
+            )
+        val response =
+            httpClient.post(DEEPL_TRANSLATE_URL) {
+                header(HttpHeaders.Origin, DEEPL_EXTENSION_ORIGIN)
+                header(HttpHeaders.Authorization, "None")
+                contentType(ContentType.Application.Json)
+                setBody(deepLJson.encodeToString(payload))
+                timeout {
+                    connectTimeoutMillis = CONNECT_TIMEOUT_MS
+                    requestTimeoutMillis = REQUEST_TIMEOUT_MS
+                    socketTimeoutMillis = REQUEST_TIMEOUT_MS
+                }
+            }
+        return response.status.value to response.bodyAsText()
+    }
+
     override suspend fun translateEdge(
         targetLanguage: String,
         texts: List<String>,
@@ -713,8 +977,33 @@ internal fun splitTranslatedProportionally(
 
     val words = translated.split(MULTI_SPACE_REGEX).filter { it.isNotEmpty() }
     if (words.size < partCount) {
-        // Fewer words than lines: keep full phrase on first line and empty suffix lines.
-        return List(partCount) { if (it == 0) translated else "" }
+        if (words.size == 1 && translated.trim().length >= partCount * 2 && !translated.trim().any { it.isWhitespace() }) {
+            val compact = translated.trim()
+            val totalOrigChars = originalParts.sumOf { it.length.coerceAtLeast(1) }.toFloat()
+            val out = ArrayList<String>(partCount)
+            var charCursor = 0
+            var cum = 0f
+            for (p in 0 until partCount - 1) {
+                cum += originalParts[p].length.coerceAtLeast(1)
+                val end = (compact.length * (cum / totalOrigChars)).toInt().coerceIn(charCursor + 1, compact.length - (partCount - 1 - p))
+                out.add(compact.substring(charCursor, end))
+                charCursor = end
+            }
+            out.add(compact.substring(charCursor))
+            return out
+        }
+        val spread = MutableList(partCount) { "" }
+        words.forEachIndexed { idx, w ->
+            val targetIdx =
+                if (words.size <= 1) {
+                    0
+                } else {
+                    ((idx.toFloat() / (words.size - 1)) * (partCount - 1)).toInt().coerceIn(0, partCount - 1)
+                }
+            spread[targetIdx] =
+                if (spread[targetIdx].isEmpty()) w else "${spread[targetIdx]} $w"
+        }
+        return spread
     }
 
     val totalChars = originalParts.sumOf { it.length.coerceAtLeast(1) }.toFloat()
@@ -777,6 +1066,31 @@ internal fun splitTranslatedProportionally(
     }
     result.add(words.subList(wordCursor, words.size).joinToString(" "))
     return result
+}
+
+internal fun normalizeDeepLTargetLanguage(language: String): String? {
+    val cleaned = language.trim().replace('_', '-').uppercase()
+    if (cleaned.isEmpty()) return "PT-BR"
+    val candidate =
+        when (cleaned) {
+            "PT", "PT-BR" -> "PT-BR"
+            "PT-PT" -> "PT-PT"
+            "EN" -> "EN-US"
+            "ZH", "ZH-CN", "ZH-HANS" -> "ZH-HANS"
+            "ZH-TW", "ZH-HK", "ZH-HANT" -> "ZH-HANT"
+            "IW" -> "HE"
+            "IN" -> "ID"
+            else -> cleaned
+        }
+    if (candidate in DEEP_L_SUPPORTED_TARGETS) return candidate
+    val base = candidate.substringBefore('-')
+    return if (base in DEEP_L_SUPPORTED_TARGETS) base else null
+}
+
+private fun generateDeepLInstanceId(): String {
+    val hex = "0123456789abcdef"
+    fun part(len: Int): String = buildString(len) { repeat(len) { append(hex[Random.nextInt(16)]) } }
+    return "${part(8)}-${part(4)}-4${part(3)}-a${part(3)}-${part(12)}"
 }
 
 internal fun normalizeEdgeTargetLanguage(language: String): String {
@@ -960,7 +1274,7 @@ internal fun buildTranslatedLyrics(
             val translated =
                 com.maxrave.domain.lyrics.LyricsHeaderSanitizer
                     .cleanTranslatedLinePunctuation(translatedLines.getOrNull(localIdx).orEmpty())
-            if (translated.isNotEmpty() && !isSameTextNormalized(origLine.cleanedText, translated)) {
+            if (translated.isNotEmpty()) {
                 translatedByIndex[origLine.originalIndex] = translated
             }
         }

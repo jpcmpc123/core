@@ -2,7 +2,13 @@ package org.simpmusic.lyrics.parser
 
 import com.maxrave.domain.extension.decodeHtmlEntities
 import com.maxrave.logger.Logger
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
 import org.simpmusic.lyrics.domain.Lyrics
+import org.simpmusic.lyrics.models.response.PaxsenixLyricsResponse
+import org.simpmusic.lyrics.models.response.PaxsenixSyllable
 
 private const val TAG = "LrcTextParser"
 
@@ -479,15 +485,53 @@ fun parseTtmlLyrics(data: String): Lyrics {
 
         val spans = extractTtmlLeafSpans(innerContent)
         if (spans.isNotEmpty()) {
-            val tokens = ArrayList<Pair<Long, StringBuilder>>(spans.size)
-            var lastTokenSpanEnd = -1
+            val tokens = ArrayList<Pair<Long, StringBuilder>>(spans.size + 4)
+            var lastRawOffset = 0
             var lastSpanEndedWithSpace = false
             var minSpanBegin = Long.MAX_VALUE
             var maxSpanEnd = 0L
+            var prevSpanEndOrBegin: Long? = null
+
+            fun extractGapText(rawGap: String): String {
+                val withoutIgnored = TTML_IGNORED_SPAN_REGEX.replace(rawGap, "")
+                val withSpaces = TTML_BR_TAG_REGEX.replace(withoutIgnored, " ")
+                return decodeHtmlEntities(TTML_ANY_TAG_REGEX.replace(withSpaces, ""))
+            }
+
+            fun appendUntimedFragment(
+                fragment: String,
+                defaultBeginMs: Long,
+            ) {
+                if (fragment.trim().isEmpty()) return
+                val parts = fragment.trim().split(MULTI_SPACE_REGEX).filter { it.isNotEmpty() }
+                if (parts.isEmpty()) return
+                val startsAttached = !fragment.first().isWhitespace() && tokens.isNotEmpty() && !lastSpanEndedWithSpace
+                parts.forEachIndexed { index, part ->
+                    if (index == 0 && startsAttached) {
+                        tokens.last().second.append(part)
+                    } else {
+                        tokens.add(defaultBeginMs to StringBuilder(part))
+                    }
+                }
+                lastSpanEndedWithSpace = fragment.lastOrNull()?.isWhitespace() == true
+            }
 
             for (span in spans) {
                 if (span.beginMs < minSpanBegin) minSpanBegin = span.beginMs
                 if (span.endMs != null && span.endMs > maxSpanEnd) maxSpanEnd = span.endMs
+
+                val gapRaw =
+                    if (lastRawOffset <= span.rawStartOffset) {
+                        innerContent.substring(lastRawOffset, span.rawStartOffset)
+                    } else {
+                        ""
+                    }
+                val gapPlain = extractGapText(gapRaw)
+                if (gapPlain.trim().isNotEmpty()) {
+                    appendUntimedFragment(gapPlain, span.beginMs)
+                } else if (gapPlain.any { it.isWhitespace() } || TTML_BR_TAG_REGEX.containsMatchIn(gapRaw)) {
+                    lastSpanEndedWithSpace = true
+                }
 
                 val rawSlice = TTML_BR_TAG_REGEX.replace(innerContent.substring(span.openEndOffset, span.closeStartOffset), " ")
                 val plain = decodeHtmlEntities(TTML_ANY_TAG_REGEX.replace(rawSlice, ""))
@@ -497,19 +541,13 @@ fun parseTtmlLyrics(data: String): Lyrics {
                     if (plain.any { it.isWhitespace() }) {
                         lastSpanEndedWithSpace = true
                     }
-                    lastTokenSpanEnd = span.rawEndOffset
+                    lastRawOffset = span.rawEndOffset
+                    prevSpanEndOrBegin = span.endMs ?: span.beginMs
                     continue
                 }
 
-                val gap =
-                    if (lastTokenSpanEnd >= 0 && lastTokenSpanEnd <= span.rawStartOffset) {
-                        innerContent.substring(lastTokenSpanEnd, span.rawStartOffset)
-                    } else {
-                        ""
-                    }
-                val gapHasSpace = gap.any { it.isWhitespace() } || TTML_BR_TAG_REGEX.containsMatchIn(gap)
                 val startsWithSpace = plain.firstOrNull()?.isWhitespace() == true
-                val isSeparateWord = tokens.isEmpty() || lastSpanEndedWithSpace || gapHasSpace || startsWithSpace
+                val isSeparateWord = tokens.isEmpty() || lastSpanEndedWithSpace || startsWithSpace
 
                 if (isSeparateWord) {
                     tokens.add(span.beginMs to StringBuilder(trimmed))
@@ -517,7 +555,16 @@ fun parseTtmlLyrics(data: String): Lyrics {
                     tokens.last().second.append(trimmed)
                 }
                 lastSpanEndedWithSpace = plain.lastOrNull()?.isWhitespace() == true
-                lastTokenSpanEnd = span.rawEndOffset
+                lastRawOffset = span.rawEndOffset
+                prevSpanEndOrBegin = span.endMs ?: span.beginMs
+            }
+
+            if (lastRawOffset < innerContent.length) {
+                val tailPlain = extractGapText(innerContent.substring(lastRawOffset))
+                val tailTs = prevSpanEndOrBegin ?: attrEnd ?: attrBegin ?: spans.last().beginMs
+                if (tailPlain.trim().isNotEmpty()) {
+                    appendUntimedFragment(tailPlain, tailTs)
+                }
             }
 
             val lineBegin = attrBegin ?: if (minSpanBegin != Long.MAX_VALUE) minSpanBegin else null
@@ -536,6 +583,20 @@ fun parseTtmlLyrics(data: String): Lyrics {
                         words = words,
                     ),
                 )
+            } else if (lineBegin != null) {
+                val withoutIgnored = TTML_IGNORED_SPAN_REGEX.replace(innerContent, "")
+                val withLineSpaces = TTML_BR_TAG_REGEX.replace(withoutIgnored, " ")
+                val plainText = decodeHtmlEntities(TTML_ANY_TAG_REGEX.replace(withLineSpaces, "")).trim()
+                if (plainText.isNotBlank()) {
+                    linesLyrics.add(
+                        Lyrics.LyricsX.Line(
+                            startTimeMs = lineBegin.toString(),
+                            endTimeMs = lineEnd.toString(),
+                            syllables = listOf(),
+                            words = plainText,
+                        ),
+                    )
+                }
             }
         } else if (attrBegin != null) {
             val withoutIgnored = TTML_IGNORED_SPAN_REGEX.replace(innerContent, "")
@@ -738,4 +799,130 @@ private fun parseTtmlDurationSeconds(raw: String): Int? {
     }
     val ms = parseTtmlTime(cleaned)
     return (ms / 1000L).toInt().takeIf { it > 0 }
+}
+
+private val PAXS_JSON =
+    Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+fun parsePaxsenixLyrics(payload: PaxsenixLyricsResponse): Lyrics? {
+    if (payload.type.equals("None", ignoreCase = true)) {
+        return payload.plain?.takeIf { it.isNotBlank() }?.let { parseUnsyncedLyrics(it) }
+    }
+
+    payload.ttmlContent?.takeIf { it.isNotBlank() }?.let { ttml ->
+        val parsed = parseTtmlLyrics(ttml)
+        if (!parsed.lyrics?.lines.isNullOrEmpty()) return parsed
+    }
+
+    payload.elrcMultiPerson?.takeIf { it.isNotBlank() }?.let { elrc ->
+        parsePaxsenixElrc(elrc)?.let { return it }
+    }
+
+    payload.elrc?.takeIf { it.isNotBlank() }?.let { elrc ->
+        parsePaxsenixElrc(elrc)?.let { return it }
+    }
+
+    if (payload.content.isNotEmpty()) {
+        val parsedContent = parsePaxsenixContentLines(payload)
+        if (parsedContent != null) return parsedContent
+    }
+
+    return payload.plain
+        ?.takeIf { it.isNotBlank() }
+        ?.let { parseUnsyncedLyrics(it) }
+        ?.takeIf { !it.lyrics?.lines.isNullOrEmpty() }
+}
+
+private fun parsePaxsenixElrc(rawElrc: String): Lyrics? {
+    val cleaned =
+        rawElrc
+            .lineSequence()
+            .map { VOICE_MARKER_REGEX.replace(it, "") }
+            .joinToString("\n")
+    if (RICH_SYNC_WORD_TAG_REGEX.containsMatchIn(cleaned)) {
+        val rich = parseRichSyncLyrics(cleaned)
+        if (!rich.lyrics?.lines.isNullOrEmpty()) return rich
+    }
+    val synced = parseSyncedLyrics(cleaned)
+    if (!synced.lyrics?.lines.isNullOrEmpty()) return synced
+    return null
+}
+
+private fun parsePaxsenixContentLines(payload: PaxsenixLyricsResponse): Lyrics? {
+    val parsedLines = ArrayList<Lyrics.LyricsX.Line>(payload.content.size)
+    var hasWordTiming = false
+
+    for (entry in payload.content) {
+        val startMs = entry.timestamp?.coerceAtLeast(0L) ?: continue
+        val endMs = (entry.endtime ?: startMs).coerceAtLeast(startMs)
+        when (val textEl = entry.text) {
+            is JsonPrimitive -> {
+                val cleanText = cleanInlineLyricText(decodeHtmlEntities(textEl.content))
+                if (cleanText.isNotBlank()) {
+                    parsedLines.add(
+                        Lyrics.LyricsX.Line(
+                            startTimeMs = startMs.toString(),
+                            endTimeMs = endMs.toString(),
+                            syllables = listOf(),
+                            words = cleanText,
+                        ),
+                    )
+                }
+            }
+            is JsonArray -> {
+                val syllables =
+                    textEl.mapNotNull { item ->
+                        runCatching { PAXS_JSON.decodeFromJsonElement<PaxsenixSyllable>(item) }.getOrNull()
+                    }
+                val tokens = ArrayList<Pair<Long, StringBuilder>>(syllables.size)
+                var prevEndedWithSpace = true
+                for (syllable in syllables) {
+                    val raw = decodeHtmlEntities(syllable.text)
+                    val trimmed = raw.trim()
+                    if (trimmed.isEmpty()) {
+                        if (raw.any { it.isWhitespace() }) prevEndedWithSpace = true
+                        continue
+                    }
+                    val ts = (syllable.timestamp ?: startMs).coerceAtLeast(0L)
+                    val startsWithSpace = raw.firstOrNull()?.isWhitespace() == true
+                    val isPart = syllable.part == true
+                    if (tokens.isEmpty() || (!isPart && (prevEndedWithSpace || startsWithSpace))) {
+                        tokens.add(ts to StringBuilder(trimmed))
+                    } else {
+                        tokens.last().second.append(trimmed)
+                    }
+                    prevEndedWithSpace = raw.lastOrNull()?.isWhitespace() == true || !isPart
+                }
+                if (tokens.isNotEmpty()) {
+                    hasWordTiming = true
+                    val words =
+                        tokens.joinToString(" ") { (ts, sb) ->
+                            "<${formatMsToLrc(ts)}>$sb"
+                        }
+                    parsedLines.add(
+                        Lyrics.LyricsX.Line(
+                            startTimeMs = startMs.toString(),
+                            endTimeMs = endMs.toString(),
+                            syllables = listOf(),
+                            words = words,
+                        ),
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    if (parsedLines.isEmpty()) return null
+    val sorted = parsedLines.sortedBy { it.startTimeMs.toLongOrNull() ?: 0L }
+    return Lyrics(
+        lyrics =
+            Lyrics.LyricsX(
+                lines = sorted,
+                syncType = if (hasWordTiming) "RICH_SYNCED" else "LINE_SYNCED",
+            ),
+    )
 }

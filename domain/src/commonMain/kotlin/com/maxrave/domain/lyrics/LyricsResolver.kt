@@ -467,16 +467,33 @@ class LyricsResolver(
                                 lyrics = outcome.lyrics,
                                 durationSeconds = request.durationSeconds,
                             )
+                        val truncatedAgainstVerified =
+                            verifiedBestLyrics != null &&
+                                LyricsContentQualityGuard.isSignificantlyTruncatedAgainstReference(
+                                    candidate = outcome.lyrics,
+                                    reference = verifiedBestLyrics,
+                                )
                         val needsConsensus = source.isBlindMetadataSource() || outcome.requiresVerification
                         val conflictsWithVerified =
                             !source.isCatalogVerified() &&
                                 !needsConsensus &&
                                 verifiedBestLyrics != null &&
                                 LyricsIdentityGuard.checkTextualConsensus(verifiedBestLyrics, outcome.lyrics) == TextualConsensus.CONFLICT
-                        if (candidateLevel > LyricsQuality.LEVEL_INVALID && !contradicts && !brokenTiming && !conflictsWithVerified) {
+                        if (candidateLevel > LyricsQuality.LEVEL_INVALID &&
+                            !contradicts &&
+                            !brokenTiming &&
+                            !conflictsWithVerified &&
+                            !truncatedAgainstVerified
+                        ) {
                             val candidateOverflow =
                                 LyricsQuality.hasSyncedTimestampOverflow(outcome.lyrics, request.durationSeconds)
-                            if (source.isCatalogVerified() && verifiedBestLyrics == null) {
+                            val candidatePossiblyTruncated =
+                                LyricsContentQualityGuard.isSyncedEndingPossiblyTruncated(outcome.lyrics, request.durationSeconds)
+                            if (source.isCatalogVerified() &&
+                                (verifiedBestLyrics == null ||
+                                    LyricsContentQualityGuard.countSubstantiveLines(outcome.lyrics) >
+                                    LyricsContentQualityGuard.countSubstantiveLines(verifiedBestLyrics))
+                            ) {
                                 verifiedBestLyrics = outcome.lyrics
                             }
 
@@ -521,6 +538,22 @@ class LyricsResolver(
                                     )
                                 } else {
                                     val signature = LyricsQuality.contentSignature(outcome.lyrics)
+                                    val currentTruncatedByCandidate =
+                                        currentBestLyrics != null &&
+                                            source.isCatalogVerified() &&
+                                            LyricsContentQualityGuard.isSignificantlyTruncatedAgainstReference(
+                                                candidate = currentBestLyrics,
+                                                reference = outcome.lyrics,
+                                            )
+                                    val currentSuspectTimingFixed =
+                                        currentBestLyrics != null &&
+                                            candidateLevel == currentBestLevel &&
+                                            !candidateOverflow &&
+                                            !candidatePossiblyTruncated &&
+                                            LyricsContentQualityGuard.isSyncedEndingPossiblyTruncated(
+                                                currentBestLyrics,
+                                                request.durationSeconds,
+                                            )
                                     val isStaleMigrationReplace =
                                         currentFromCache &&
                                             request.revalidateStaleCache &&
@@ -545,7 +578,14 @@ class LyricsResolver(
                                             activeSource != null &&
                                             !activeSource.isCatalogVerified() &&
                                             LyricsIdentityGuard.checkTextualConsensus(outcome.lyrics, currentBestLyrics) == TextualConsensus.CONFLICT
-                                    if (isUpgrade || isTimingFix || isSameTierCacheRefresh || isIdentityCorrection || isStaleMigrationReplace) {
+                                    if (isUpgrade ||
+                                        isTimingFix ||
+                                        isSameTierCacheRefresh ||
+                                        isIdentityCorrection ||
+                                        isStaleMigrationReplace ||
+                                        currentTruncatedByCandidate ||
+                                        currentSuspectTimingFixed
+                                    ) {
                                         emitCandidate(
                                             resolution =
                                                 LyricsResolution(
@@ -573,8 +613,14 @@ class LyricsResolver(
                 tryFlushPendingBlindCandidate()
                 tryFlushEarlyHeldFallback()
 
+                val currentPossiblyTruncated =
+                    LyricsContentQualityGuard.isSyncedEndingPossiblyTruncated(
+                        lyrics = currentBestLyrics,
+                        durationSeconds = request.durationSeconds,
+                    )
                 if (currentBestLevel >= LyricsQuality.LEVEL_RICH_SYNCED &&
                     !currentBestOverflow &&
+                    !currentPossiblyTruncated &&
                     (!currentFromCache || !request.revalidateStaleCache || onlineAcceptedAny)
                 ) {
                     earlyReleaseJob?.cancel()
@@ -584,12 +630,13 @@ class LyricsResolver(
                     break
                 }
 
-                // If primary finished (with not-found, < RICH_SYNCED, or overflowing timestamps),
+                // If primary finished (with not-found, < RICH_SYNCED, or overflowing/possibly-truncated timestamps),
                 // or a blind/unverified candidate needs verification, or we have no synced lyrics yet: launch others immediately.
                 if (source == primary ||
                     currentBestLyrics == null ||
                     pendingBlindCandidate != null ||
                     pendingUnsyncedCandidate != null ||
+                    currentPossiblyTruncated ||
                     (currentFromCache && request.revalidateStaleCache && !onlineAcceptedAny)
                 ) {
                     val allowMoreSources =
@@ -597,6 +644,7 @@ class LyricsResolver(
                             request.allowUpgradeScan ||
                             request.revalidateStaleCache ||
                             currentBestOverflow ||
+                            currentPossiblyTruncated ||
                             (pendingBlindCandidate != null && hasPendingVerificationSource()) ||
                             (pendingUnsyncedCandidate != null && hasPendingSyncedSource())
                     if (allowMoreSources) {
@@ -615,14 +663,26 @@ class LyricsResolver(
             tryFlushPendingBlindCandidate()
 
             // Official static lyrics fallback (YouTube Music Musixmatch/LyricFind -> held online UNSYNCED -> Letras.mus.br):
-            // queried/flushed only when no online synced provider matched cleanly (including Live/Remix tracks
-            // where stale cache must be superseded by accurate unsynced lyrics).
-            if (currentBestLyrics == null || (currentFromCache && request.revalidateStaleCache && !onlineAcceptedAny)) {
+            // queried/flushed only when no online synced provider matched cleanly (or when active lyrics appear truncated
+            // compared to an official complete sheet).
+            val activeBest = currentBestLyrics
+            val activeLooksSuspect =
+                activeBest == null ||
+                    (currentFromCache && request.revalidateStaleCache && !onlineAcceptedAny) ||
+                    LyricsContentQualityGuard.isSyncedEndingPossiblyTruncated(activeBest, request.durationSeconds)
+            if (activeLooksSuspect) {
                 if (!ytmOfficialJudgeChecked || !letrasJudgeChecked) {
                     ensureFallbackJudgesChecked()
                 }
                 val fallbackPair = bestFallbackJudgeResolution()
-                if (fallbackPair != null) {
+                val activeTruncatedAgainstFallback =
+                    activeBest != null &&
+                        fallbackPair != null &&
+                        LyricsContentQualityGuard.isSignificantlyTruncatedAgainstReference(
+                            candidate = activeBest,
+                            reference = fallbackPair.second,
+                        )
+                if (fallbackPair != null && (activeBest == null || (currentFromCache && request.revalidateStaleCache && !onlineAcceptedAny) || activeTruncatedAgainstFallback)) {
                     val (judgeSource, judgeLyrics) = fallbackPair
                     emitCandidate(
                         resolution =
@@ -636,7 +696,7 @@ class LyricsResolver(
                         level = LyricsQuality.level(judgeLyrics),
                         overflow = false,
                     )
-                } else {
+                } else if (activeBest == null || (currentFromCache && request.revalidateStaleCache && !onlineAcceptedAny)) {
                     val heldUnsynced = pendingUnsyncedCandidate
                     if (heldUnsynced != null) {
                         emitCandidate(
@@ -672,6 +732,7 @@ class LyricsResolver(
             val baseOrder =
                 listOf(
                     LyricsSource.LRCLIB,
+                    LyricsSource.PAXSENIX,
                     LyricsSource.UNISON,
                     LyricsSource.NETEASE,
                     LyricsSource.SPOTIFY,

@@ -490,4 +490,23 @@ class SimpMusicLyrics {
             )
         return if (filled === result.lyrics) result else result.copy(lyrics = filled)
     }
+
+    suspend fun searchLrclibLyricsStructured(
+        q_track: String,
+        q_artist: String,
+    ) = httpClient.get("https://lrclib.net/api/search") {
+        buildDefaultHeaders()
+        parameter("track_name", q_track)
+        parameter("artist_name", q_artist)
+    }
+
+    suspend fun getPaxsenixAppleMusicLyrics(appleSongId: String): HttpResponse =
+        httpClient.get("https://lyrics.paxsenix.org/apple-music/lyrics") {
+            header(HttpHeaders.Accept, "application/json")
+            header(HttpHeaders.UserAgent, "Muzix/1.0")
+            timeout {
+                requestTimeoutMillis = 5_000L
+            }
+            parameter("id", appleSongId)
+        }
 }

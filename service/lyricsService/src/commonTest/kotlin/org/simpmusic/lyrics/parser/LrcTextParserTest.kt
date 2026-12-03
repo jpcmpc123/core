@@ -182,4 +182,52 @@ class LrcTextParserTest {
         val unsynced = parseUnsyncedLyrics("<00:10.00>Hello <00:10.50>world\n<00:12.00>v2: <b>Test</b>").lyrics?.lines.orEmpty().map { it.words }
         assertEquals(listOf("Hello world", "Test"), unsynced)
     }
+
+    @Test
+    fun ttmlRichSyncPreservesTextBeforeBetweenAndAfterTimedSpans() {
+        val ttml =
+            """
+            <tt>
+              <body>
+                <div>
+                  <p begin="00:01.000" end="00:05.000">Oh, <span begin="00:01.200" end="00:01.800">hello</span> dear <span begin="00:02.000" end="00:02.600">world</span> forever!</p>
+                </div>
+              </body>
+            </tt>
+            """.trimIndent()
+
+        val parsed = parseTtmlLyrics(ttml).lyrics
+        assertEquals("RICH_SYNCED", parsed?.syncType)
+        val lineWords = parsed?.lines?.single()?.words.orEmpty()
+        assertEquals("<00:01.20>Oh, <00:01.20>hello <00:02.00>dear <00:02.00>world <00:02.60>forever!", lineWords)
+    }
+
+    @Test
+    fun parsePaxsenixLyricsHandlesTtmlAndSyllableArrayContent() {
+        val syllableJson =
+            """
+            {
+              "type": "Syllable",
+              "content": [
+                {
+                  "timestamp": 1000,
+                  "endtime": 3000,
+                  "text": [
+                    {"text": "Hel", "part": true, "timestamp": 1000, "endtime": 1300},
+                    {"text": "lo ", "part": true, "timestamp": 1300, "endtime": 1800},
+                    {"text": "world!", "part": false, "timestamp": 1900, "endtime": 3000}
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        val payload =
+            kotlinx.serialization.json.Json {
+                ignoreUnknownKeys = true
+            }.decodeFromString(org.simpmusic.lyrics.models.response.PaxsenixLyricsResponse.serializer(), syllableJson)
+
+        val parsed = parsePaxsenixLyrics(payload)?.lyrics
+        assertEquals("RICH_SYNCED", parsed?.syncType)
+        assertEquals("<00:01.00>Hello <00:01.90>world!", parsed?.lines?.single()?.words)
+    }
 }

@@ -8,6 +8,7 @@ enum class LyricsSource {
     YTM_OFFICIAL,
     SPOTIFY,
     LRCLIB,
+    PAXSENIX,
     UNISON,
     NETEASE,
     BETTER_LYRICS,
@@ -16,7 +17,7 @@ enum class LyricsSource {
     ;
 
     fun isCatalogVerified(): Boolean =
-        this == LRCLIB || this == SPOTIFY || this == LETRAS || this == YTM_OFFICIAL || this == NETEASE
+        this == LRCLIB || this == PAXSENIX || this == SPOTIFY || this == LETRAS || this == YTM_OFFICIAL || this == NETEASE
 
     fun isBlindMetadataSource(): Boolean =
         this == BETTER_LYRICS
@@ -108,7 +109,8 @@ object LyricsQuality {
                 if (lines.any { RICH_TAG_REGEX.containsMatchIn(it.words) }) LEVEL_RICH_SYNCED else LEVEL_LINE_SYNCED
             "LINE_SYNCED" -> {
                 val distinctTimestamps = lines.mapNotNull { it.startTimeMs.toLongOrNull() }.distinct().size
-                if (distinctTimestamps > 1 || (lines.size == 1 && (lines[0].startTimeMs.toLongOrNull() ?: 0L) > 0L)) {
+                val substantiveCount = LyricsContentQualityGuard.countSubstantiveLines(lyrics)
+                if (distinctTimestamps > 1 && substantiveCount >= 2) {
                     LEVEL_LINE_SYNCED
                 } else {
                     LEVEL_UNSYNCED

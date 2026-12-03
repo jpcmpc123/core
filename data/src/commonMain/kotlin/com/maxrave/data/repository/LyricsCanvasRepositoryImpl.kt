@@ -57,6 +57,7 @@ import org.simpmusic.aiservice.AiClient
 import org.simpmusic.lyrics.LrclibSearchResult
 import org.simpmusic.lyrics.LyricsQueryNormalizer
 import org.simpmusic.lyrics.NetEaseSearchResult
+import org.simpmusic.lyrics.PaxsenixSearchResult
 import org.simpmusic.lyrics.SimpMusicLyricsApiException
 import org.simpmusic.lyrics.SimpMusicLyricsClient
 import org.simpmusic.lyrics.UnisonSearchResult
@@ -1101,6 +1102,43 @@ internal class LyricsCanvasRepositoryImpl(
                     },
                     onFailure = { error ->
                         if ((error as? SimpMusicLyricsApiException)?.code == 404) {
+                            ProviderFetchOutcome.DefinitiveNotFound
+                        } else {
+                            ProviderFetchOutcome.TransientFailure(error.message)
+                        }
+                    },
+                )
+            }
+
+            LyricsSource.PAXSENIX -> {
+                simpMusicLyrics.searchPaxsenixLyricsDetailed(request.title, request.artist, request.durationSeconds).fold(
+                    onSuccess = { outcome ->
+                        when (outcome) {
+                            is PaxsenixSearchResult.NotFound -> ProviderFetchOutcome.DefinitiveNotFound
+                            is PaxsenixSearchResult.Found -> {
+                                val sanitized =
+                                    LyricsHeaderSanitizer.sanitize(
+                                        lyrics = outcome.lyrics.toLyrics(),
+                                        songTitle = request.title,
+                                        artistName = request.artist,
+                                    )
+                                if (LyricsQuality.level(sanitized) > LyricsQuality.LEVEL_INVALID &&
+                                    !LyricsIdentityGuard.contradictsTrack(sanitized, request.title, request.artist) &&
+                                    !LyricsContentQualityGuard.hasInvalidOrMismatchedSyncedTiming(sanitized, request.durationSeconds)
+                                ) {
+                                    ProviderFetchOutcome.Success(
+                                        lyrics = sanitized,
+                                        attribution = LyricsAttribution(providerLabel = "Apple Music (Paxsenix)"),
+                                    )
+                                } else {
+                                    ProviderFetchOutcome.DefinitiveNotFound
+                                }
+                            }
+                        }
+                    },
+                    onFailure = { error ->
+                        val code = (error as? SimpMusicLyricsApiException)?.code
+                        if (code == 404 || code == 401 || code == 403) {
                             ProviderFetchOutcome.DefinitiveNotFound
                         } else {
                             ProviderFetchOutcome.TransientFailure(error.message)

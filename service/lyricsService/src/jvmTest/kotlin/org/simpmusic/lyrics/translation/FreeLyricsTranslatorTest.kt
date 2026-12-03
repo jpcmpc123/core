@@ -319,10 +319,20 @@ class FreeLyricsTranslatorTest {
     )
 
     private class FakeTransport : FreeTranslationTransport {
+        var deepLCalls = 0
         var edgeCalls = 0
+        var deepLHandler: (List<String>, String) -> Pair<Int, String> = { _, _ -> 501 to "" }
         var edgeHandler: (List<String>, String) -> Pair<Int, String> = { _, _ -> 500 to "" }
         var googleGtxHandler: (String, String) -> Pair<Int, String> = { _, _ -> 500 to "" }
         var googleClients5Handler: (List<String>, String) -> Pair<Int, String> = { _, _ -> 500 to "" }
+
+        override suspend fun translateDeepL(
+            targetLanguage: String,
+            texts: List<String>,
+        ): Pair<Int, String> {
+            deepLCalls++
+            return deepLHandler(texts, targetLanguage)
+        }
 
         override suspend fun translateEdge(
             targetLanguage: String,
@@ -716,6 +726,72 @@ class FreeLyricsTranslatorTest {
                 """.trimIndent()
             val rejected = parseLetrasTranslationPage(mismatchedMiddleHtml)
             assertEquals(0, rejected.pairs.size)
+        }
+    }
+
+    @Test
+    fun usesDeepLAsPrimaryAndCoolsDownToEdgeAfterRateLimitAndPreservesShortLines() {
+        runBlocking {
+            val transport = FakeTransport()
+            transport.deepLHandler = { texts, target ->
+                assertEquals("PT-BR", target)
+                val translations =
+                    texts.map { text ->
+                        when (text) {
+                            "Hello world" -> "Olá mundo"
+                            "Baby" -> "Baby"
+                            else -> "Eu já vou"
+                        }
+                    }
+                val jsonItems =
+                    translations.joinToString(",") { tr ->
+                        """{"detected_source_language":"EN","text":"$tr"}"""
+                    }
+                200 to """{"translations":[$jsonItems]}"""
+            }
+
+            val translator = FreeLyricsTranslator()
+            val lyrics =
+                Lyrics(
+                    error = false,
+                    syncType = "LINE_SYNCED",
+                    lines =
+                        listOf(
+                            line("1000", "Hello world"),
+                            line("3000", "Baby"),
+                            line("6000", "I will"),
+                            line("7000", "go"),
+                            line("8000", "now"),
+                        ),
+                )
+
+            val result = translator.translateWithTransport(transport, lyrics, "pt")
+            val translated = assertIs<LyricsTranslationResult.Translated>(result)
+            assertEquals("deepl", translated.sourceEngine)
+            assertEquals("Olá mundo", translated.lyrics.lines!![0].words)
+            // Identical cognate / proper noun must not be blanked out
+            assertEquals("Baby", translated.lyrics.lines!![1].words)
+            // Enjambed short segment must preserve trailing word alignment instead of blanking suffix lines
+            assertTrue(translated.lyrics.lines!![4].words.isNotBlank())
+
+            // Now simulate DeepL 429 rate-limit -> Edge takes over seamlessly on same translator instance
+            val cooldownTranslator = FreeLyricsTranslator()
+            val fallbackTransport = FakeTransport()
+            fallbackTransport.deepLHandler = { _, _ -> 429 to "Too Many Requests" }
+            fallbackTransport.edgeHandler = { texts, _ ->
+                200 to
+                    """[{"detectedLanguage":{"language":"en","score":1.0},"translations":[{"text":"Oi mundo","to":"pt"}]}]"""
+            }
+            val singleLyrics = Lyrics(error = false, syncType = "LINE_SYNCED", lines = listOf(line("1000", "Hi world")))
+            val firstFallback = assertIs<LyricsTranslationResult.Translated>(
+                cooldownTranslator.translateWithTransport(fallbackTransport, singleLyrics, "pt"),
+            )
+            assertEquals("microsoft", firstFallback.sourceEngine)
+            assertEquals(1, fallbackTransport.deepLCalls)
+            // Next call within cooldown window skips DeepL completely
+            cooldownTranslator.translateWithTransport(fallbackTransport, singleLyrics, "pt")
+            assertEquals(1, fallbackTransport.deepLCalls)
+            assertEquals(2, fallbackTransport.edgeCalls)
         }
     }
 }

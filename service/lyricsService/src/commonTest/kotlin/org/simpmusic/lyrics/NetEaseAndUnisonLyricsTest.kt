@@ -164,4 +164,25 @@ class NetEaseAndUnisonLyricsTest {
             )
         assertIs<UnisonSearchResult.NotFound>(nonPrimary)
     }
+
+    @Test
+    fun detectsInstrumentalPlaceholderTextAndLrclibPlainVsSyncedTruncation() {
+        assertTrue(com.maxrave.domain.lyrics.LyricsContentQualityGuard.isInstrumentalPlaceholderText("[99:00.00]纯音乐，请欣赏"))
+        assertTrue(com.maxrave.domain.lyrics.LyricsContentQualityGuard.isInstrumentalPlaceholderText("[00:00.00]此歌曲为没有填词的纯音乐，请您欣赏"))
+
+        val truncatedRecord =
+            org.simpmusic.lyrics.models.response.LrclibObject(
+                id = 1,
+                name = "Test Song",
+                trackName = "Test Song",
+                artistName = "Test Artist",
+                albumName = "Test Album",
+                duration = 200f,
+                instrumental = false,
+                plainLyrics = (1..20).joinToString("\n") { "Full song line number $it" },
+                syncedLyrics = (1..8).joinToString("\n") { "[00:${(it * 5).toString().padStart(2, '0')}.00]Full song line number $it" },
+                hasWordSync = false,
+            )
+        assertTrue(isLrclibSyncedLikelyTruncated(truncatedRecord, durationSeconds = 200))
+    }
 }
