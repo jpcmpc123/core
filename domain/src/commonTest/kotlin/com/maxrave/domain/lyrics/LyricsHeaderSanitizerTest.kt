@@ -355,6 +355,54 @@ class LyricsHeaderSanitizerTest {
         assertEquals("Hold On Tight", sanitized.lines?.first()?.words)
     }
 
+    @Test
+    fun alignsTranslatedCapitalizationEllipsisAndStrayApostropheToOriginal() {
+        val original =
+            Lyrics(
+                error = false,
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        line("1000", "She said"),
+                        line("3000", "Wait for me..."),
+                        line("5000", "Then she looked me right square in the eye"),
+                        line("7000", "And said every day I wake up hoping to die"),
+                        line("9000", "Me and my sister ran away so my daddy couldn't rape us"),
+                        line("11000", "Cause he's hungry"),
+                        line("13000", "lowercase stylistic line"),
+                    ),
+            )
+        val translated =
+            Lyrics(
+                error = false,
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        line("1000", "Ela disse..."),
+                        line("3000", "espere por mim..."),
+                        line("5000", "Então ela me olhou sério nos olhos'"),
+                        line("7000", "e disse \"Todos os dias eu acordo querendo morrer"),
+                        line("9000", "eu e minha irmã fugímos pro meu pai não abusar de nós duas"),
+                        line("11000", "por estar com fome"),
+                        line("13000", "linha estilística em minúscula"),
+                    ),
+            )
+
+        val cleaned = LyricsHeaderSanitizer.sanitizeTranslatedLyrics(translated, original)
+        assertEquals(
+            listOf(
+                "Ela disse",
+                "Espere por mim...",
+                "Então ela me olhou sério nos olhos",
+                "E disse \"Todos os dias eu acordo querendo morrer",
+                "Eu e minha irmã fugímos pro meu pai não abusar de nós duas",
+                "Por estar com fome",
+                "linha estilística em minúscula",
+            ),
+            cleaned.lines?.map { it.words },
+        )
+    }
+
     private fun line(
         startMs: String,
         words: String,

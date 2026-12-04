@@ -407,12 +407,87 @@ object LyricsHeaderSanitizer {
         return result
     }
 
-    fun sanitizeTranslatedLyrics(lyrics: Lyrics): Lyrics {
+    fun cleanTranslatedLineRelativeToOriginal(
+        translated: String,
+        original: String?,
+    ): String {
+        var result = cleanTranslatedLinePunctuation(translated)
+        if (result.isEmpty() || original.isNullOrBlank()) return result
+
+        val cleanOrig = stripRichSyncTags(original).trim()
+        if (cleanOrig.isEmpty()) return result
+
+        // 1. Strip trailing ellipsis ("..." / "…") added by web sources when the original line has none.
+        val origTrimmedEnd = cleanOrig.trimEnd('"', '”', '’', '\'', ')', ']', ' ')
+        val origHasEllipsis = origTrimmedEnd.endsWith("..") || origTrimmedEnd.endsWith('…')
+        if (!origHasEllipsis) {
+            var stripped = result
+            while (stripped.endsWith('…') || stripped.endsWith("..")) {
+                stripped = stripped.trimEnd('.', '…').trimEnd()
+            }
+            if (stripped != result) {
+                result = cleanTranslatedLinePunctuation(stripped)
+            }
+        }
+
+        // 2. Strip stray unmatched trailing apostrophe (e.g. "...nos olhos'") when not in original.
+        val origEndsWithApostrophe = cleanOrig.endsWith('\'') || cleanOrig.endsWith('’')
+        if (!origEndsWithApostrophe && (result.endsWith('\'') || result.endsWith('’'))) {
+            val quoteCount = result.count { it == '\'' || it == '’' }
+            if (quoteCount % 2 == 1) {
+                result = cleanTranslatedLinePunctuation(result.dropLast(1))
+            }
+        }
+
+        // 3. Match leading uppercase when the original synced line begins with an uppercase letter.
+        val origFirstLetter = cleanOrig.firstOrNull { it.isLetter() }
+        if (origFirstLetter != null && origFirstLetter.isUpperCase()) {
+            val firstLetterIdx = result.indexOfFirst { it.isLetter() }
+            if (firstLetterIdx >= 0 && result[firstLetterIdx].isLowerCase()) {
+                result =
+                    buildString(result.length) {
+                        append(result, 0, firstLetterIdx)
+                        append(result[firstLetterIdx].uppercaseChar())
+                        append(result, firstLetterIdx + 1, result.length)
+                    }
+            }
+        }
+
+        return result
+    }
+
+    fun sanitizeTranslatedLyrics(
+        lyrics: Lyrics,
+        originalLyrics: Lyrics? = null,
+    ): Lyrics {
         val lines = lyrics.lines ?: return lyrics
+        val origLines = originalLyrics?.lines
+        val isSynced =
+            origLines != null &&
+                lyrics.syncType != "UNSYNCED" &&
+                originalLyrics.syncType != "UNSYNCED"
         var changed = false
         val cleaned =
-            lines.map { line ->
-                val updated = cleanTranslatedLinePunctuation(line.words)
+            lines.mapIndexed { idx, line ->
+                val matchedOrig =
+                    when {
+                        origLines == null -> null
+                        origLines.size == lines.size -> origLines[idx].words
+                        isSynced -> {
+                            val t = line.startTimeMs.toLongOrNull()
+                            if (t != null) {
+                                origLines
+                                    .minByOrNull { kotlin.math.abs((it.startTimeMs.toLongOrNull() ?: 0L) - t) }
+                                    ?.takeIf { kotlin.math.abs((it.startTimeMs.toLongOrNull() ?: 0L) - t) <= 1000L }
+                                    ?.words
+                            } else {
+                                origLines.getOrNull(idx)?.words
+                            }
+                        }
+
+                        else -> origLines.getOrNull(idx)?.words
+                    }
+                val updated = cleanTranslatedLineRelativeToOriginal(line.words, matchedOrig)
                 if (updated != line.words) {
                     changed = true
                     line.copy(words = updated)

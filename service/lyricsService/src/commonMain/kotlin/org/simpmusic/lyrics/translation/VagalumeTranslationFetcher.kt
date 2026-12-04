@@ -328,7 +328,7 @@ internal fun alignHumanPairsToLyrics(
                         pairs[bestSpanStart + offset].translated
                     }
                 val combinedHumanOrig = origParts.joinToString(" ")
-                val joinedTrad = joinHumanTranslatedParts(tradParts)
+                val joinedTrad = joinHumanTranslatedParts(tradParts, origParts)
                 matchedHumanOriginals[index] = combinedHumanOrig
                 matchedTranslations[index] =
                     trimStrayEdgeVocalizations(
@@ -516,30 +516,43 @@ private val CONTINUATION_LOWERCASE_WORDS =
             "chorando", "esperando", "tentando", "olhando", "pensando", "muito", "pouco",
         )
 
-internal fun joinHumanTranslatedParts(parts: List<String>): String {
+private val SPACE_JOIN_TRAILING_WORDS =
+    setOf("é", "de", "do", "da", "dos", "das", "a", "para", "pra", "em", "no", "na", "com", "por", "que", "e")
+
+internal fun joinHumanTranslatedParts(
+    parts: List<String>,
+    origParts: List<String> = emptyList(),
+): String {
     var acc = ""
-    for (raw in parts) {
+    parts.forEachIndexed { idx, raw ->
         val cleaned = LyricsHeaderSanitizer.cleanTranslatedLinePunctuation(raw)
-        if (cleaned.isEmpty()) continue
+        if (cleaned.isEmpty()) return@forEachIndexed
         if (acc.isEmpty()) {
             acc = cleaned
-            continue
+            return@forEachIndexed
         }
         val endsSentence = acc.endsWith("?") || acc.endsWith("!") || acc.endsWith("...") || acc.endsWith("…")
         if (endsSentence) {
             acc = "$acc $cleaned"
-            continue
+            return@forEachIndexed
         }
         val firstWordEnd = cleaned.indexOfFirst { !it.isLetter() }.let { if (it < 0) cleaned.length else it }
         val firstWordLower = cleaned.substring(0, firstWordEnd).lowercase()
+        val origPartFirstLetter = origParts.getOrNull(idx)?.firstOrNull { it.isLetter() }
+        val isAcronym = firstWordEnd >= 2 && cleaned.substring(0, firstWordEnd).all { it.isUpperCase() }
+        val shouldLowercase =
+            cleaned[0].isUpperCase() &&
+                !isAcronym &&
+                (firstWordLower in CONTINUATION_LOWERCASE_WORDS || origPartFirstLetter?.isLowerCase() == true)
         val normalizedPart =
-            if (firstWordLower in CONTINUATION_LOWERCASE_WORDS && cleaned[0].isUpperCase()) {
+            if (shouldLowercase) {
                 cleaned[0].lowercaseChar() + cleaned.substring(1)
             } else {
                 cleaned
             }
+        val accLastWord = acc.substringAfterLast(' ').lowercase()
         acc =
-            if (firstWordLower in SPACE_JOIN_CONJUNCTIONS) {
+            if (firstWordLower in SPACE_JOIN_CONJUNCTIONS || accLastWord in SPACE_JOIN_TRAILING_WORDS) {
                 "$acc $normalizedPart"
             } else {
                 "$acc, $normalizedPart"

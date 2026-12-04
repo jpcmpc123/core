@@ -425,6 +425,19 @@ class LetrasTranslationFetcherTest {
         }
     }
 
+    @Test
+    fun joinsMergedHumanLinesWithNaturalLowercaseAndNoStrayCommaAfterPredicate() {
+        val joined =
+            joinHumanTranslatedParts(
+                parts = listOf("E a única maneira de alimentá-lo é", "Dormindo com um cara em troca de um pouco de grana"),
+                origParts = listOf("and the only way to feed him is to", "sleep with a man for a little bit a money"),
+            )
+        assertEquals(
+            "E a única maneira de alimentá-lo é dormindo com um cara em troca de um pouco de grana",
+            joined,
+        )
+    }
+
     private fun line(
         startMs: String,
         words: String,
