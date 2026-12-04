@@ -193,16 +193,36 @@ data class ArtistPage(
                             } ?: return null,
                     album =
                         renderer.flexColumns
-                            .lastOrNull()
+                            .drop(1)
+                            .asReversed()
+                            .firstNotNullOfOrNull { col ->
+                                col.musicResponsiveListItemFlexColumnRenderer
+                                    ?.text
+                                    ?.runs
+                                    ?.firstOrNull { run ->
+                                        val browseId = run.navigationEndpoint?.browseEndpoint?.browseId
+                                        browseId != null && browseId.startsWith("MPRE")
+                                    }?.let { run ->
+                                        run.navigationEndpoint?.browseEndpoint?.browseId?.let { albumBrowseId ->
+                                            Album(
+                                                name = run.text,
+                                                id = albumBrowseId,
+                                            )
+                                        }
+                                    }
+                            } ?: renderer.flexColumns
+                            .getOrNull(2)
                             ?.musicResponsiveListItemFlexColumnRenderer
                             ?.text
                             ?.runs
                             ?.firstOrNull()
-                            ?.let {
-                                Album(
-                                    name = it.text,
-                                    id = it.navigationEndpoint?.browseEndpoint?.browseId!!,
-                                )
+                            ?.let { run ->
+                                run.navigationEndpoint?.browseEndpoint?.browseId?.let { albumBrowseId ->
+                                    Album(
+                                        name = run.text,
+                                        id = albumBrowseId,
+                                    )
+                                }
                             },
                     duration = null,
                     thumbnail =

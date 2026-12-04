@@ -98,7 +98,13 @@ internal class VagalumeTranslationFetcher {
             if (pairs.isEmpty()) continue
 
             val aligned = alignHumanPairsToLyrics(originalLyrics, pairs)
-            if (aligned != null) {
+            if (aligned != null &&
+                !com.maxrave.domain.lyrics.LyricsTranslationQualityGuard.isLowQualityTranslation(
+                    originalLyrics = originalLyrics,
+                    translatedLyrics = aligned,
+                    targetLanguage = targetLanguage,
+                )
+            ) {
                 return LyricsTranslationResult.Translated(
                     lyrics = aligned,
                     detectedSourceLanguage = null,

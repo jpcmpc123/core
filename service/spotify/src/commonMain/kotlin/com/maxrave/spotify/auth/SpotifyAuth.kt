@@ -4,6 +4,7 @@ import com.maxrave.logger.Logger
 import com.maxrave.spotify.SpotifyClient
 import com.maxrave.spotify.model.response.spotify.PersonalTokenResponse
 import io.ktor.client.call.body
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -30,6 +31,8 @@ class SpotifyAuth(
                 )
                 return@runCatching true
             } else false
+        }.onFailure {
+            if (it is CancellationException) throw it
         }
 
     /**
@@ -41,9 +44,10 @@ class SpotifyAuth(
             if (totpSecret == null) {
                 // Fetch the latest TOTP secret if not already fetched
                 getTotpSecret().onSuccess {
-                    println("Fetched TOTP secret successfully: $totpSecret")
+                    Logger.d("Auth", "Fetched TOTP secret successfully")
                 }.onFailure {
-                    println("Failed to fetch TOTP secret: ${it.message}")
+                    if (it is CancellationException) throw it
+                    Logger.d("Auth", "Failed to fetch TOTP secret: ${it.message}")
                 }
             }
             // Get server time from Spotify
@@ -52,11 +56,9 @@ class SpotifyAuth(
             val serverTime =
                 serverTimeJson["serverTime"]?.jsonPrimitive?.longOrNull
                     ?: throw Exception("Failed to get server time")
-            println("Server time: $serverTime")
 
             // Generate TOTP secret and OTP value
             val otpValue = SpotifyTotp.at(serverTime * 1000L, totpSecret ?: SpotifyTotp.TOTP_SECRET_V22)
-            println("Generated OTP: $otpValue")
 
             val sTime = "$serverTime"
             val cTime = "$serverTime"
@@ -72,16 +74,18 @@ class SpotifyAuth(
                         cTime = cTime,
                         totpVersion = totpSecret?.first ?: SpotifyTotp.TOTP_SECRET_V22.first,
                     )
-                } catch (e: Exception) {
-                    e.printStackTrace()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
                     null
                 }
 
             var tokenData =
                 try {
                     response?.body<PersonalTokenResponse>()
-                } catch (e: Exception) {
-                    e.printStackTrace()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
                     null
                 }
 
@@ -113,5 +117,8 @@ class SpotifyAuth(
                 Logger.i("Auth", "Spotify: token refreshed, valid for $minutesLeft min")
             }
             tokenData
-        }.onFailure { Logger.e("Auth", "Spotify: token refresh failed: ${it.message}") }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            Logger.e("Auth", "Spotify: token refresh failed: ${it.message}")
+        }
 }

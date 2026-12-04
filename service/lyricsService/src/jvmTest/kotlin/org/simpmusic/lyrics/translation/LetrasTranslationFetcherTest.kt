@@ -363,6 +363,68 @@ class LetrasTranslationFetcherTest {
         }
     }
 
+    @Test
+    fun survivesSingleTransientTimeoutAndChecksUpToFourCatalogDuplicates() {
+        runBlocking {
+            val fetcher = LetrasTranslationFetcher()
+            val lyrics =
+                Lyrics(
+                    error = false,
+                    syncType = "LINE_SYNCED",
+                    lines =
+                        listOf(
+                            line("1000", "Boys and girls wanna hear a true story?"),
+                            line("4000", "Saturday night I was at this real wild party"),
+                        ),
+                )
+
+            val calls = ArrayList<String>()
+            val transport =
+                LetrasTransport { url ->
+                    calls.add(url)
+                    when (url) {
+                        // Direct probe hits a single 4G timeout (must NOT abort catalog fallback!)
+                        "https://www.letras.mus.br/city-high/what-would-you-do/traducao.html" ->
+                            LetrasPageFetchResult.TransientError
+
+                        "https://www.letras.mus.br/city-high/" ->
+                            LetrasPageFetchResult.Ok(
+                                finalPath = "/city-high/",
+                                html =
+                                    """
+                                    <html><body>
+                                      <a href="/city-high/1001/" title="What Would You Do?">What Would You Do?</a>
+                                      <a href="/city-high/1002/" title="What Would You Do?">What Would You Do?</a>
+                                      <a href="/city-high/7725/" title="What Would You Do?">What Would You Do?</a>
+                                    </body></html>
+                                    """.trimIndent(),
+                            )
+
+                        "https://www.letras.mus.br/city-high/7725/traducao.html" ->
+                            LetrasPageFetchResult.Ok(
+                                finalPath = "/city-high/7725/traducao.html",
+                                html =
+                                    """
+                                    <html><head><link rel="canonical" href="https://www.letras.mus.br/city-high/7725/traducao.html"></head>
+                                    <body><h1>What Would You Do?</h1>
+                                    <div class="lyric-stackedTranslation"><p>
+                                      <span class="verse"><span>Meninos e meninas, querem ouvir uma história real?</span><span class="romanization">Boys and girls wanna hear a true story?</span></span>
+                                      <span class="verse"><span>Sábado à noite eu estava em uma festa realmente louca</span><span class="romanization">Saturday night I was at this real wild party</span></span>
+                                    </p></div></body></html>
+                                    """.trimIndent(),
+                            )
+
+                        else -> LetrasPageFetchResult.NotFound
+                    }
+                }
+
+            val result = fetcher.fetchTranslation(transport, "What Would You Do?", "City High", lyrics, "pt-BR")
+            assertNotNull(result)
+            assertEquals("letras", result.sourceEngine)
+            assertTrue("https://www.letras.mus.br/city-high/7725/traducao.html" in calls)
+        }
+    }
+
     private fun line(
         startMs: String,
         words: String,

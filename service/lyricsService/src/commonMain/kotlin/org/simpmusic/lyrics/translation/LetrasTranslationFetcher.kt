@@ -18,9 +18,11 @@ import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.CancellationException
 
 private const val TAG = "LetrasTranslator"
+private const val LOG_TAG = "LyricsTranslation"
 private const val LETRAS_BASE_URL = "https://www.letras.mus.br"
-private const val LETRAS_CONNECT_TIMEOUT_MS = 2_500L
-private const val LETRAS_REQUEST_TIMEOUT_MS = 3_500L
+private const val LETRAS_CONNECT_TIMEOUT_MS = 4_000L
+private const val LETRAS_REQUEST_TIMEOUT_MS = 6_000L
+private const val MAX_TRANSIENT_ERRORS = 2
 
 private val BROWSER_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -41,6 +43,8 @@ internal sealed interface LetrasPageFetchResult {
     ) : LetrasPageFetchResult
 
     data object NotFound : LetrasPageFetchResult
+
+    data object TransientError : LetrasPageFetchResult
 
     data object BlockedOrUnavailable : LetrasPageFetchResult
 }
@@ -70,9 +74,9 @@ internal data class LetrasParsedOriginalPage(
  * Lookup flow:
  * 1. Probe direct `/<artist>/<title>/traducao.html` candidate URLs (1 HTTP request on hit).
  * 2. Check final path (detecting Letras's 302 redirect back to original lyrics when untranslated),
- *    canonical link, and `<h1>` title match.
- * 3. On 404/alias miss (never on 403/timeout), scan `/<artist>/` catalog links to resolve numeric-ID
- *    pages (e.g. `/michael-jackson/63736/traducao.html`) or punctuation variants.
+ *    canonical link, `<h1>` title match, and [com.maxrave.domain.lyrics.LyricsTranslationQualityGuard].
+ * 3. On 404/alias miss (or single transient timeout, never on 403/429 block), scan `/<artist>/`
+ *    catalog links to resolve numeric-ID pages (e.g. `/city-high/7725/traducao.html`).
  */
 internal class LetrasTranslationFetcher {
     suspend fun fetchTranslation(
@@ -106,6 +110,7 @@ internal class LetrasTranslationFetcher {
 
         val expectedTitleKeys = buildExpectedTitleKeys(titleVariants)
         val triedPaths = HashSet<String>(6)
+        var transientErrors = 0
 
         // 1. Direct `/<artist>/<title>/traducao.html` fast path (handles ~85%+ of songs in 1 request).
         for (artistSlug in artistSlugs) {
@@ -115,27 +120,40 @@ internal class LetrasTranslationFetcher {
                 if (!triedPaths.add(path)) continue
                 when (val result = transport.get("$LETRAS_BASE_URL$path")) {
                     is LetrasPageFetchResult.Ok -> {
+                        transientErrors = 0
                         val matched =
                             tryAlignLetrasTranslationPage(
                                 result = result,
                                 artistSlug = artistSlug,
                                 expectedTitleKeys = expectedTitleKeys,
                                 originalLyrics = originalLyrics,
+                                targetLanguage = targetLanguage,
                             )
                         if (matched != null) return matched
                     }
 
                     LetrasPageFetchResult.NotFound -> Unit
-                    LetrasPageFetchResult.BlockedOrUnavailable -> return null
+                    LetrasPageFetchResult.TransientError -> {
+                        if (++transientErrors >= MAX_TRANSIENT_ERRORS) {
+                            Logger.i(LOG_TAG, "[letras] aborted after $transientErrors transient timeouts for '$songTitle'")
+                            return null
+                        }
+                    }
+
+                    LetrasPageFetchResult.BlockedOrUnavailable -> {
+                        Logger.i(LOG_TAG, "[letras] blocked/unavailable at $path for '$songTitle'")
+                        return null
+                    }
                 }
             }
         }
 
-        // 2. Artist catalog fallback (resolves numeric IDs like `/michael-jackson/63736/` and aliases).
+        // 2. Artist catalog fallback (resolves numeric IDs like `/city-high/7725/` and aliases).
         for (artistSlug in artistSlugs.take(2)) {
             val catalogPath = "/$artistSlug/"
             when (val catalogResult = transport.get("$LETRAS_BASE_URL$catalogPath")) {
                 is LetrasPageFetchResult.Ok -> {
+                    transientErrors = 0
                     val normalizedCatalogPath = normalizeLetrasPath(catalogResult.finalPath)
                     if (normalizedCatalogPath != catalogPath) continue
 
@@ -149,24 +167,46 @@ internal class LetrasTranslationFetcher {
                         if (!triedPaths.add(songTradPath)) continue
                         when (val songResult = transport.get("$LETRAS_BASE_URL$songTradPath")) {
                             is LetrasPageFetchResult.Ok -> {
+                                transientErrors = 0
                                 val matched =
                                     tryAlignLetrasTranslationPage(
                                         result = songResult,
                                         artistSlug = artistSlug,
                                         expectedTitleKeys = expectedTitleKeys,
                                         originalLyrics = originalLyrics,
+                                        targetLanguage = targetLanguage,
                                     )
                                 if (matched != null) return matched
                             }
 
                             LetrasPageFetchResult.NotFound -> Unit
-                            LetrasPageFetchResult.BlockedOrUnavailable -> return null
+                            LetrasPageFetchResult.TransientError -> {
+                                if (++transientErrors >= MAX_TRANSIENT_ERRORS) {
+                                    Logger.i(LOG_TAG, "[letras] catalog lookup aborted after timeouts for '$songTitle'")
+                                    return null
+                                }
+                            }
+
+                            LetrasPageFetchResult.BlockedOrUnavailable -> {
+                                Logger.i(LOG_TAG, "[letras] blocked at $songTradPath for '$songTitle'")
+                                return null
+                            }
                         }
                     }
                 }
 
                 LetrasPageFetchResult.NotFound -> Unit
-                LetrasPageFetchResult.BlockedOrUnavailable -> return null
+                LetrasPageFetchResult.TransientError -> {
+                    if (++transientErrors >= MAX_TRANSIENT_ERRORS) {
+                        Logger.i(LOG_TAG, "[letras] catalog request timed out for '$songTitle'")
+                        return null
+                    }
+                }
+
+                LetrasPageFetchResult.BlockedOrUnavailable -> {
+                    Logger.i(LOG_TAG, "[letras] blocked on catalog $catalogPath for '$songTitle'")
+                    return null
+                }
             }
         }
 
@@ -197,6 +237,7 @@ internal class LetrasTranslationFetcher {
 
         val expectedTitleKeys = buildExpectedTitleKeys(titleVariants)
         val triedPaths = HashSet<String>(6)
+        var transientErrors = 0
 
         // 1. Direct `/<artist>/<title>/` lookup (1 HTTP request on hit).
         for (artistSlug in artistSlugs) {
@@ -206,6 +247,7 @@ internal class LetrasTranslationFetcher {
                 if (!triedPaths.add(path)) continue
                 when (val result = transport.get("$LETRAS_BASE_URL$path")) {
                     is LetrasPageFetchResult.Ok -> {
+                        transientErrors = 0
                         val matched =
                             tryBuildLetrasOriginalLyrics(
                                 result = result,
@@ -216,6 +258,7 @@ internal class LetrasTranslationFetcher {
                     }
 
                     LetrasPageFetchResult.NotFound -> Unit
+                    LetrasPageFetchResult.TransientError -> if (++transientErrors >= MAX_TRANSIENT_ERRORS) return null
                     LetrasPageFetchResult.BlockedOrUnavailable -> return null
                 }
             }
@@ -226,6 +269,7 @@ internal class LetrasTranslationFetcher {
             val catalogPath = "/$artistSlug/"
             when (val catalogResult = transport.get("$LETRAS_BASE_URL$catalogPath")) {
                 is LetrasPageFetchResult.Ok -> {
+                    transientErrors = 0
                     val normalizedCatalogPath = normalizeLetrasPath(catalogResult.finalPath)
                     if (normalizedCatalogPath != catalogPath) continue
 
@@ -239,6 +283,7 @@ internal class LetrasTranslationFetcher {
                         if (!triedPaths.add(songPath)) continue
                         when (val songResult = transport.get("$LETRAS_BASE_URL$songPath")) {
                             is LetrasPageFetchResult.Ok -> {
+                                transientErrors = 0
                                 val matched =
                                     tryBuildLetrasOriginalLyrics(
                                         result = songResult,
@@ -249,12 +294,14 @@ internal class LetrasTranslationFetcher {
                             }
 
                             LetrasPageFetchResult.NotFound -> Unit
+                            LetrasPageFetchResult.TransientError -> if (++transientErrors >= MAX_TRANSIENT_ERRORS) return null
                             LetrasPageFetchResult.BlockedOrUnavailable -> return null
                         }
                     }
                 }
 
                 LetrasPageFetchResult.NotFound -> Unit
+                LetrasPageFetchResult.TransientError -> if (++transientErrors >= MAX_TRANSIENT_ERRORS) return null
                 LetrasPageFetchResult.BlockedOrUnavailable -> return null
             }
         }
@@ -311,6 +358,7 @@ internal class LetrasTranslationFetcher {
         artistSlug: String,
         expectedTitleKeys: Set<String>,
         originalLyrics: Lyrics,
+        targetLanguage: String,
     ): LyricsTranslationResult.Translated? {
         val finalPath = normalizeLetrasPath(result.finalPath) ?: return null
         if (!isValidLetrasTranslationPath(finalPath, artistSlug)) return null
@@ -328,6 +376,10 @@ internal class LetrasTranslationFetcher {
         }
 
         val aligned = alignHumanPairsToLyrics(originalLyrics, parsed.pairs) ?: return null
+        if (com.maxrave.domain.lyrics.LyricsTranslationQualityGuard.isLowQualityTranslation(originalLyrics, aligned, targetLanguage)) {
+            Logger.i(LOG_TAG, "[letras] rejected low-quality translation at $finalPath")
+            return null
+        }
         return LyricsTranslationResult.Translated(
             lyrics = aligned,
             detectedSourceLanguage = null,
@@ -372,16 +424,21 @@ internal class LetrasTranslationFetcher {
                     }
 
                     code == 404 || code == 410 -> LetrasPageFetchResult.NotFound
+                    code >= 500 -> {
+                        Logger.i(LOG_TAG, "[letras] transient HTTP $code at $url")
+                        LetrasPageFetchResult.TransientError
+                    }
+
                     else -> {
-                        Logger.d(TAG, "Letras blocked/unavailable ($code) at $url")
+                        Logger.i(LOG_TAG, "[letras] blocked ($code) at $url")
                         LetrasPageFetchResult.BlockedOrUnavailable
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                Logger.d(TAG, "Letras fetch aborted ($url): ${t.message}")
-                LetrasPageFetchResult.BlockedOrUnavailable
+                Logger.i(LOG_TAG, "[letras] timeout/network error at $url: ${t.message}")
+                LetrasPageFetchResult.TransientError
             }
         }
 }
@@ -1005,7 +1062,7 @@ internal fun parseLetrasCatalogSongPaths(
         )
     parser.write(html)
     parser.end()
-    return results.take(2)
+    return results.take(4)
 }
 
 private fun splitClassList(classAttr: String?): Set<String> {
