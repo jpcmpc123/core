@@ -157,11 +157,14 @@ open class KizzyRPC(
     }
 
     companion object {
+        private val userInfoClient: HttpClient by lazy {
+            HttpClient(getEngine())
+        }
+
         suspend fun getUserInfo(token: String): Result<UserInfo> =
             runCatching {
-                val client = HttpClient(getEngine())
                 val rawRes =
-                    client
+                    userInfoClient
                         .get("https://discord.com/api/v9/users/@me") {
                             header("Authorization", token)
                         }.bodyAsText()
@@ -174,7 +177,6 @@ open class KizzyRPC(
                 val username = response.username ?: "Unknown"
                 val name = response.globalName ?: username
                 val avatar = response.avatar
-                client.close()
 
                 UserInfo(username, username, name, avatar)
             }
