@@ -787,7 +787,24 @@ internal class PlaylistRepositoryImpl(
                 .onSuccess {
                     emit(Resource.Success(it.toString()))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     emit(Resource.Error<String>(it.message ?: "Unknown error"))
+                }
+        }.flowOn(Dispatchers.IO)
+
+    override fun deleteYouTubePlaylist(playlistId: String): Flow<Resource<Int>> =
+        flow {
+            youTube
+                .deletePlaylist(playlistId)
+                .onSuccess { status ->
+                    if (status in 200..299) {
+                        emit(Resource.Success(status))
+                    } else {
+                        emit(Resource.Error<Int>("HTTP $status"))
+                    }
+                }.onFailure {
+                    if (it is CancellationException) throw it
+                    emit(Resource.Error<Int>(it.message ?: "Unknown error"))
                 }
         }.flowOn(Dispatchers.IO)
 

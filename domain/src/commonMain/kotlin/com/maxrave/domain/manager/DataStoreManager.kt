@@ -454,11 +454,11 @@ interface DataStoreManager {
 
     val playbackSpeed: Flow<Float>
 
-    fun setPlaybackSpeed(speed: Float)
+    suspend fun setPlaybackSpeed(speed: Float)
 
     val pitch: Flow<Int>
 
-    fun setPitch(pitch: Int)
+    suspend fun setPitch(pitch: Int)
 
     val dataSyncId: Flow<String>
 
@@ -714,6 +714,18 @@ interface DataStoreManager {
 
     suspend fun setOmvToAtvMappingJson(json: String) {}
 
+    /** Dedicated Offline Mode toggle (`TRUE` / `FALSE`). */
+    val offlineMode: Flow<String>
+        get() = kotlinx.coroutines.flow.flowOf(FALSE)
+
+    suspend fun setOfflineMode(enabled: Boolean) {}
+
+    /** Persisted Library YouTube playlists sort order (`RECENT_ACTIVITY`, `TITLE_ASC`, `TITLE_DESC`). */
+    val librarySortOrder: Flow<String>
+        get() = kotlinx.coroutines.flow.flowOf(LIBRARY_SORT_RECENT_ACTIVITY)
+
+    suspend fun setLibrarySortOrder(order: String) {}
+
     enum class ProxyType {
         PROXY_TYPE_HTTP,
         PROXY_TYPE_SOCKS,
@@ -784,5 +796,10 @@ interface DataStoreManager {
         const val AUTO_BACKUP_FREQUENCY_DAILY = "daily"
         const val AUTO_BACKUP_FREQUENCY_WEEKLY = "weekly"
         const val AUTO_BACKUP_FREQUENCY_MONTHLY = "monthly"
+
+        // Library YouTube Playlists Sort Order
+        const val LIBRARY_SORT_RECENT_ACTIVITY = "RECENT_ACTIVITY"
+        const val LIBRARY_SORT_TITLE_ASC = "TITLE_ASC"
+        const val LIBRARY_SORT_TITLE_DESC = "TITLE_DESC"
     }
 }

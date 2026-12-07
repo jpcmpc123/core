@@ -73,9 +73,13 @@ class SpotifyClient {
             install(HttpCache)
             install(Logging) {
                 logger = Logger.DEFAULT
-                level = LogLevel.ALL
+                level = if (com.maxrave.logger.Logger.debugLoggingEnabled) LogLevel.HEADERS else LogLevel.NONE
+                sanitizeHeader { header ->
+                    header.lowercase() in com.maxrave.ktorext.curl.DEFAULT_REDACTED_HEADERS
+                }
             }
             install(CurlLogger) {
+                enabled = { com.maxrave.logger.Logger.debugLoggingEnabled }
                 logger = { Logger.DEFAULT.log(it) }
             }
             install(HttpSend) {

@@ -12,10 +12,27 @@ import kotlinx.coroutines.launch
 import kotlinx.io.readByteArray
 import kotlin.coroutines.cancellation.CancellationException
 
+val DEFAULT_REDACTED_HEADERS: Set<String> =
+    setOf(
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-hmac",
+        "client-token",
+        "x-goog-authuser",
+        "x-api-key",
+    )
+
 /**
  * Config for [CurlLogger].
  */
 class CurlLoggerConfig {
+    /**
+     * When false, [CurlLogger] skips building and emitting curl commands so disabled log levels
+     * pay zero request-body serialization overhead.
+     */
+    var enabled: () -> Boolean = { true }
+
     /**
      * Sink for the built curl command. Defaults to [println]; each service overrides this
      * with its own logger, e.g. `logger = { Logger.d(TAG, it) }`.
@@ -24,10 +41,9 @@ class CurlLoggerConfig {
 
     /**
      * Header names (case-insensitive) whose value is replaced with `<redacted>`.
-     * Empty by default so the printed command stays copy-paste runnable.
-     * Set e.g. `setOf("Authorization", "Cookie")` to avoid leaking secrets to logs.
+     * Defaults to [DEFAULT_REDACTED_HEADERS] so auth tokens/cookies never leak into logs.
      */
-    var redactHeaders: Set<String> = emptySet()
+    var redactHeaders: Set<String> = DEFAULT_REDACTED_HEADERS
 
     /**
      * When true, drops the `Accept-Encoding` request header and appends `--compressed`
@@ -53,11 +69,13 @@ class CurlLoggerConfig {
  * ```
  */
 val CurlLogger = createClientPlugin("CurlLogger", ::CurlLoggerConfig) {
+    val isEnabled = pluginConfig.enabled
     val log = pluginConfig.logger
     val redactHeaders = pluginConfig.redactHeaders.mapTo(mutableSetOf()) { it.lowercase() }
     val handleCompression = pluginConfig.handleCompression
 
     on(SendingRequest) { request, content ->
+        if (!isEnabled()) return@on
         try {
             log(buildCurlCommand(request, content, redactHeaders, handleCompression))
         } catch (e: CancellationException) {
@@ -69,7 +87,7 @@ val CurlLogger = createClientPlugin("CurlLogger", ::CurlLoggerConfig) {
 }
 
 /** Builds the full curl command on a single line. */
-private suspend fun buildCurlCommand(
+internal suspend fun buildCurlCommand(
     request: HttpRequestBuilder,
     content: OutgoingContent,
     redactHeaders: Set<String>,

@@ -2,6 +2,7 @@ package com.maxrave.kotlinytmusicscraper.parser
 
 import com.maxrave.kotlinytmusicscraper.models.Context
 import com.maxrave.kotlinytmusicscraper.models.body.CreatePlaylistBody
+import com.maxrave.kotlinytmusicscraper.models.body.DeletePlaylistBody
 import com.maxrave.kotlinytmusicscraper.models.response.BrowseResponse
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
@@ -201,6 +202,30 @@ class PlaylistParserTest {
             )
         assertNull(body.description)
         assertEquals("PUBLIC", body.privacyStatus)
+    }
+
+    @Test
+    fun deletePlaylistBodySerializesContextAndPlaylistId() {
+        val body =
+            DeletePlaylistBody(
+                context =
+                    Context(
+                        client =
+                            Context.Client(
+                                clientName = "WEB_REMIX",
+                                clientVersion = "1.2024",
+                                userAgent = "test",
+                                gl = "BR",
+                                hl = "pt",
+                                visitorData = null,
+                                osVersion = null,
+                            ),
+                    ),
+                playlistId = "PL1234567890",
+            )
+        val encoded = json.encodeToString(DeletePlaylistBody.serializer(), body)
+        assertTrue("\"playlistId\":\"PL1234567890\"" in encoded)
+        assertTrue("\"clientName\":\"WEB_REMIX\"" in encoded)
     }
 
     @Test

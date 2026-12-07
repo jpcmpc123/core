@@ -19,6 +19,7 @@ import com.maxrave.kotlinytmusicscraper.models.body.BrowseBody
 import com.maxrave.kotlinytmusicscraper.models.body.CreateCommentBody
 import com.maxrave.kotlinytmusicscraper.models.body.CreateCommentReplyBody
 import com.maxrave.kotlinytmusicscraper.models.body.CreatePlaylistBody
+import com.maxrave.kotlinytmusicscraper.models.body.DeletePlaylistBody
 import com.maxrave.kotlinytmusicscraper.models.body.EditPlaylistBody
 import com.maxrave.kotlinytmusicscraper.models.body.FormData
 import com.maxrave.kotlinytmusicscraper.models.body.GetQueueBody
@@ -194,6 +195,7 @@ class Ytmusic {
         HttpClient(getEngine()) {
             expectSuccess = true
             install(CurlLogger) {
+                enabled = { Logger.debugLoggingEnabled }
                 logger = { Logger.d(TAG, it) }
             }
             // Every rejected sign-in on this client lands in the app log in one place. Host and path
@@ -210,11 +212,14 @@ class Ytmusic {
             }
             install(HttpRedirect) {
                 checkHttpMethod = false
-                allowHttpsDowngrade = true
+                allowHttpsDowngrade = false
             }
             install(Logging) {
                 logger = io.ktor.client.plugins.logging.Logger.DEFAULT
-                level = if (Logger.debugLoggingEnabled) LogLevel.ALL else LogLevel.NONE
+                level = if (Logger.debugLoggingEnabled) LogLevel.HEADERS else LogLevel.NONE
+                sanitizeHeader { header ->
+                    header.lowercase() in com.maxrave.ktorext.curl.DEFAULT_REDACTED_HEADERS
+                }
             }
             install(HttpTimeout) {
                 connectTimeoutMillis = 15_000
@@ -748,6 +753,17 @@ class Ytmusic {
             ),
         )
     }
+
+    suspend fun deleteYouTubePlaylist(playlistId: String) =
+        httpClient.post("playlist/delete") {
+            ytClient(WEB_REMIX, setLogin = true)
+            setBody(
+                DeletePlaylistBody(
+                    context = WEB_REMIX.toContext(locale, visitorData),
+                    playlistId = playlistId.removePrefix("VL"),
+                ),
+            )
+        }
 
     /**
      * Step 1 of setting a playlist cover: reserve a resumable upload slot.

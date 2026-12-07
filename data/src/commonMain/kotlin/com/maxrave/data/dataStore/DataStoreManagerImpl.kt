@@ -1418,8 +1418,8 @@ internal class DataStoreManagerImpl(
             preferences[PLAYBACK_SPEED] ?: 1.0f
         }
 
-    override fun setPlaybackSpeed(speed: Float) {
-        runBlocking {
+    override suspend fun setPlaybackSpeed(speed: Float) {
+        withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
                 settings[PLAYBACK_SPEED] = speed
             }
@@ -1431,8 +1431,8 @@ internal class DataStoreManagerImpl(
             preferences[PITCH] ?: 0
         }
 
-    override fun setPitch(pitch: Int) {
-        runBlocking {
+    override suspend fun setPitch(pitch: Int) {
+        withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
                 settings[PITCH] = pitch
             }
@@ -2082,6 +2082,32 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val offlineMode: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[OFFLINE_MODE] ?: FALSE
+        }
+
+    override suspend fun setOfflineMode(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[OFFLINE_MODE] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
+    override val librarySortOrder: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[LIBRARY_SORT_ORDER] ?: DataStoreManager.LIBRARY_SORT_RECENT_ACTIVITY
+        }
+
+    override suspend fun setLibrarySortOrder(order: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LIBRARY_SORT_ORDER] = order
+            }
+        }
+    }
+
     companion object Settings {
         val OMV_TO_ATV_MAPPING_JSON = stringPreferencesKey("omv_to_atv_mapping_json")
         val APP_VERSION = stringPreferencesKey("app_version")
@@ -2238,6 +2264,10 @@ internal class DataStoreManagerImpl(
         val AUTO_BACKUP_FREQUENCY = stringPreferencesKey("auto_backup_frequency")
         val AUTO_BACKUP_MAX_FILES = intPreferencesKey("auto_backup_max_files")
         val AUTO_BACKUP_LAST_TIME = longPreferencesKey("auto_backup_last_time")
+
+        // Offline Mode & Library Sort
+        val OFFLINE_MODE = stringPreferencesKey("offline_mode")
+        val LIBRARY_SORT_ORDER = stringPreferencesKey("library_sort_order")
     }
 }
 

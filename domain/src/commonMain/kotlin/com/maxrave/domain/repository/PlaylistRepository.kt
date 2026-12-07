@@ -79,6 +79,8 @@ interface PlaylistRepository {
         newTitle: String,
     ): Flow<Resource<String>>
 
+    fun deleteYouTubePlaylist(playlistId: String): Flow<Resource<Int>>
+
     suspend fun insertYourYouTubePlaylist(yourYouTubePlaylist: YourYouTubePlaylistList)
 
     /**

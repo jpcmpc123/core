@@ -1678,7 +1678,7 @@ class YouTube {
                         ?.ytConfigData
                         ?.visitorData
             Logger.d(TAG, "Visitor Data $visitorData")
-            Logger.d(TAG, "New Cookie $cookie")
+            Logger.d(TAG, "YouTube cookie updated (length=${cookie.length})")
             Logger.d(TAG, "Playback Tracking $playbackTracking")
             return Triple(cookie, visitorData ?: this@YouTube.visitorData ?: "", playbackTracking)
         } catch (e: Exception) {
@@ -3362,6 +3362,11 @@ class YouTube {
     ) = runCatching {
         ytMusic.createYouTubePlaylist(title, listVideoId, description, privacyStatus).body<CreatePlaylistResponse>()
     }
+
+    suspend fun deletePlaylist(playlistId: String) =
+        runCatching {
+            ytMusic.deleteYouTubePlaylist(playlistId).status.value
+        }
 
     /**
      * Subscribes the signed-in account to a channel.

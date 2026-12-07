@@ -59,6 +59,7 @@ class SimpMusicLyrics {
             followRedirects = true
             install(HttpCache)
             install(CurlLogger) {
+                enabled = { Logger.debugLoggingEnabled }
                 logger = { Logger.d("SimpMusicLyrics", it) }
             }
             install(HttpSend) {

@@ -40,6 +40,7 @@ class ApiService {
             })
         }
         install(CurlLogger) {
+            enabled = { Logger.debugLoggingEnabled }
             logger = { Logger.d("KizzyApi", it) }
         }
         install(HttpTimeout) {
