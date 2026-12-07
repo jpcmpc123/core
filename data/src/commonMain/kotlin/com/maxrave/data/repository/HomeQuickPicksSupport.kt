@@ -64,11 +64,22 @@ internal data class QuickPicksFallbackResult(
     val sourceTag: String,
 )
 
-internal fun computeHomeAccountKey(cookie: String): String {
-    val trimmed = cookie.trim()
-    if (trimmed.isEmpty()) return "signed_out"
+internal fun computeHomeAccountKey(
+    cookie: String,
+    pageId: String? = null,
+    authUser: Int = 0,
+): String {
+    val trimmedCookie = cookie.trim()
+    if (trimmedCookie.isEmpty()) return "signed_out"
+    val cleanPageId = pageId?.trim().orEmpty()
+    val seed =
+        if (cleanPageId.isEmpty() && authUser == 0) {
+            trimmedCookie
+        } else {
+            "$trimmedCookie|$cleanPageId|$authUser"
+        }
     var hash = 0xcbf29ce484222325uL
-    for (ch in trimmed) {
+    for (ch in seed) {
         hash = hash xor ch.code.toULong()
         hash *= 0x100000001b3uL
     }

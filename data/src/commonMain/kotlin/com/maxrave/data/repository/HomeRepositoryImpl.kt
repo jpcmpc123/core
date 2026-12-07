@@ -81,16 +81,17 @@ internal class HomeRepositoryImpl(
         flow {
             runCatching {
                 val limit = dataStoreManager.homeLimit.first()
-                // Apply the stored login cookie to the scraper before asking for Home. On a
-                // cold start the cookie collector in CommonRepositoryImpl races this first
-                // load; when the load won, YouTube answered with the signed-out Home and
-                // nothing refetched after the cookie landed, so the user had to reload by
-                // hand to see their own shelves.
+                // Apply the stored login cookie, Brand Account pageId/authUser, dataSyncId,
+                // visitorData, and locale before asking for Home so cold-start loads never race
+                // CommonRepositoryImpl's background collectors.
+                ensureYouTubeAuthReady(dataStoreManager, youTube)
                 val storedCookie = dataStoreManager.cookie.first()
-                if (storedCookie.isNotEmpty() && youTube.cookie != storedCookie) {
-                    youTube.cookie = storedCookie
-                }
-                val accountKey = computeHomeAccountKey(storedCookie)
+                val accountKey =
+                    computeHomeAccountKey(
+                        cookie = storedCookie,
+                        pageId = dataStoreManager.pageId.first(),
+                        authUser = dataStoreManager.authUser.first(),
+                    )
                 youTube
                     .customQuery(browseId = "FEmusic_home", params = params)
                     .onSuccess { result ->
@@ -363,7 +364,12 @@ internal class HomeRepositoryImpl(
                         }
                     val nativeSelection = findWinningNativeQuickPicks(list)
                     if (nativeSelection != null) {
-                        val accountKey = computeHomeAccountKey(dataStoreManager.cookie.first())
+                        val accountKey =
+                            computeHomeAccountKey(
+                                cookie = dataStoreManager.cookie.first(),
+                                pageId = dataStoreManager.pageId.first(),
+                                authUser = dataStoreManager.authUser.first(),
+                            )
                         persistQuickPicksSnapshot(nativeSelection.sanitizedShelf, accountKey)
                     }
                     Logger.i(
@@ -441,6 +447,7 @@ internal class HomeRepositoryImpl(
                 emit(Resource.Success<Mood>(cached))
             }
             runCatching {
+                ensureYouTubeAuthReady(dataStoreManager, youTube)
                 youTube
                     .moodAndGenres()
                     .onSuccess { result ->

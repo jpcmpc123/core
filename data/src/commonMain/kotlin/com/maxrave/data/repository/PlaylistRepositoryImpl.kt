@@ -591,6 +591,7 @@ internal class PlaylistRepositoryImpl(
 
     override fun getLibraryPlaylist(): Flow<List<PlaylistsResult>?> =
         flow {
+            ensureYouTubeAuthReady(dataStoreManager, youTube)
             youTube
                 .getLibraryPlaylists()
                 .onSuccess { data ->
@@ -712,6 +713,7 @@ internal class PlaylistRepositoryImpl(
 
     override fun getMixedForYou(): Flow<List<PlaylistsResult>?> =
         flow {
+            ensureYouTubeAuthReady(dataStoreManager, youTube)
             youTube
                 .getMixedForYou()
                 .onSuccess { data ->

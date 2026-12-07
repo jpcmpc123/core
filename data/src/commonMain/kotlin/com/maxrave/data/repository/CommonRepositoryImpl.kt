@@ -167,7 +167,9 @@ internal class CommonRepositoryImpl(
             val visitorDataJob =
                 launch {
                     dataStoreManager.visitorData.collectLatest { visitorData ->
-                        youTube.visitorData = visitorData
+                        if (visitorData.isNotBlank()) {
+                            youTube.visitorData = visitorData
+                        }
                     }
                 }
             // Observe job: push cached TIDAL credentials from DataStore into YouTube.
