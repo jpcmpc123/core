@@ -260,6 +260,7 @@ actual class Extractor {
 
                 val localSkipped = localTierSkipped()
                 val remoteSkipped = remoteTierSkipped()
+                val bravePerTrackContentRefusal = AtomicBoolean(false)
                 if (localSkipped) {
                     attempts.add("$LOCAL_TIER:skipped")
                     Logger.d(TAG, "PipePipe[$LOCAL_TIER] skipped for $videoId (stream URLs rejected recently)")
@@ -270,7 +271,7 @@ actual class Extractor {
                 }
 
                 if (localSkipped && remoteSkipped) {
-                    braveStreams(videoId, attempts, isCancelled)?.let {
+                    braveStreams(videoId, attempts, isCancelled, bravePerTrackContentRefusal)?.let {
                         winner = it
                         ExtractSource.record(videoId, it.sourceLabel)
                         return@runWithToken it.streams
@@ -293,7 +294,7 @@ actual class Extractor {
                                     isCancelled = isCancelled,
                                     runPrimary = {
                                         ExtractorCallRegistry.runWithToken(braveToken, isBraveCancelled) {
-                                            braveStreams(videoId, attempts, isBraveCancelled)
+                                            braveStreams(videoId, attempts, isBraveCancelled, bravePerTrackContentRefusal)
                                         }
                                     },
                                     runFallback = {
@@ -348,20 +349,22 @@ actual class Extractor {
                     }
                 }
 
-                if (remoteSkipped && !isCancelled()) {
-                    pipePipeStreams(videoId, REMOTE_TIER, useLocalDecoder = false, requireVideo, attempts, isCancelled, collectAudioOnly)?.let {
-                        remoteTierBrokenUntilMs = 0L
-                        winner = it
-                        ExtractSource.record(videoId, it.sourceLabel)
-                        return@runWithToken it.streams
+                if (!bravePerTrackContentRefusal.get()) {
+                    if (remoteSkipped && !isCancelled()) {
+                        pipePipeStreams(videoId, REMOTE_TIER, useLocalDecoder = false, requireVideo, attempts, isCancelled, collectAudioOnly)?.let {
+                            remoteTierBrokenUntilMs = 0L
+                            winner = it
+                            ExtractSource.record(videoId, it.sourceLabel)
+                            return@runWithToken it.streams
+                        }
                     }
-                }
-                if (localSkipped && !isCancelled()) {
-                    pipePipeStreams(videoId, LOCAL_TIER, useLocalDecoder = true, requireVideo, attempts, isCancelled, collectAudioOnly)?.let {
-                        localTierBrokenUntilMs = 0L
-                        winner = it
-                        ExtractSource.record(videoId, it.sourceLabel)
-                        return@runWithToken it.streams
+                    if (localSkipped && !isCancelled()) {
+                        pipePipeStreams(videoId, LOCAL_TIER, useLocalDecoder = true, requireVideo, attempts, isCancelled, collectAudioOnly)?.let {
+                            localTierBrokenUntilMs = 0L
+                            winner = it
+                            ExtractSource.record(videoId, it.sourceLabel)
+                            return@runWithToken it.streams
+                        }
                     }
                 }
                 if (isCancelled()) return@runWithToken emptyList()
@@ -554,7 +557,9 @@ actual class Extractor {
             }
             attempts.add("$tier:err(${e::class.simpleName})/${extractMs}ms")
             Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
-            if (!DirectAudioFastPathState.isTransientNetworkError(e)) {
+            if (!DirectAudioFastPathState.isTransientNetworkError(e) &&
+                !DirectAudioFastPathState.isPerTrackContentError(e)
+            ) {
                 if (tier == LOCAL_TIER) {
                     markLocalTierBroken()
                 } else if (tier == REMOTE_TIER) {
@@ -569,6 +574,7 @@ actual class Extractor {
         videoId: String,
         attempts: MutableList<String>,
         isCancelled: () -> Boolean = { false },
+        perTrackContentRefusal: AtomicBoolean? = null,
     ): TierExtract? {
         if (isCancelled()) return null
         val startedAtMs = SystemClock.elapsedRealtime()
@@ -633,6 +639,9 @@ actual class Extractor {
             if (isCancelled()) {
                 attempts.add("$BRAVE_TIER:cancelled/${extractMs}ms")
             } else {
+                if (DirectAudioFastPathState.isPerTrackContentError(it)) {
+                    perTrackContentRefusal?.set(true)
+                }
                 attempts.add("$BRAVE_TIER:err(${it::class.simpleName})/${extractMs}ms")
                 Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
             }

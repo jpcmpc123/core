@@ -29,4 +29,7 @@
     <string name="car_nothing_to_show">Nada para mostrar</string>
     <string name="car_search_songs">Buscar músicas</string>
     <string name="car_no_results">Nenhum resultado</string>
+    <string name="download_batch_completed_summary">%1$d músicas baixadas</string>
+    <string name="download_batch_partial_summary">%1$d baixadas · %2$d indisponíveis</string>
+    <string name="download_batch_failed_summary">%1$d músicas falharam</string>
 </resources>

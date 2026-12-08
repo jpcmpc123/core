@@ -2457,6 +2457,31 @@ class YouTube {
                 return@runCatching Triple(cpn, tempRes.asLiveStream(liveHlsUrl), MediaType.Video)
             }
 
+            if (DirectAudioFastPathState.isDefinitiveContentUnavailable(
+                    tempRes.playabilityStatus.status,
+                    tempRes.playabilityStatus.reason,
+                )
+            ) {
+                val directOutcome =
+                    immediateFallbackOutcome
+                        ?: directDeferred?.let { deferred ->
+                            withTimeoutOrNull(400L) { deferred.await() }
+                        }
+                val directUnplayable =
+                    directOutcome is DirectAudioOutcome.Failure &&
+                        directOutcome.reason == "unplayable"
+                if (directUnplayable) {
+                    directDeferred?.cancel()
+                    streamsDeferred.cancel()
+                    val tierSummary = vrFailurePrefix ?: "visionos:unplayable"
+                    Logger.w(
+                        "PlayTiming",
+                        "id=$videoId fail post=${playerResponseMs}ms extractor=0ms tier=[$tierSummary] alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
+                    )
+                    throw noStreamFailure(videoId, tempRes, extractorProducedStreams = false)
+                }
+            }
+
             if (immediateFallbackOutcome != null) {
                 streams = streamsDeferred.await()
                 if (streams.isEmpty() && immediateFallbackOutcome is DirectAudioOutcome.Success) {
@@ -3483,11 +3508,40 @@ class YouTube {
         filePath: String,
         videoId: String,
         isVideo: Boolean = false,
+        requestedItag: Int = ITAG.AUDIO_OPUS_MEDIUM,
     ): Flow<DownloadProgress> =
         channelFlow {
             // Video if videoId is not null
             trySend(DownloadProgress(0.01f))
-            player(videoId = videoId)
+            var playerResult =
+                player(
+                    videoId = videoId,
+                    isVideo = isVideo,
+                    sendPlaybackTracking = false,
+                )
+            if (playerResult.isFailure) {
+                val failure = playerResult.exceptionOrNull()
+                if (failure is CancellationException) throw failure
+                if (failure is StreamResolutionException && failure.reason == StreamResolutionException.Reason.NO_NETWORK) {
+                    val backoffDelaysMs = longArrayOf(1_000L, 2_000L)
+                    for (delayMs in backoffDelaysMs) {
+                        delay(delayMs)
+                        playerResult =
+                            player(
+                                videoId = videoId,
+                                isVideo = isVideo,
+                                sendPlaybackTracking = false,
+                            )
+                        if (playerResult.isSuccess) break
+                        val retryErr = playerResult.exceptionOrNull()
+                        if (retryErr is CancellationException) throw retryErr
+                        if (retryErr !is StreamResolutionException || retryErr.reason != StreamResolutionException.Reason.NO_NETWORK) {
+                            break
+                        }
+                    }
+                }
+            }
+            playerResult
                 .onSuccess { playerResponse ->
                     // A live broadcast has no file to save: player() hands it back as an HLS
                     // playlist with every format emptied, which would otherwise surface as the
@@ -3496,17 +3550,20 @@ class YouTube {
                         trySend(DownloadProgress.failed("Live streams cannot be downloaded"))
                         return@channelFlow
                     }
-                    val audioFormat =
-                        listOf(
-                            playerResponse.second.streamingData
-                                ?.formats
-                                ?.filter { it.isAudio && it.url != null }
-                                ?.maxByOrNull { it.bitrate },
-                            playerResponse.second.streamingData
-                                ?.adaptiveFormats
-                                ?.filter { it.isAudio && it.url != null }
-                                ?.maxByOrNull { it.bitrate },
-                        ).maxByOrNull { it?.bitrate ?: 0 }
+                    val allAudioFormats =
+                        (
+                            playerResponse.second.streamingData?.formats.orEmpty() +
+                                playerResponse.second.streamingData?.adaptiveFormats.orEmpty()
+                        ).filter { it.isAudio && !it.url.isNullOrEmpty() }
+                    val nonDrcAudio = allAudioFormats.filterNot { it.isDrcAudio }
+                    val twinItag = ITAG.highQualityTwinOf(requestedItag)
+                    fun List<PlayerResponse.StreamingData.Format>.pickAudio(): PlayerResponse.StreamingData.Format? =
+                        firstOrNull { it.itag == requestedItag }
+                            ?: twinItag?.let { twin -> firstOrNull { it.itag == twin } }
+                            ?: firstOrNull { it.itag == ITAG.AUDIO_OPUS_MEDIUM }
+                            ?: firstOrNull { it.itag == ITAG.AUDIO_AAC_MEDIUM }
+                            ?: maxByOrNull { it.bitrate }
+                    val audioFormat = nonDrcAudio.pickAudio() ?: allAudioFormats.pickAudio()
                     val videoFormat =
                         listOf(
                             playerResponse.second.streamingData
@@ -3556,6 +3613,7 @@ class YouTube {
                         }.onSuccess {
                             Logger.d(TAG, "Download Video Success")
                         }.onFailure {
+                            if (it is CancellationException) throw it
                             it.printStackTrace()
                             trySend(DownloadProgress.failed(it.message ?: "Download failed"))
                         }
@@ -3583,11 +3641,13 @@ class YouTube {
                                 ),
                             )
                         }.onFailure { e ->
+                            if (e is CancellationException) throw e
                             e.printStackTrace()
                             trySend(DownloadProgress.failed(e.message ?: "Download failed"))
                         }
                     }
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     it.printStackTrace()
                     Logger.d(TAG, "Player Response is null")
                     trySend(DownloadProgress.failed(it.message ?: "Player response is null"))
@@ -3646,7 +3706,6 @@ internal fun buildDirectFallbackClients(
 ): List<Pair<YouTubeClient, Boolean>> =
     buildList {
         if (!altClientTried) add(ANDROID to false)
-        add(TVHTML5_SIMPLY to false)
         if (hasLoginCookie) {
             add(TVHTML5 to true)
         }

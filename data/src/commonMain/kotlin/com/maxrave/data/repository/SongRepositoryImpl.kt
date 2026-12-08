@@ -1,6 +1,7 @@
 package com.maxrave.data.repository
 
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.QUALITY
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.mapping.toListTrack
@@ -40,6 +41,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -657,23 +659,29 @@ internal class SongRepositoryImpl(
         videoId: String,
         isVideo: Boolean,
     ): Flow<DownloadProgress> =
-        youTube
-            .download(
-                track.toSongItemForDownload(),
-                path,
-                videoId,
-                isVideo,
-            ).map {
-                DownloadProgress(
-                    audioDownloadProgress = it.audioDownloadProgress,
-                    videoDownloadProgress = it.videoDownloadProgress,
-                    downloadSpeed = it.downloadSpeed,
-                    errorMessage = it.errorMessage,
-                    isMerging = it.isMerging,
-                    isError = it.isError,
-                    isDone = it.isDone,
-                )
-            }
+        flow {
+            val requestedItag = QUALITY.itagOf(dataStoreManager.downloadQuality.first())
+            emitAll(
+                youTube
+                    .download(
+                        track.toSongItemForDownload(),
+                        path,
+                        videoId,
+                        isVideo,
+                        requestedItag = requestedItag,
+                    ).map {
+                        DownloadProgress(
+                            audioDownloadProgress = it.audioDownloadProgress,
+                            videoDownloadProgress = it.videoDownloadProgress,
+                            downloadSpeed = it.downloadSpeed,
+                            errorMessage = it.errorMessage,
+                            isMerging = it.isMerging,
+                            isError = it.isError,
+                            isDone = it.isDone,
+                        )
+                    },
+            )
+        }
 
     override fun getRelatedData(videoId: String): Flow<Resource<Pair<List<Track>, String?>>> =
         flow {

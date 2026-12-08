@@ -238,6 +238,111 @@ internal class DirectAudioFastPathState(
             }
             return false
         }
+
+        private val PER_TRACK_CONTENT_EXCEPTION_CLASSES =
+            setOf(
+                "ContentNotAvailableException",
+                "PrivateContentException",
+                "AgeRestrictedContentException",
+                "GeographicRestrictionException",
+                "PaidContentException",
+                "SoundCloudGoPlusContentException",
+            )
+
+        private val PER_TRACK_CONTENT_ERROR_PATTERNS =
+            listOf(
+                "this video is not available",
+                "o vídeo não está disponível",
+                "o video nao esta disponivel",
+                "video unavailable",
+                "video is unavailable",
+                "private video",
+                "this video is private",
+                "vídeo privado",
+                "has been removed",
+                "no longer available",
+                "não está mais disponível",
+                "account associated with this video has been terminated",
+                "copyright claim",
+                "members-only",
+                "join this channel",
+                "age-restricted",
+                "sign in to confirm your age",
+                "not made this video available in your country",
+                "blocked it in your country",
+                "unplayable",
+            )
+
+        private val DEFINITIVE_UNAVAILABLE_REASON_PATTERNS =
+            listOf(
+                "this video is not available",
+                "o vídeo não está disponível",
+                "o video nao esta disponivel",
+                "video unavailable",
+                "video is unavailable",
+                "private video",
+                "this video is private",
+                "vídeo privado",
+                "has been removed",
+                "foi removido",
+                "no longer available",
+                "não está mais disponível",
+                "account associated with this video has been terminated",
+                "copyright",
+            )
+
+        private val RECOVERABLE_RESTRICTION_HINTS =
+            listOf(
+                "login",
+                "sign in",
+                "fazer login",
+                "age",
+                "idade",
+                "confirm",
+                "bot",
+                "country",
+                "país",
+                "member",
+                "membro",
+            )
+
+        /**
+         * Returns true when [error] (or any cause in its chain) indicates a per-track YouTube
+         * content restriction or removal (unavailable, private, geo-blocked, age-gated,
+         * copyright-removed), so extractor tiers are never placed into global cooldown over it.
+         */
+        fun isPerTrackContentError(error: Throwable?): Boolean {
+            var current = error
+            var depth = 0
+            while (current != null && depth < 8) {
+                val className = current::class.simpleName.orEmpty()
+                if (className in PER_TRACK_CONTENT_EXCEPTION_CLASSES) {
+                    return true
+                }
+                val msg = current.message?.lowercase().orEmpty()
+                if (msg.isNotEmpty() && PER_TRACK_CONTENT_ERROR_PATTERNS.any { it in msg }) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
+        }
+
+        /**
+         * Returns true only when InnerTube [status] + [reason] unequivocally state that the video
+         * itself is deleted, private, or unavailable (not login/age/region/bot-gated).
+         */
+        fun isDefinitiveContentUnavailable(
+            status: String?,
+            reason: String?,
+        ): Boolean {
+            if (status?.uppercase() != "UNPLAYABLE") return false
+            val normalized = reason?.trim()?.lowercase().orEmpty()
+            if (normalized.isEmpty()) return false
+            if (RECOVERABLE_RESTRICTION_HINTS.any { it in normalized }) return false
+            return DEFINITIVE_UNAVAILABLE_REASON_PATTERNS.any { it in normalized }
+        }
     }
 }
 

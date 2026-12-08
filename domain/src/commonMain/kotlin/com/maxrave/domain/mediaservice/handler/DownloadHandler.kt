@@ -1,6 +1,8 @@
 package com.maxrave.domain.mediaservice.handler
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 interface DownloadHandler {
     suspend fun downloadTrack(
@@ -17,10 +19,21 @@ interface DownloadHandler {
 
     val downloadTask: StateFlow<Map<String, Int>>
 
+    /** Map of videoId -> unrecoverable failure reason (e.g. UNPLAYABLE / removed / live). */
+    val permanentFailures: StateFlow<Map<String, String>>
+        get() = EmptyPermanentFailures
+
+    fun clearPermanentFailure(videoId: String) {}
+
+    fun isFullyDownloaded(videoId: String): Boolean = false
+
     /**
      * Copy from Media3
      */
     companion object State {
+        private val EmptyPermanentFailures: StateFlow<Map<String, String>> =
+            MutableStateFlow<Map<String, String>>(emptyMap()).asStateFlow()
+
         const val STATE_QUEUED: Int = 0
 
         /** The download is stopped for a specified [.stopReason].  */

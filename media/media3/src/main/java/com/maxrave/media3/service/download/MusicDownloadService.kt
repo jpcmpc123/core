@@ -67,63 +67,113 @@ internal class MusicDownloadService :
     class TerminalStateNotificationHelper(
         private val context: Context,
         private val notificationHelper: DownloadNotificationHelper,
-        private var nextNotificationId: Int,
+        private val summaryNotificationId: Int,
         private val scope: CoroutineScope,
         private val isSmartDownload: suspend (videoId: String) -> Boolean,
     ) : DownloadManager.Listener {
+        private val batchDispatcher = Dispatchers.IO.limitedParallelism(1)
+        private var batchCompleted = 0
+        private var batchFailed = 0
+        private var lastTitle = ""
+
         override fun onDownloadChanged(
             downloadManager: DownloadManager,
             download: Download,
             finalException: Exception?,
         ) {
             if (download.state != Download.STATE_FAILED && download.state != Download.STATE_COMPLETED) return
-            scope.launch {
-                // Smart downloads fetch dozens of songs on their own, and a notification for each would
-                // flood the shade. The service's progress notification still shows while they run.
+            val videoId = download.request.id.removePrefix(MERGING_DATA_TYPE.VIDEO)
+            val title = Util.fromUtf8Bytes(download.request.data)
+            val succeeded = download.state == Download.STATE_COMPLETED
+            scope.launch(batchDispatcher) {
                 val isSmart =
                     try {
-                        isSmartDownload(download.request.id.removePrefix(MERGING_DATA_TYPE.VIDEO))
+                        isSmartDownload(videoId)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        // A database error must not take the app down over a notification.
                         Logger.e("Download", "Smart download check failed for ${download.request.id}", e)
                         false
                     }
                 if (isSmart) return@launch
-                withContext(Dispatchers.Main) { postTerminalNotification(download) }
+                if (succeeded) {
+                    batchCompleted++
+                } else {
+                    batchFailed++
+                }
+                if (title.isNotBlank()) {
+                    lastTitle = title
+                }
             }
         }
 
-        private fun postTerminalNotification(download: Download) {
-            if (download.state == Download.STATE_FAILED) {
-                val notification =
-                    notificationHelper.buildDownloadFailedNotification(
-                        context,
-                        R.drawable.baseline_error_outline_24,
-                        null,
-                        Util.fromUtf8Bytes(download.request.data),
-                    )
-                NotificationUtil.setNotification(context, nextNotificationId++, notification)
-            } else if (download.state == Download.STATE_COMPLETED) {
-                val notification =
+        override fun onIdle(downloadManager: DownloadManager) {
+            scope.launch(batchDispatcher) {
+                val completed = batchCompleted
+                val failed = batchFailed
+                val title = lastTitle
+                if (completed == 0 && failed == 0) return@launch
+                batchCompleted = 0
+                batchFailed = 0
+                lastTitle = ""
+                withContext(Dispatchers.Main) {
+                    postConsolidatedNotification(completed, failed, title)
+                }
+            }
+        }
+
+        private fun postConsolidatedNotification(
+            completed: Int,
+            failed: Int,
+            singleTitle: String,
+        ) {
+            val total = completed + failed
+            if (total == 1) {
+                if (completed == 1) {
+                    val notification =
+                        notificationHelper.buildDownloadCompletedNotification(
+                            context,
+                            R.drawable.baseline_downloaded,
+                            null,
+                            singleTitle.ifBlank { null },
+                        )
+                    NotificationUtil.setNotification(context, summaryNotificationId, notification)
+                } else {
+                    val notification =
+                        notificationHelper.buildDownloadFailedNotification(
+                            context,
+                            R.drawable.baseline_error_outline_24,
+                            null,
+                            singleTitle.ifBlank { null },
+                        )
+                    NotificationUtil.setNotification(context, summaryNotificationId, notification)
+                }
+                return
+            }
+
+            val summaryText =
+                when {
+                    failed == 0 -> context.getString(R.string.download_batch_completed_summary, completed)
+                    completed == 0 -> context.getString(R.string.download_batch_failed_summary, failed)
+                    else -> context.getString(R.string.download_batch_partial_summary, completed, failed)
+                }
+            val notification =
+                if (completed > 0) {
                     notificationHelper.buildDownloadCompletedNotification(
                         context,
                         R.drawable.baseline_downloaded,
                         null,
-                        Util.fromUtf8Bytes(download.request.data),
+                        summaryText,
                     )
-                NotificationUtil.setNotification(context, nextNotificationId++, notification)
-            }
-        }
-
-        override fun onDownloadsPausedChanged(
-            downloadManager: DownloadManager,
-            downloadsPaused: Boolean,
-        ) {
-            if (downloadsPaused) {
-                downloadManager.resumeDownloads()
-            }
+                } else {
+                    notificationHelper.buildDownloadFailedNotification(
+                        context,
+                        R.drawable.baseline_error_outline_24,
+                        null,
+                        summaryText,
+                    )
+                }
+            NotificationUtil.setNotification(context, summaryNotificationId, notification)
         }
     }
 

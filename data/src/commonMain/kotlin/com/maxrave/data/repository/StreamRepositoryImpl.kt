@@ -563,7 +563,7 @@ internal class StreamRepositoryImpl(
                         preferImmediateDirect = preferImmediate,
                         expectedDurationSec = expectedSongDuration,
                         knownMusicVideoType = localSong?.videoType,
-                        sendPlaybackTracking = sendTracking,
+                        sendPlaybackTracking = sendTracking && !isDownloading,
                         backgroundScope = backgroundScope,
                         registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
                         onBackgroundTrackingUpdate = onBgTrackingUpdate,
@@ -587,7 +587,7 @@ internal class StreamRepositoryImpl(
                             preferImmediateDirect = preferImmediate,
                             expectedDurationSec = expectedSongDuration,
                             knownMusicVideoType = localSong?.videoType,
-                            sendPlaybackTracking = sendTracking,
+                            sendPlaybackTracking = sendTracking && !isDownloading,
                             backgroundScope = backgroundScope,
                             registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
                             onBackgroundTrackingUpdate = onBgTrackingUpdate,
@@ -649,7 +649,7 @@ internal class StreamRepositoryImpl(
                                                     preferImmediateDirect = preferImmediate,
                                                     expectedDurationSec = expectedSongDuration,
                                                     knownMusicVideoType = "MUSIC_VIDEO_TYPE_ATV",
-                                                    sendPlaybackTracking = sendTracking,
+                                                    sendPlaybackTracking = sendTracking && !isDownloading,
                                                     backgroundScope = backgroundScope,
                                                     registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
                                                     onBackgroundTrackingUpdate = onBgTrackingUpdate,
@@ -851,7 +851,7 @@ internal class StreamRepositoryImpl(
                         // plus an OAuth fetch on the first song of a run — before the stream
                         // URL could be emitted and the player could start, for data nothing
                         // in playback itself needs.
-                        if (!isVideo && durationSecond != null && data.third == MediaType.Song) {
+                        if (!isDownloading && !isVideo && durationSecond != null && data.third == MediaType.Song) {
                             fetchTidalMetadataAsync(
                                 videoId = videoId,
                                 title = response.videoDetails?.title ?: "",

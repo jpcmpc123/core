@@ -1340,10 +1340,14 @@ class Ytmusic {
         val fileSystem = FileSystem.SYSTEM
         val chunkSize = fileSize / parallelDownloads
         val tempDir = path.parent?.let { it / "temp_chunks_${path.name}" } ?: throw IllegalArgumentException("Path has no parent")
+        val partPath = "$path.part".toPath()
 
         try {
             // Create temp directory
             fileSystem.createDirectories(tempDir)
+            if (fileSystem.exists(partPath)) {
+                fileSystem.delete(partPath)
+            }
             val tempFiles =
                 (0 until parallelDownloads).map { index ->
                     tempDir / "chunk_$index.tmp"
@@ -1389,9 +1393,10 @@ class Ytmusic {
                                     success = true
                                     Logger.d(TAG, "Chunk $index downloaded: $startByte-$endByte")
                                 } catch (e: Exception) {
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
                                     Logger.e(TAG, "Chunk $index download failed: ${e.message}")
                                     attempt++
-                                    if (attempt > maxRetries) {
+                                    if (attempt > maxRetries || e.message?.contains("returned 403") == true || e.message?.contains("returned 404") == true) {
                                         throw e
                                     }
                                 }
@@ -1417,9 +1422,9 @@ class Ytmusic {
                 jobs.forEach { it.join() }
             }
 
-            // Merge all chunks into final file
+            // Merge all chunks into part file and move atomically
             Logger.d(TAG, "Merging chunks into $path")
-            fileSystem.sink(path).buffer().use { finalSink ->
+            fileSystem.sink(partPath).buffer().use { finalSink ->
                 tempFiles.forEach { tempFile ->
                     if (fileSystem.exists(tempFile)) {
                         fileSystem.source(tempFile).use { source ->
@@ -1429,6 +1434,10 @@ class Ytmusic {
                     }
                 }
             }
+            if (fileSystem.exists(path)) {
+                fileSystem.delete(path)
+            }
+            fileSystem.atomicMove(partPath, path)
 
             // Cleanup temp directory
             fileSystem.delete(tempDir)
@@ -1437,14 +1446,18 @@ class Ytmusic {
             onComplete(true, null)
         } catch (e: Exception) {
             Logger.e(TAG, "Parallel download failed: ${e.message}")
-            // Cleanup temp directory
+            // Cleanup temp directory and partial output
             try {
+                if (fileSystem.exists(partPath)) {
+                    fileSystem.delete(partPath)
+                }
                 if (fileSystem.exists(tempDir)) {
                     fileSystem.deleteRecursively(tempDir)
                 }
             } catch (ignored: Exception) {
                 // Ignore cleanup errors
             }
+            if (e is kotlinx.coroutines.CancellationException) throw e
             onComplete(false, e)
         }
     }
@@ -1458,102 +1471,134 @@ class Ytmusic {
         onComplete: (Boolean, Throwable?) -> Unit,
     ) {
         val fileSystem = FileSystem.SYSTEM
+        val partPath = "$path.part".toPath()
         var lastException: Throwable? = null
         var downloadedBytes = 0L
-        var jobDone = 0
+        var succeeded = false
 
-        repeat(maxRetries + 1) { attempt ->
-            if (jobDone == 1) return@repeat
+        try {
+            for (attempt in 0..maxRetries) {
+                if (succeeded) break
 
-            if (attempt > 0) {
-                try {
-                    if (fileSystem.exists(path)) {
-                        fileSystem.delete(path)
+                if (attempt > 0) {
+                    try {
+                        if (fileSystem.exists(partPath)) {
+                            fileSystem.delete(partPath)
+                        }
+                    } catch (e: IOException) {
+                        e.printStackTrace()
                     }
-                } catch (e: IOException) {
-                    e.printStackTrace()
+                    downloadedBytes = 0L
+                    val delayMs = (500L * (1 shl (attempt - 1))).coerceAtMost(10000L)
+                    Logger.d(TAG, "Retry attempt $attempt after ${delayMs}ms delay")
+                    delay(delayMs)
                 }
-                downloadedBytes = 0L
-                val delayMs = (500L * (1 shl (attempt - 1))).coerceAtMost(10000L)
-                Logger.d(TAG, "Retry attempt $attempt after ${delayMs}ms delay")
-                delay(delayMs)
-            }
 
-            try {
-                val length =
-                    head(url) {
-                        header("User-Agent", DOWNLOAD_USER_AGENT)
-                    }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0
+                lastException = null
+                var attemptFinished = false
+                try {
+                    val length =
+                        try {
+                            head(url) {
+                                header("User-Agent", DOWNLOAD_USER_AGENT)
+                            }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0L
+                        } catch (_: Exception) {
+                            0L
+                        }
 
-                coroutineScope {
-                    val downloadJob =
-                        launch {
-                            runCatching {
-                                prepareRequest {
-                                    url(url)
-                                    header("User-Agent", DOWNLOAD_USER_AGENT)
-                                    header("Accept", "*/*")
-                                }.execute { res ->
-                                    val channel = res.bodyAsChannel()
-                                    fileSystem.sink(path).buffer().use { sink ->
-                                        while (!channel.isClosedForRead) {
-                                            val packet = channel.readRemaining(downloadBufferSize.toLong())
-                                            while (!packet.exhausted()) {
-                                                val bytes = packet.readByteArray()
-                                                sink.write(bytes)
-                                                downloadedBytes += bytes.size
+                    coroutineScope {
+                        val downloadJob =
+                            launch {
+                                runCatching {
+                                    prepareRequest {
+                                        url(url)
+                                        header("User-Agent", DOWNLOAD_USER_AGENT)
+                                        header("Accept", "*/*")
+                                    }.execute { res ->
+                                        if (res.status.value !in 200..299) {
+                                            throw IllegalStateException("HTTP ${res.status.value}")
+                                        }
+                                        val channel = res.bodyAsChannel()
+                                        fileSystem.sink(partPath).buffer().use { sink ->
+                                            while (!channel.isClosedForRead) {
+                                                val packet = channel.readRemaining(downloadBufferSize.toLong())
+                                                while (!packet.exhausted()) {
+                                                    val bytes = packet.readByteArray()
+                                                    sink.write(bytes)
+                                                    downloadedBytes += bytes.size
+                                                }
                                             }
                                         }
                                     }
+                                }.onSuccess {
+                                    Logger.d(TAG, "Download completed: $downloadedBytes bytes")
+                                    succeeded = true
+                                    attemptFinished = true
+                                }.onFailure { e ->
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
+                                    Logger.e(TAG, "Download failed: ${e.message}")
+                                    lastException = e
+                                    attemptFinished = true
                                 }
-                            }.onSuccess {
-                                Logger.d(TAG, "Download completed: $downloadedBytes bytes")
-                                jobDone = 1
-                            }.onFailure { e ->
-                                Logger.e(TAG, "Download failed: ${e.message}")
-                                lastException = e
-                                jobDone = 1
                             }
-                        }
 
-                    val emitJob =
-                        launch {
-                            var lastEmittedProgress = -1f
-                            while (jobDone < 1) {
-                                delay(200)
-                                if (length > 0) {
-                                    val progress = downloadedBytes.toFloat() / length
-                                    val progressDiff =
-                                        if (progress > lastEmittedProgress) {
-                                            progress - lastEmittedProgress
-                                        } else {
-                                            lastEmittedProgress - progress
+                        val emitJob =
+                            launch {
+                                var lastEmittedProgress = -1f
+                                while (!attemptFinished) {
+                                    delay(200)
+                                    if (length > 0) {
+                                        val progress = downloadedBytes.toFloat() / length
+                                        val progressDiff =
+                                            if (progress > lastEmittedProgress) {
+                                                progress - lastEmittedProgress
+                                            } else {
+                                                lastEmittedProgress - progress
+                                            }
+                                        if (progressDiff >= 0.01f || progress >= 1f) {
+                                            val elapsedSeconds = (downloadedBytes / 1024.0) / 200.0
+                                            val speed = if (elapsedSeconds > 0) (downloadedBytes / elapsedSeconds / 1024).toInt() else 0
+                                            lastEmittedProgress = progress
+                                            onProgress(progress, speed)
                                         }
-                                    if (progressDiff >= 0.01f || progress >= 1f) {
-                                        val elapsedSeconds = (downloadedBytes / 1024.0) / 200.0
-                                        val speed = if (elapsedSeconds > 0) (downloadedBytes / elapsedSeconds / 1024).toInt() else 0
-                                        lastEmittedProgress = progress
-                                        onProgress(progress, speed)
                                     }
                                 }
                             }
-                        }
 
-                    downloadJob.join()
-                    emitJob.cancel()
-                }
-            } catch (e: Exception) {
-                Logger.e(TAG, "Download attempt $attempt failed: ${e.message}")
-                lastException = e
-                if (attempt == maxRetries) {
-                    jobDone = 1
+                        downloadJob.join()
+                        emitJob.cancel()
+                    }
+                    val errMsg = lastException?.message.orEmpty()
+                    if (!succeeded && (errMsg.startsWith("HTTP 403") || errMsg.startsWith("HTTP 404") || errMsg.startsWith("HTTP 410"))) {
+                        break
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    Logger.e(TAG, "Download attempt $attempt failed: ${e.message}")
+                    lastException = e
                 }
             }
-        }
 
-        Logger.d(TAG, "Download finished: $downloadedBytes bytes")
-        val isSuccess = lastException == null && downloadedBytes > 0
-        onComplete(isSuccess, lastException)
+            if (succeeded && downloadedBytes > 0 && fileSystem.exists(partPath)) {
+                if (fileSystem.exists(path)) {
+                    fileSystem.delete(path)
+                }
+                fileSystem.atomicMove(partPath, path)
+            } else if (fileSystem.exists(partPath)) {
+                runCatching { fileSystem.delete(partPath) }
+            }
+
+            Logger.d(TAG, "Download finished: $downloadedBytes bytes")
+            val isSuccess = succeeded && lastException == null && downloadedBytes > 0
+            onComplete(isSuccess, lastException)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            runCatching {
+                if (fileSystem.exists(partPath)) {
+                    fileSystem.delete(partPath)
+                }
+            }
+            throw e
+        }
     }
 
     suspend fun is403Url(url: String): Boolean {

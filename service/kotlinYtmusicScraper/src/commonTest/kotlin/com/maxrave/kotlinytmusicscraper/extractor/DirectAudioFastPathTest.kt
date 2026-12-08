@@ -518,5 +518,26 @@ class DirectAudioFastPathTest {
         assertEquals(3_400_000L, first251.contentLength)
         assertEquals(148_000, first251.bitrate)
     }
+
+    @Test
+    fun perTrackContentErrorsAreRecognizedWithoutAffectingHttpOrNetworkErrors() {
+        assertTrue(DirectAudioFastPathState.isPerTrackContentError(IllegalStateException("Got error: \"This video is not available\"")))
+        assertTrue(DirectAudioFastPathState.isPerTrackContentError(IllegalStateException("O vídeo não está disponível")))
+        assertTrue(DirectAudioFastPathState.isPerTrackContentError(IllegalStateException("Got error UNPLAYABLE: Private video")))
+        assertFalse(DirectAudioFastPathState.isPerTrackContentError(IllegalStateException("HTTP 403 Forbidden")))
+        assertFalse(DirectAudioFastPathState.isPerTrackContentError(IllegalStateException("Socket timeout")))
+        assertFalse(DirectAudioFastPathState.isPerTrackContentError(null))
+    }
+
+    @Test
+    fun definitiveContentUnavailableOnlyMatchesNonRecoverableUnplayableReasons() {
+        assertTrue(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "O vídeo não está disponível"))
+        assertTrue(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "This video is not available"))
+        assertTrue(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "Private video"))
+        assertFalse(DirectAudioFastPathState.isDefinitiveContentUnavailable("LOGIN_REQUIRED", "Sign in to confirm your age"))
+        assertFalse(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "Sign in to confirm you're not a bot"))
+        assertFalse(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "The uploader has not made this video available in your country"))
+        assertFalse(DirectAudioFastPathState.isDefinitiveContentUnavailable("OK", null))
+    }
 }
 

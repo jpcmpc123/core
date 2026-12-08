@@ -1,20 +1,24 @@
 package com.maxrave.media3.service.download
 
 import android.content.Context
+import android.net.Uri
 import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.DatabaseProvider
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadNotificationHelper
 import androidx.media3.exoplayer.offline.DownloadRequest
 import androidx.media3.exoplayer.offline.DownloadService
+import androidx.media3.exoplayer.scheduler.Requirements
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
@@ -23,30 +27,113 @@ import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
+import com.maxrave.domain.extension.plusSeconds
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
 import com.maxrave.logger.Logger
+import com.maxrave.media3.di.sharedMediaOkHttpClient
 import com.maxrave.media3.extension.isFullyCached
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import okhttp3.OkHttpClient
-import java.io.ByteArrayInputStream
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.net.Proxy
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+
+private const val DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS = 600L
+private const val DOWNLOAD_RESOLVE_TIMEOUT_MS = 25_000L
+private val DEAD_DOWNLOAD_HTTP_STATUS_CODES = setOf(403, 404, 410)
+
+/**
+ * Thrown when a track is permanently undownloadable (live broadcast, deleted/UNPLAYABLE video).
+ * Because this does not extend [IOException], Media3's [DownloadManager] fails the task on the
+ * first attempt instead of wasting `minRetryCount` retries on a dead item.
+ */
+internal class UnrecoverableDownloadException(
+    val videoId: String,
+    val reason: String,
+) : RuntimeException("Cannot download $videoId: $reason")
+
+internal fun combineDownloadStates(
+    audioState: Int?,
+    videoState: Int?,
+): Int {
+    if (audioState == Download.STATE_REMOVING || videoState == Download.STATE_REMOVING) {
+        return DownloadState.STATE_NOT_DOWNLOADED
+    }
+    return when (audioState to videoState) {
+        Download.STATE_COMPLETED to Download.STATE_COMPLETED,
+        Download.STATE_COMPLETED to null,
+        -> DownloadState.STATE_DOWNLOADED
+
+        Download.STATE_FAILED to Download.STATE_FAILED,
+        Download.STATE_FAILED to null,
+        null to Download.STATE_FAILED,
+        Download.STATE_COMPLETED to Download.STATE_FAILED,
+        Download.STATE_FAILED to Download.STATE_COMPLETED,
+        -> DownloadState.STATE_NOT_DOWNLOADED
+
+        Download.STATE_QUEUED to Download.STATE_QUEUED,
+        Download.STATE_QUEUED to null,
+        null to Download.STATE_QUEUED,
+        Download.STATE_STOPPED to Download.STATE_STOPPED,
+        Download.STATE_STOPPED to null,
+        null to Download.STATE_STOPPED,
+        -> DownloadState.STATE_PREPARING
+
+        null to Download.STATE_COMPLETED -> DownloadState.STATE_DOWNLOADING
+        else -> DownloadState.STATE_DOWNLOADING
+    }
+}
+
+@UnstableApi
+private class DownloadHttpErrorDataSource(
+    private val upstream: DataSource,
+    private val onDeadHttpResponse: (mediaId: String) -> Unit,
+) : DataSource {
+    override fun addTransferListener(transferListener: TransferListener) {
+        upstream.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long =
+        try {
+            upstream.open(dataSpec)
+        } catch (e: HttpDataSource.InvalidResponseCodeException) {
+            if (e.responseCode in DEAD_DOWNLOAD_HTTP_STATUS_CODES) {
+                dataSpec.key?.takeIf { it.isNotBlank() }?.let(onDeadHttpResponse)
+            }
+            throw e
+        }
+
+    override fun read(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int = upstream.read(buffer, offset, length)
+
+    override fun getUri(): Uri? = upstream.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+
+    override fun close() {
+        upstream.close()
+    }
+}
 
 @UnstableApi
 internal class DownloadUtils(
@@ -61,6 +148,43 @@ internal class DownloadUtils(
 ) : DownloadHandler {
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    private val _permanentFailures = MutableStateFlow<Map<String, String>>(emptyMap())
+    override val permanentFailures: StateFlow<Map<String, String>> = _permanentFailures.asStateFlow()
+
+    override fun clearPermanentFailure(videoId: String) {
+        _permanentFailures.update { current ->
+            if (videoId in current) current - videoId else current
+        }
+    }
+
+    override fun isFullyDownloaded(videoId: String): Boolean = downloadCache.isFullyCached(videoId, 0L)
+
+    private val downloadHttpClient =
+        sharedMediaOkHttpClient
+            .newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .proxy(proxy)
+            .build()
+
+    private val upstreamFactory =
+        DataSource.Factory {
+            DownloadHttpErrorDataSource(
+                upstream = OkHttpDataSource.Factory(downloadHttpClient).createDataSource(),
+                onDeadHttpResponse = { mediaId ->
+                    val cleanId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                    Logger.w("Download", "HTTP 403/404/410 while downloading $mediaId; invalidating stored URL for retry")
+                    runBlocking(Dispatchers.IO) {
+                        streamRepository.invalidateFormat(mediaId)
+                        if (cleanId != mediaId) {
+                            streamRepository.invalidateFormat(cleanId)
+                        }
+                    }
+                    streamRepository.onStreamRejected(cleanId)
+                },
+            )
+        }
+
     private val dataSourceFactory =
         ResolvingDataSource.Factory(
             CacheDataSource
@@ -68,116 +192,105 @@ internal class DownloadUtils(
                 .setCache(playerCache)
                 .setCacheWriteDataSinkFactory(null)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-                .setUpstreamDataSourceFactory(
-                    OkHttpDataSource.Factory(
-                        OkHttpClient
-                            .Builder()
-                            .connectTimeout(30, TimeUnit.SECONDS)
-                            .readTimeout(30, TimeUnit.SECONDS)
-                            .proxy(proxy)
-                            .build(),
-                    ),
-                ),
+                .setUpstreamDataSourceFactory(upstreamFactory),
         ) { dataSpec ->
             val mediaId = dataSpec.key ?: error("No media id")
+            val cleanId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
             Logger.d("Stream", mediaId)
             Logger.d("Stream", mediaId.startsWith(MERGING_DATA_TYPE.VIDEO).toString())
             // Already downloaded in full: hand the DataSpec back untouched so the enclosing
-            // CacheDataSource reads straight off disk. Safe precisely because the whole track
-            // is there — it never needs the upstream, which is the only thing the bare media id
-            // in the URI cannot survive. Re-resolving here would re-fetch a track the user
-            // already has.
+            // CacheDataSource reads straight off disk without hitting the network.
             if (downloadCache.isFullyCached(mediaId, dataSpec.position)) {
                 Logger.d("Stream", "Already downloaded $mediaId")
                 return@Factory dataSpec
             }
-            // Anything short of a full copy must resolve a real URL, and must never hand back
-            // the incoming DataSpec: its URI is the bare media id. Skipping the bytes already on
-            // disk is not this resolver's job — CacheWriter does that via cache.getCachedLength(),
-            // and the CacheDataSource wrapping this resolver still serves whatever playerCache
-            // holds.
-            //
-            // The upstream here is OkHttpDataSource (not DefaultDataSource, as on the playback
-            // side), so a scheme-less URI dies in HttpUrl.parse as
-            // HttpDataSourceException("Malformed URL", ERROR_CODE_FAILED_RUNTIME_CHECK) — a
-            // misleading error for what is really "we could not get a stream URL". Fail loudly
-            // instead, and let DownloadManager mark the download failed for the true reason.
+
             var dataSpecReturn: DataSpec = dataSpec
             var resolved = false
             runBlocking(Dispatchers.IO) {
-                if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                    val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                    (streamRepository.getNewFormat(mediaId).lastOrNull() ?: streamRepository.getNewFormat(id).lastOrNull())?.let {
-                        val videoUrl = it.videoUrl
-                        if (videoUrl != null && it.expiredTime > now()) {
-                            Logger.d("Stream", videoUrl)
-                            Logger.d("Stream", "Video from format")
-                            val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
-                            if (!is403Url) {
+                withTimeoutOrNull(DOWNLOAD_RESOLVE_TIMEOUT_MS) {
+                    if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
+                        (streamRepository.getNewFormat(mediaId).lastOrNull() ?: streamRepository.getNewFormat(cleanId).lastOrNull())?.let {
+                            val videoUrl = it.videoUrl
+                            if (videoUrl != null && it.expiredTime > now().plusSeconds(DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS)) {
+                                Logger.d("Stream", videoUrl)
+                                Logger.d("Stream", "Video from format")
                                 dataSpecReturn = dataSpec.withUri(videoUrl.toUri())
                                 resolved = true
-                                return@runBlocking
+                                return@withTimeoutOrNull
                             }
                         }
-                    }
-                    streamRepository
-                        .getStream(
-                            dataStoreManager,
-                            id,
-                            isDownloading = true,
-                            true,
-                        ).lastOrNull()
-                        ?.let {
-                            dataSpecReturn = dataSpec.withUri(it.toUri())
-                            resolved = true
-                        }
-                } else {
-                    streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
-                        val audioUrl = it.audioUrl
-                        if (audioUrl != null && it.expiredTime > now()) {
-                            Logger.d("Stream", audioUrl)
-                            Logger.d("Stream", "Audio from format")
-                            val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                            if (!is403Url) {
+                        streamRepository
+                            .getStream(
+                                dataStoreManager,
+                                cleanId,
+                                isDownloading = true,
+                                isVideo = true,
+                            ).lastOrNull()
+                            ?.let {
+                                dataSpecReturn = dataSpec.withUri(it.toUri())
+                                resolved = true
+                            }
+                    } else {
+                        streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
+                            val audioUrl = it.audioUrl
+                            if (audioUrl != null && it.expiredTime > now().plusSeconds(DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS)) {
+                                Logger.d("Stream", audioUrl)
+                                Logger.d("Stream", "Audio from format")
                                 dataSpecReturn = dataSpec.withUri(audioUrl.toUri())
                                 resolved = true
-                                return@runBlocking
+                                return@withTimeoutOrNull
                             }
                         }
+                        streamRepository
+                            .getStream(
+                                dataStoreManager,
+                                mediaId,
+                                isDownloading = true,
+                                isVideo = false,
+                            ).lastOrNull()
+                            ?.let {
+                                dataSpecReturn = dataSpec.withUri(it.toUri())
+                                resolved = true
+                            }
                     }
-                    streamRepository
-                        .getStream(
-                            dataStoreManager,
-                            mediaId,
-                            isDownloading = true,
-                            isVideo = false,
-                        ).lastOrNull()
-                        ?.let {
-                            if (it.contains("MPD")) {
-                                DashManifestParser().parse(
-                                    it.toUri(),
-                                    ByteArrayInputStream(it.toByteArray()),
-                                )
-                            }
-                            dataSpecReturn = dataSpec.withUri(it.toUri())
-                            resolved = true
-                        }
                 }
             }
             if (!resolved) {
-                // getStream hands a live broadcast no URL here (StreamRepositoryImpl), so say
-                // which case this is rather than a bare "failed to resolve".
-                val reason =
-                    if (LiveStreamRegistry.isLive(mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO))) {
-                        "it is a live stream"
-                    } else {
-                        "failed to resolve stream URL"
-                    }
+                if (LiveStreamRegistry.isLive(cleanId)) {
+                    val reason = "it is a live stream"
+                    recordPermanentFailure(cleanId, reason)
+                    Logger.i("Stream", "Cannot download $mediaId: $reason")
+                    throw UnrecoverableDownloadException(cleanId, reason)
+                }
+                val refusal = streamRepository.consumeLastUnrecoverableError(cleanId)
+                if (refusal != null) {
+                    recordPermanentFailure(cleanId, refusal)
+                    Logger.e("Stream", "Cannot download $mediaId (unrecoverable): $refusal")
+                    throw UnrecoverableDownloadException(cleanId, refusal)
+                }
+                val reason = "failed to resolve stream URL"
                 Logger.e("Stream", "Cannot download $mediaId: $reason")
-                throw java.io.IOException("Cannot download $mediaId: $reason")
+                throw IOException("Cannot download $mediaId: $reason")
             }
             return@Factory dataSpecReturn
         }
+
+    private fun recordPermanentFailure(
+        videoId: String,
+        reason: String,
+    ) {
+        _permanentFailures.update { current ->
+            val trimmed =
+                if (current.size >= 128 && videoId !in current) {
+                    current - current.keys.first()
+                } else {
+                    current
+                }
+            trimmed + (videoId to reason)
+        }
+    }
+
     val downloadNotificationHelper =
         DownloadNotificationHelper(
             context,
@@ -191,13 +304,14 @@ internal class DownloadUtils(
             dataSourceFactory,
             Executor(Runnable::run),
         ).apply {
-            maxParallelDownloads = 5
+            maxParallelDownloads = 3
             minRetryCount = 3
+            requirements = Requirements(Requirements.NETWORK)
             addListener(
                 MusicDownloadService.TerminalStateNotificationHelper(
                     context = context,
                     notificationHelper = downloadNotificationHelper,
-                    nextNotificationId = MusicDownloadService.NOTIFICATION_ID + 1,
+                    summaryNotificationId = MusicDownloadService.NOTIFICATION_ID + 1,
                     scope = coroutineScope,
                     isSmartDownload = { videoId ->
                         songRepository.getSongById(videoId).lastOrNull()?.category == SongEntity.SMART_DOWNLOAD
@@ -223,11 +337,18 @@ internal class DownloadUtils(
         title: String,
         thumbnail: String,
     ) {
+        clearPermanentFailure(videoId)
         // Every download path ends here, so this is where a broadcast already known to be live
         // is turned away. One not known yet is refused when its stream resolves.
         if (songRepository.getSongById(videoId).lastOrNull()?.isLive == true) {
             Logger.i("Download", "$videoId is a live stream, not downloading")
+            recordPermanentFailure(videoId, "live stream")
             songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+            return
+        }
+        if (isFullyDownloaded(videoId)) {
+            songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADED)
+            _downloadTask.update { it + (videoId to DownloadState.STATE_DOWNLOADED) }
             return
         }
         var isVideo = false
@@ -239,8 +360,15 @@ internal class DownloadUtils(
                     .size(64, 64)
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .build()
-            val imageResult = context.imageLoader.execute(request)
-            if (imageResult.image?.height != imageResult.image?.width && imageResult.image != null) {
+            val imageResult =
+                try {
+                    context.imageLoader.execute(request)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            if (imageResult?.image?.height != imageResult?.image?.width && imageResult?.image != null) {
                 isVideo = true
             }
         }
@@ -250,7 +378,11 @@ internal class DownloadUtils(
                 .setData(title.toByteArray())
                 .setCustomCacheKey(videoId)
                 .build()
-        sendAddDownload(downloadRequest)
+        val sent = sendAddDownload(downloadRequest)
+        if (!sent) {
+            songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+            return
+        }
         if (isVideo) {
             val id = MERGING_DATA_TYPE.VIDEO + videoId
             val downloadRequestVideo =
@@ -269,7 +401,7 @@ internal class DownloadUtils(
      * [IllegalStateException] on Android 8+/12+, which used to crash the caller. The
      * request is dropped instead — it can be queued again from the foreground.
      */
-    private fun sendAddDownload(request: DownloadRequest) {
+    private fun sendAddDownload(request: DownloadRequest): Boolean =
         try {
             DownloadService.sendAddDownload(
                 context,
@@ -277,28 +409,37 @@ internal class DownloadUtils(
                 request,
                 false,
             )
+            true
         } catch (e: IllegalStateException) {
             Logger.e("Download", "Could not start the download service for ${request.id}", e)
+            false
+        }
+
+    override fun removeDownload(videoId: String) {
+        clearPermanentFailure(videoId)
+        try {
+            DownloadService.sendRemoveDownload(
+                context,
+                MusicDownloadService::class.java,
+                videoId,
+                false,
+            )
+            val id = MERGING_DATA_TYPE.VIDEO + videoId
+            DownloadService.sendRemoveDownload(
+                context,
+                MusicDownloadService::class.java,
+                id,
+                false,
+            )
+        } catch (e: IllegalStateException) {
+            Logger.w("Download", "Could not start DownloadService for removeDownload($videoId); removing directly: ${e.message}")
+            downloadManager.removeDownload(videoId)
+            downloadManager.removeDownload(MERGING_DATA_TYPE.VIDEO + videoId)
         }
     }
 
-    override fun removeDownload(videoId: String) {
-        DownloadService.sendRemoveDownload(
-            context,
-            MusicDownloadService::class.java,
-            videoId,
-            false,
-        )
-        val id = MERGING_DATA_TYPE.VIDEO + videoId
-        DownloadService.sendRemoveDownload(
-            context,
-            MusicDownloadService::class.java,
-            id,
-            false,
-        )
-    }
-
     override fun removeAllDownloads() {
+        _permanentFailures.value = emptyMap()
         _downloads.value = emptyMap()
         _downloadTask.value = emptyMap()
         downloadingVideoIds.value = mutableSetOf()
@@ -308,72 +449,46 @@ internal class DownloadUtils(
     init {
         coroutineScope.launch {
             var previousIds = emptySet<String>()
+            val previousStates = HashMap<String, Int>()
             downloads.collect { download ->
                 // A song that left the map was removed (onDownloadRemoved, removeAllDownloads).
-                // Written here rather than in the listener so it lands after any older snapshot
-                // that still listed the song as downloaded.
                 (previousIds - download.keys).forEach { videoId ->
+                    previousStates.remove(videoId)
                     _downloadTask.update { it + (videoId to DownloadState.STATE_NOT_DOWNLOADED) }
                     downloadingVideoIds.update {
-                        it.apply {
-                            remove(videoId)
-                        }
+                        it.toMutableSet().apply { remove(videoId) }
                     }
                     songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
                 }
                 previousIds = download.keys.toSet()
-                download.forEach {
-                    val videoId = it.key
-                    val audio = it.value.first?.state
-                    val video = it.value.second?.state
-                    val combineState =
-                        if (audio == Download.STATE_REMOVING || video == Download.STATE_REMOVING) {
-                            // A removal reports REMOVING before the files go. The pairs below
-                            // would read it as downloading and write that over the
-                            // NOT_DOWNLOADED the caller has just set.
-                            DownloadState.STATE_NOT_DOWNLOADED
-                        } else {
-                            when (audio to video) {
-                                Download.STATE_COMPLETED to Download.STATE_COMPLETED -> DownloadState.STATE_DOWNLOADED
-                                Download.STATE_FAILED to Download.STATE_FAILED -> DownloadState.STATE_NOT_DOWNLOADED
-                                Download.STATE_QUEUED to Download.STATE_QUEUED -> DownloadState.STATE_PREPARING
-                                Download.STATE_COMPLETED to null -> DownloadState.STATE_DOWNLOADED
-                                Download.STATE_FAILED to null -> DownloadState.STATE_NOT_DOWNLOADED
-                                Download.STATE_QUEUED to null -> DownloadState.STATE_PREPARING
-                                null to Download.STATE_COMPLETED -> DownloadState.STATE_DOWNLOADING
-                                null to Download.STATE_QUEUED -> DownloadState.STATE_PREPARING
-                                null to Download.STATE_FAILED -> DownloadState.STATE_NOT_DOWNLOADED
-                                else -> DownloadState.STATE_DOWNLOADING
-                            }
-                        }
-                    _downloadTask.update {
-                        it.toMutableMap().apply {
-                            set(videoId, combineState)
-                        }
+
+                val taskUpdates = HashMap<String, Int>()
+                val changedStates = ArrayList<Pair<String, Int>>()
+                download.forEach { (videoId, pair) ->
+                    val combineState = combineDownloadStates(pair.first?.state, pair.second?.state)
+                    if (_downloadTask.value[videoId] != combineState) {
+                        taskUpdates[videoId] = combineState
                     }
+                    if (previousStates[videoId] != combineState) {
+                        previousStates[videoId] = combineState
+                        changedStates.add(videoId to combineState)
+                    }
+                }
+                if (taskUpdates.isNotEmpty()) {
+                    _downloadTask.update { it + taskUpdates }
+                }
+                for ((videoId, combineState) in changedStates) {
                     when (combineState) {
                         DownloadState.STATE_DOWNLOADED -> {
-                            downloadingVideoIds.update {
-                                it.apply {
-                                    remove(videoId)
-                                }
-                            }
+                            downloadingVideoIds.update { it.toMutableSet().apply { remove(videoId) } }
                             songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADED)
                         }
                         DownloadState.STATE_DOWNLOADING -> {
-                            downloadingVideoIds.update {
-                                it.apply {
-                                    add(videoId)
-                                }
-                            }
+                            downloadingVideoIds.update { it.toMutableSet().apply { add(videoId) } }
                             songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADING)
                         }
                         DownloadState.STATE_NOT_DOWNLOADED -> {
-                            downloadingVideoIds.update {
-                                it.apply {
-                                    remove(videoId)
-                                }
-                            }
+                            downloadingVideoIds.update { it.toMutableSet().apply { remove(videoId) } }
                             songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
                         }
                         DownloadState.STATE_PREPARING -> {
@@ -386,24 +501,20 @@ internal class DownloadUtils(
 
         // Pair Audio and Video
         val result = mutableMapOf<String, Pair<DownloadHandler.Download?, DownloadHandler.Download?>>()
-        val cursor = downloadManager.downloadIndex.getDownloads()
-        while (cursor.moveToNext()) {
-            val id = cursor.download.request.id
-            val isVideo = id.contains(MERGING_DATA_TYPE.VIDEO)
-            val songId =
-                if (id.contains(MERGING_DATA_TYPE.VIDEO)) {
-                    id.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                } else {
-                    id
-                }
-            result[songId] =
-                if (isVideo) {
-                    result[songId]?.copy(second = DownloadHandler.Download(cursor.download.state))
-                        ?: Pair(null, DownloadHandler.Download(cursor.download.state))
-                } else {
-                    result[songId]?.copy(first = DownloadHandler.Download(cursor.download.state))
-                        ?: Pair(DownloadHandler.Download(cursor.download.state), null)
-                }
+        downloadManager.downloadIndex.getDownloads().use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.download.request.id
+                val isVideo = id.contains(MERGING_DATA_TYPE.VIDEO)
+                val songId = if (isVideo) id.removePrefix(MERGING_DATA_TYPE.VIDEO) else id
+                result[songId] =
+                    if (isVideo) {
+                        result[songId]?.copy(second = DownloadHandler.Download(cursor.download.state))
+                            ?: Pair(null, DownloadHandler.Download(cursor.download.state))
+                    } else {
+                        result[songId]?.copy(first = DownloadHandler.Download(cursor.download.state))
+                            ?: Pair(DownloadHandler.Download(cursor.download.state), null)
+                    }
+            }
         }
         _downloads.value = result
         downloadManager.addListener(
@@ -413,51 +524,36 @@ internal class DownloadUtils(
                     download: Download,
                     finalException: Exception?,
                 ) {
-                    download.request.id.let { id ->
-                        var isVideo = false
-                        val songId =
-                            if (id.contains(MERGING_DATA_TYPE.VIDEO)) {
-                                isVideo = true
-                                id.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                    val id = download.request.id
+                    val isVideo = id.contains(MERGING_DATA_TYPE.VIDEO)
+                    val songId = if (isVideo) id.removePrefix(MERGING_DATA_TYPE.VIDEO) else id
+                    _downloads.update { map ->
+                        val current = map[songId]
+                        val updated =
+                            if (isVideo) {
+                                current?.copy(second = DownloadHandler.Download(download.state))
+                                    ?: Pair(null, DownloadHandler.Download(download.state))
                             } else {
-                                id
+                                current?.copy(first = DownloadHandler.Download(download.state))
+                                    ?: Pair(DownloadHandler.Download(download.state), null)
                             }
-                        _downloads.update { map ->
-                            map.toMutableMap().apply {
-                                val current = map.getOrDefault(songId, null)
-                                if (isVideo) {
-                                    set(
-                                        songId,
-                                        current?.copy(second = DownloadHandler.Download(download.state))
-                                            ?: Pair(null, DownloadHandler.Download(download.state)),
-                                    )
-                                } else {
-                                    set(
-                                        songId,
-                                        current?.copy(first = DownloadHandler.Download(download.state))
-                                            ?: Pair(DownloadHandler.Download(download.state), null),
-                                    )
-                                }
+                        map + (songId to updated)
+                    }
+                    when (download.state) {
+                        Download.STATE_COMPLETED -> {
+                            clearPermanentFailure(songId)
+                            playerCache.removeResource(id)
+                        }
+                        Download.STATE_FAILED -> {
+                            if (finalException is UnrecoverableDownloadException) {
+                                recordPermanentFailure(songId, finalException.reason)
+                                downloadManager.removeDownload(id)
                             }
                         }
-                        // The song's stored state is written by the collector alone. A write of
-                        // its own here, on a coroutine of its own, could land after a removal had
-                        // already reset the song, and nothing would correct it once the song left
-                        // the map.
-                        when (download.state) {
-                            Download.STATE_COMPLETED -> {
-                                playerCache.removeResource(id)
-                            }
-
-                            else -> {
-                            }
-                        }
+                        else -> Unit
                     }
                 }
 
-                // Without this a removed track stayed in the map at REMOVING for good, and the
-                // collector above rewrote its song's row on every later emission. Once both
-                // tracks are gone the song leaves the map, which the collector reads as removed.
                 override fun onDownloadRemoved(
                     downloadManager: DownloadManager,
                     download: Download,

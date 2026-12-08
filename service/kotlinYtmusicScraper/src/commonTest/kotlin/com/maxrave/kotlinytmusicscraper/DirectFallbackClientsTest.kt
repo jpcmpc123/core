@@ -12,12 +12,12 @@ class DirectFallbackClientsTest {
         assertEquals(
             listOf(
                 YouTubeClient.ANDROID to false,
-                YouTubeClient.TVHTML5_SIMPLY to false,
             ),
             clients,
         )
         assertFalse(clients.any { it.first == YouTubeClient.IOS })
         assertFalse(clients.any { it.first == YouTubeClient.ANDROID_MUSIC })
+        assertFalse(clients.any { it.first == YouTubeClient.TVHTML5_SIMPLY })
     }
 
     @Test
@@ -26,7 +26,6 @@ class DirectFallbackClientsTest {
         assertEquals(
             listOf(
                 YouTubeClient.ANDROID to false,
-                YouTubeClient.TVHTML5_SIMPLY to false,
                 YouTubeClient.TVHTML5 to true,
             ),
             clients,
@@ -34,6 +33,7 @@ class DirectFallbackClientsTest {
         assertFalse(clients.any { it.first == YouTubeClient.ANDROID && it.second })
         assertFalse(clients.any { it.first == YouTubeClient.IOS })
         assertFalse(clients.any { it.first == YouTubeClient.ANDROID_MUSIC })
+        assertFalse(clients.any { it.first == YouTubeClient.TVHTML5_SIMPLY })
     }
 
     @Test
@@ -41,7 +41,6 @@ class DirectFallbackClientsTest {
         val clients = buildDirectFallbackClients(altClientTried = true, hasLoginCookie = true)
         assertEquals(
             listOf(
-                YouTubeClient.TVHTML5_SIMPLY to false,
                 YouTubeClient.TVHTML5 to true,
             ),
             clients,
