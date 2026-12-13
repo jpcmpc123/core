@@ -68,6 +68,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
 import com.maxrave.domain.mediaservice.handler.ControlState
+import com.maxrave.domain.mediaservice.handler.EndlessQueuePolicy
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.mediaservice.handler.NowPlayingTrackState
 import com.maxrave.domain.mediaservice.handler.PlayerEvent
@@ -2009,11 +2010,12 @@ internal class MediaServiceHandlerImpl(
 
     override fun loadMore() {
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
-        val playlistId = _queueData.value.data.playlistId ?: return
+        val currentData = _queueData.value.data
+        val playlistId = currentData.playlistId
         Logger.d("Check loadMore", playlistId.toString())
-        val continuation = _queueData.value.data.continuation
+        val continuation = currentData.continuation
         Logger.d("Check loadMore", continuation.toString())
-        if (continuation != null) {
+        if (continuation != null && playlistId != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
                 coroutineScope.launch {
                     _queueData.update {
@@ -2202,6 +2204,7 @@ internal class MediaServiceHandlerImpl(
                             queueState = QueueData.StateSource.STATE_INITIALIZING,
                         )
                     }
+                    var handedOffToGetRelated = false
                     try {
                         Logger.d(TAG, "Check loadMore continuation $continuation")
                         songRepository
@@ -2211,12 +2214,15 @@ internal class MediaServiceHandlerImpl(
                                 val list = response?.first
                                 if (list != null) {
                                     Logger.d(TAG, "Check loadMore response: ${list.size} tracks")
-                                    loadMoreCatalog(list)
+                                    if (list.isNotEmpty()) {
+                                        loadMoreCatalog(list)
+                                    }
+                                    val nextContinuation = response.second?.takeUnless { it == continuation }
                                     _queueData.update {
                                         it.copy(
                                             data =
                                                 it.data.copy(
-                                                    continuation = response.second,
+                                                    continuation = nextContinuation,
                                                 ),
                                         )
                                     }
@@ -2229,16 +2235,18 @@ internal class MediaServiceHandlerImpl(
                                                 ),
                                         )
                                     }
-                                    if (endlessQueueEnabled) {
+                                    val latestData = queueData.value.data
+                                    val lastTrack = latestData.listTracks.lastOrNull()
+                                    if (endlessQueueEnabled &&
+                                        lastTrack != null &&
+                                        EndlessQueuePolicy.canExtendQueue(
+                                            data = latestData,
+                                            lastTrack = lastTrack,
+                                            isOnline = NetworkCoordinator.isOnline,
+                                        )
+                                    ) {
                                         Logger.d(TAG, "loadMore: Endless Queue")
-                                        val lastTrack =
-                                            queueData.value.data.listTracks
-                                                .lastOrNull() ?: return@launch
                                         val radioId = "RDAMVM${lastTrack.videoId}"
-                                        if (radioId == queueData.value.data.playlistId) {
-                                            Logger.d(TAG, "loadMore: Already in radio mode")
-                                            return@launch
-                                        }
                                         _queueData.update {
                                             it.copy(
                                                 data =
@@ -2251,22 +2259,29 @@ internal class MediaServiceHandlerImpl(
                                         }
                                         reorderShuffledQueue(player.getCurrentMediaTimeLine())
                                         Logger.d("Check loadMore", "queueData: ${queueData.value}")
+                                        handedOffToGetRelated = true
                                         getRelated(lastTrack.videoId)
                                     }
                                 }
                             }
                     } finally {
-                        if (_queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) {
+                        if (!handedOffToGetRelated && _queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) {
                             _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
                         }
                     }
                 }
             }
         } else if (endlessQueueEnabled) {
+            val lastTrack = currentData.listTracks.lastOrNull() ?: return
+            if (!EndlessQueuePolicy.canExtendQueue(
+                    data = currentData,
+                    lastTrack = lastTrack,
+                    isOnline = NetworkCoordinator.isOnline,
+                )
+            ) {
+                return
+            }
             Logger.d(TAG, "loadMore: Endless Queue")
-            val lastTrack =
-                queueData.value.data.listTracks
-                    .lastOrNull() ?: return
             _queueData.update {
                 it.copy(
                     queueState = QueueData.StateSource.STATE_INITIALIZED,
@@ -2286,11 +2301,19 @@ internal class MediaServiceHandlerImpl(
     override fun getRelated(videoId: String) {
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         coroutineScope.launch {
+            _queueData.update {
+                it.copy(
+                    queueState = QueueData.StateSource.STATE_INITIALIZING,
+                )
+            }
             try {
                 songRepository.getRelatedData(videoId).collect { response ->
                     when (response) {
                         is Resource.Success -> {
-                            loadMoreCatalog(response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf())
+                            val tracks = response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf()
+                            if (tracks.isNotEmpty()) {
+                                loadMoreCatalog(tracks)
+                            }
                             _queueData.update {
                                 it.copy(
                                     data =
@@ -3469,7 +3492,7 @@ internal class MediaServiceHandlerImpl(
             }
         }
         val currentQueue = queueData.value
-        if (currentQueue.data.playlistId != LOCAL_DEVICE_PLAYLIST_ID && !isLocalDeviceAudioId(nextBaseId)) {
+        if (!EndlessQueuePolicy.isLocalDeviceQueue(currentQueue.data, null) && !isLocalDeviceAudioId(nextBaseId)) {
             currentQueue.data.listTracks.let { list ->
                 if ((list.size > 3 || endlessQueueEnabled || currentQueue.data.continuation != null) &&
                     list.size - player.currentMediaItemIndex < 3 &&

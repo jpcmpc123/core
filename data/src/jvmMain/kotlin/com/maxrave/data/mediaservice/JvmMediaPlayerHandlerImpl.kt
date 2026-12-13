@@ -13,10 +13,12 @@ import com.maxrave.common.DESC
 import com.maxrave.common.LOCAL_PLAYLIST_ID
 import com.maxrave.common.LOCAL_PLAYLIST_ID_SAVED_QUEUE
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.common.SPONSOR_BLOCK_MIN_SEGMENT_SECONDS
 import com.maxrave.common.SPONSOR_BLOCK_SKIP_MARGIN_MS
 import com.maxrave.common.SponsorBlockType
 import com.maxrave.common.TITLE
+import com.maxrave.common.isLocalDeviceAudioId
 import com.maxrave.data.db.Converters
 import com.maxrave.data.lastfm.LastfmScrobbler
 import com.maxrave.data.mediaservice.mac.MacOSMediaIntegration
@@ -52,6 +54,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
 import com.maxrave.domain.mediaservice.handler.ControlState
+import com.maxrave.domain.mediaservice.handler.EndlessQueuePolicy
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.mediaservice.handler.NowPlayingTrackState
 import com.maxrave.domain.mediaservice.handler.PlayerEvent
@@ -332,6 +335,12 @@ class JvmMediaPlayerHandlerImpl(
 
     private var normalizeVolume = false
 
+    @Volatile
+    private var endlessQueueEnabled = false
+
+    @Volatile
+    private var explicitContentEnabled = true
+
     private var watchTimeList: ArrayList<Float> = arrayListOf()
 
     private var volumeNormalizationJob: Job? = null
@@ -503,6 +512,16 @@ class JvmMediaPlayerHandlerImpl(
                     null
                 }
             }.distinctUntilChanged().collect { player.setEightD(it) }
+        }
+        backgroundScope.launch {
+            dataStoreManager.endlessQueue.distinctUntilChanged().collect { value ->
+                endlessQueueEnabled = value == TRUE
+            }
+        }
+        backgroundScope.launch {
+            dataStoreManager.explicitContentEnabled.distinctUntilChanged().collect { value ->
+                explicitContentEnabled = value != FALSE
+            }
         }
         normalizeVolume =
             runBlocking { dataStoreManager.normalizeVolume.first() == TRUE }
@@ -1287,43 +1306,79 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun toggleRadio() {
-        coroutineScope.launch {
-            val currentSong = nowPlayingState.value.songEntity ?: return@launch
-            Logger.d(TAG, "toggleRadio: ${currentSong.title}")
-            songRepository
-                .getRadioFromEndpoint(
-                    YouTubeWatchEndpoint(
-                        videoId = currentSong.videoId,
-                        playlistId = "RDAMVM${currentSong.videoId}",
-                    ),
-                ).collectLatest { res ->
-                    val data = res.data
-                    when (res) {
-                        is Resource.Success if (data != null && data.first.isNotEmpty()) -> {
-                            setQueueData(
-                                QueueData.Data(
-                                    listTracks = data.first,
-                                    firstPlayedTrack = data.first.first(),
-                                    playlistId = "RDAMVM${currentSong.videoId}",
-                                    playlistName = "\"${currentSong.title}\" Radio",
-                                    playlistType = PlaylistType.RADIO,
-                                    continuation = data.second,
-                                ),
-                            )
-                            clearMediaItems()
-                            currentSong.durationSeconds.let {
-                                songRepository.updateDurationSeconds(it, currentSong.videoId)
+        loadJob?.cancel()
+        loadJob =
+            coroutineScope.launch {
+                val currentSong = nowPlayingState.value.songEntity ?: return@launch
+                Logger.d(TAG, "toggleRadio: ${currentSong.title}")
+                songRepository
+                    .getRadioFromEndpoint(
+                        YouTubeWatchEndpoint(
+                            videoId = currentSong.videoId,
+                            playlistId = "RDAMVM${currentSong.videoId}",
+                        ),
+                    ).collectLatest { res ->
+                        val data = res.data
+                        when (res) {
+                            is Resource.Success if (data != null && data.first.isNotEmpty()) -> {
+                                val currentTrackInRadio =
+                                    data.first.firstOrNull { it.videoId == currentSong.videoId }
+                                        ?: nowPlayingState.value.track
+                                        ?: currentSong.toTrack()
+                                val remainingTracks =
+                                    data.first.filter { it.videoId != currentSong.videoId }.toCollection(arrayListOf())
+                                val alreadyPlayingCurrent =
+                                    player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO) == currentSong.videoId &&
+                                        player.mediaItemCount > 0
+                                if (alreadyPlayingCurrent) {
+                                    setQueueData(
+                                        QueueData.Data(
+                                            listTracks = arrayListOf(currentTrackInRadio),
+                                            firstPlayedTrack = currentTrackInRadio,
+                                            playlistId = "RDAMVM${currentSong.videoId}",
+                                            playlistName = "\"${currentSong.title}\" Radio",
+                                            playlistType = PlaylistType.RADIO,
+                                            continuation = data.second,
+                                        ),
+                                    )
+                                    val curIdx = player.currentMediaItemIndex
+                                    for (i in (player.mediaItemCount - 1) downTo (curIdx + 1)) {
+                                        player.removeMediaItem(i)
+                                    }
+                                    for (i in (curIdx - 1) downTo 0) {
+                                        player.removeMediaItem(i)
+                                    }
+                                    if (remainingTracks.isNotEmpty()) {
+                                        loadMoreCatalog(remainingTracks)
+                                    } else {
+                                        _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
+                                    }
+                                } else {
+                                    setQueueData(
+                                        QueueData.Data(
+                                            listTracks = data.first,
+                                            firstPlayedTrack = data.first.first(),
+                                            playlistId = "RDAMVM${currentSong.videoId}",
+                                            playlistName = "\"${currentSong.title}\" Radio",
+                                            playlistType = PlaylistType.RADIO,
+                                            continuation = data.second,
+                                        ),
+                                    )
+                                    clearMediaItems()
+                                    currentSong.durationSeconds.let {
+                                        songRepository.updateDurationSeconds(it, currentSong.videoId)
+                                    }
+                                    addMediaItem(currentSong.toGenericMediaItem(), playWhenReady = true)
+                                    loadPlaylistOrAlbum(0)
+                                }
                             }
-                            addMediaItem(currentSong.toGenericMediaItem(), playWhenReady = true)
-                            loadPlaylistOrAlbum(0)
-                        }
 
-                        else -> {
-                            Logger.e(TAG, "toggleRadio: ${res.message}")
+                            else -> {
+                                Logger.e(TAG, "toggleRadio: ${res.message}")
+                            }
                         }
                     }
-                }
-        }
+            }
     }
 
     override fun toggleLike() {
@@ -1575,11 +1630,12 @@ class JvmMediaPlayerHandlerImpl(
         // Separate local and remote data
         // Local Add Prefix to PlaylistID to differentiate between local and remote
         // Local: LC-PlaylistID
-        val playlistId = _queueData.value.data.playlistId ?: return
+        val currentData = _queueData.value.data
+        val playlistId = currentData.playlistId
         Logger.w("Check loadMore", playlistId.toString())
-        val continuation = _queueData.value.data.continuation
+        val continuation = currentData.continuation
         Logger.w("Check loadMore", continuation.toString())
-        if (continuation != null) {
+        if (continuation != null && playlistId != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
                 coroutineScope.launch {
                     _queueData.update {
@@ -1587,12 +1643,13 @@ class JvmMediaPlayerHandlerImpl(
                             queueState = QueueData.StateSource.STATE_INITIALIZING,
                         )
                     }
-                    val longId =
-                        try {
-                            playlistId.replace(LOCAL_PLAYLIST_ID, "").toLong()
-                        } catch (e: NumberFormatException) {
-                            return@launch
-                        }
+                    try {
+                        val longId =
+                            try {
+                                playlistId.replace(LOCAL_PLAYLIST_ID, "").toLong()
+                            } catch (e: NumberFormatException) {
+                                return@launch
+                            }
                     Logger.w("Check loadMore", longId.toString())
                     if (continuation.startsWith("SHUFFLE")) {
                         val regex = Regex("(?<=SHUFFLE)\\d+(?=_)")
@@ -1755,6 +1812,11 @@ class JvmMediaPlayerHandlerImpl(
                             }
                         }
                     }
+                    } finally {
+                        if (_queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) {
+                            _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
+                        }
+                    }
                 }
             } else {
                 coroutineScope.launch {
@@ -1763,67 +1825,86 @@ class JvmMediaPlayerHandlerImpl(
                             queueState = QueueData.StateSource.STATE_INITIALIZING,
                         )
                     }
-                    Logger.w(TAG, "Check loadMore continuation $continuation")
-                    songRepository
-                        .getContinueTrack(playlistId, continuation)
-                        .lastOrNull()
-                        .let { response ->
-                            val list = response?.first
-                            if (list != null) {
-                                Logger.d(TAG, "Check loadMore response: ${list.size} tracks")
-                                loadMoreCatalog(list)
-                                _queueData.update {
-                                    it.copy(
-                                        data =
-                                            it.data.copy(
-                                                continuation = response.second,
-                                            ),
-                                    )
-                                }
-                            } else {
-                                _queueData.update {
-                                    it.copy(
-                                        data =
-                                            it.data.copy(
-                                                continuation = null,
-                                            ),
-                                    )
-                                }
-                                if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
-                                    Logger.w(TAG, "loadMore: Endless Queue")
-                                    val lastTrack =
-                                        queueData.value.data.listTracks
-                                            .lastOrNull() ?: return@launch
-                                    val radioId = "RDAMVM${lastTrack.videoId}"
-                                    if (radioId == queueData.value.data.playlistId) {
-                                        Logger.w(TAG, "loadMore: Already in radio mode")
-                                        return@launch
+                    var handedOffToGetRelated = false
+                    try {
+                        Logger.w(TAG, "Check loadMore continuation $continuation")
+                        songRepository
+                            .getContinueTrack(playlistId, continuation)
+                            .lastOrNull()
+                            .let { response ->
+                                val list = response?.first
+                                if (list != null) {
+                                    Logger.d(TAG, "Check loadMore response: ${list.size} tracks")
+                                    if (list.isNotEmpty()) {
+                                        loadMoreCatalog(list)
                                     }
+                                    val nextContinuation = response.second?.takeUnless { it == continuation }
                                     _queueData.update {
                                         it.copy(
                                             data =
                                                 it.data.copy(
-                                                    playlistId = radioId,
-                                                    // Past the list the user picked: a radio from
-                                                    // here on, like the other Endless branch below.
-                                                    playlistType = PlaylistType.RADIO,
+                                                    continuation = nextContinuation,
                                                 ),
-                                            queueState = QueueData.StateSource.STATE_INITIALIZED,
                                         )
                                     }
-                                    reorderShuffledQueue(player.getCurrentMediaTimeLine())
-                                    Logger.d("Check loadMore", "queueData: ${queueData.value}")
-                                    getRelated(lastTrack.videoId)
+                                } else {
+                                    _queueData.update {
+                                        it.copy(
+                                            data =
+                                                it.data.copy(
+                                                    continuation = null,
+                                                ),
+                                        )
+                                    }
+                                    val latestData = queueData.value.data
+                                    val lastTrack = latestData.listTracks.lastOrNull()
+                                    if (endlessQueueEnabled &&
+                                        lastTrack != null &&
+                                        EndlessQueuePolicy.canExtendQueue(
+                                            data = latestData,
+                                            lastTrack = lastTrack,
+                                            isOnline = NetworkCoordinator.isOnline,
+                                        )
+                                    ) {
+                                        Logger.w(TAG, "loadMore: Endless Queue")
+                                        val radioId = "RDAMVM${lastTrack.videoId}"
+                                        _queueData.update {
+                                            it.copy(
+                                                data =
+                                                    it.data.copy(
+                                                        playlistId = radioId,
+                                                        // Past the list the user picked: a radio from
+                                                        // here on, like the other Endless branch below.
+                                                        playlistType = PlaylistType.RADIO,
+                                                    ),
+                                                queueState = QueueData.StateSource.STATE_INITIALIZED,
+                                            )
+                                        }
+                                        reorderShuffledQueue(player.getCurrentMediaTimeLine())
+                                        Logger.d("Check loadMore", "queueData: ${queueData.value}")
+                                        handedOffToGetRelated = true
+                                        getRelated(lastTrack.videoId)
+                                    }
                                 }
                             }
+                    } finally {
+                        if (!handedOffToGetRelated && _queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) {
+                            _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
                         }
+                    }
                 }
             }
-        } else if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
+        } else if (endlessQueueEnabled) {
+            val lastTrack = currentData.listTracks.lastOrNull() ?: return
+            if (!EndlessQueuePolicy.canExtendQueue(
+                    data = currentData,
+                    lastTrack = lastTrack,
+                    isOnline = NetworkCoordinator.isOnline,
+                )
+            ) {
+                return
+            }
             Logger.w(TAG, "loadMore: Endless Queue")
-            val lastTrack =
-                queueData.value.data.listTracks
-                    .lastOrNull() ?: return
             _queueData.update {
                 it.copy(
                     queueState = QueueData.StateSource.STATE_INITIALIZED,
@@ -1847,33 +1928,47 @@ class JvmMediaPlayerHandlerImpl(
     override fun getRelated(videoId: String) {
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         coroutineScope.launch {
-            songRepository.getRelatedData(videoId).collect { response ->
-                when (response) {
-                    is Resource.Success -> {
-                        loadMoreCatalog(response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf())
-                        _queueData.update {
-                            it.copy(
-                                data =
-                                    it.data.copy(
-                                        continuation = response.data?.second,
-                                    ),
-                            )
+            _queueData.update {
+                it.copy(
+                    queueState = QueueData.StateSource.STATE_INITIALIZING,
+                )
+            }
+            try {
+                songRepository.getRelatedData(videoId).collect { response ->
+                    when (response) {
+                        is Resource.Success -> {
+                            val tracks = response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf()
+                            if (tracks.isNotEmpty()) {
+                                loadMoreCatalog(tracks)
+                            }
+                            _queueData.update {
+                                it.copy(
+                                    data =
+                                        it.data.copy(
+                                            continuation = response.data?.second,
+                                        ),
+                                )
+                            }
                         }
-                    }
 
-                    is Resource.Error -> {
-                        Logger.d("Check Related", "getRelated: ${response.message}")
-                        _queueData.update {
-                            it.copy(
-                                queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                data =
-                                    it.data.copy(
-                                        continuation = null,
-                                    ),
-                            )
+                        is Resource.Error -> {
+                            Logger.d("Check Related", "getRelated: ${response.message}")
+                            _queueData.update {
+                                it.copy(
+                                    queueState = QueueData.StateSource.STATE_INITIALIZED,
+                                    data =
+                                        it.data.copy(
+                                            continuation = null,
+                                        ),
+                                )
+                            }
+                            reorderShuffledQueue(player.getCurrentMediaTimeLine())
                         }
-                        reorderShuffledQueue(player.getCurrentMediaTimeLine())
                     }
+                }
+            } finally {
+                if (_queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) {
+                    _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
                 }
             }
         }
@@ -2473,7 +2568,9 @@ class JvmMediaPlayerHandlerImpl(
                 is SongEntity -> anyTrack.toTrack()
                 else -> return
             }
-        if (track.isExplicit && runBlocking { dataStoreManager.explicitContentEnabled.first() } == FALSE) {
+        val isExplicitAllowed = dataStoreManager.explicitContentEnabled.first() != FALSE
+        explicitContentEnabled = isExplicitAllowed
+        if (track.isExplicit && !isExplicitAllowed) {
             showToast(ToastType.ExplicitContent)
             return
         }
@@ -2894,14 +2991,18 @@ class JvmMediaPlayerHandlerImpl(
             // progress bar restarts with the track.
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         }
-        queueData.value.data.listTracks.let { list ->
-            if ((list.size > 3 || runBlocking { dataStoreManager.endlessQueue.first() == TRUE }) &&
-                list.size - player.currentMediaItemIndex < 3 &&
-                list.size - player.currentMediaItemIndex >= 0 &&
-                queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED
-            ) {
-                Logger.d("Check loadMore", "loadMore")
-                loadMore()
+        val nextBaseId = mediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)?.takeIf { it.isNotBlank() }
+        val currentQueue = queueData.value
+        if (!EndlessQueuePolicy.isLocalDeviceQueue(currentQueue.data, null) && !isLocalDeviceAudioId(nextBaseId)) {
+            currentQueue.data.listTracks.let { list ->
+                if ((list.size > 3 || endlessQueueEnabled || currentQueue.data.continuation != null) &&
+                    list.size - player.currentMediaItemIndex < 3 &&
+                    list.size - player.currentMediaItemIndex >= 0 &&
+                    currentQueue.queueState == QueueData.StateSource.STATE_INITIALIZED
+                ) {
+                    Logger.d("Check loadMore", "loadMore")
+                    loadMore()
+                }
             }
         }
         updateNextPreviousTrackAvailability()
