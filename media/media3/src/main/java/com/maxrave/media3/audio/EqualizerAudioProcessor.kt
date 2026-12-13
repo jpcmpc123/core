@@ -6,6 +6,7 @@ import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import com.maxrave.domain.data.player.EQUALIZER_ISO_BANDS_HZ
 import com.maxrave.domain.data.player.EqualizerConfig
+import com.maxrave.domain.data.player.EqualizerMeterTelemetry
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -53,10 +54,12 @@ class EqualizerAudioProcessor(
 
     override fun onFlush() {
         kernel.flush()
+        EqualizerMeterTelemetry.reset()
     }
 
     override fun onReset() {
         kernel.reset()
+        EqualizerMeterTelemetry.reset()
         inputEncoding = C.ENCODING_INVALID
         outputEncoding = C.ENCODING_INVALID
         sampleRate = 0
@@ -75,6 +78,7 @@ class EqualizerAudioProcessor(
         val output = replaceOutputBuffer(outputBytes)
 
         if (kernel.canDirectBypass() || sampleRate <= 0 || channelCount <= 0) {
+            EqualizerMeterTelemetry.reset()
             if (wideningToFloat) {
                 inputBuffer.order(ByteOrder.nativeOrder())
                 output.order(ByteOrder.nativeOrder())
@@ -108,6 +112,7 @@ class EqualizerAudioProcessor(
         }
 
         kernel.finishBufferPass()
+        EqualizerMeterTelemetry.publish(kernel.lastGainReductionDb)
         output.flip()
     }
 

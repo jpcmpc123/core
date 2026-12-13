@@ -46,7 +46,9 @@ import com.maxrave.domain.data.player.DelayEffect
 import com.maxrave.domain.data.player.EightDDirection
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EqualizerConfig
+import com.maxrave.domain.data.player.EqualizerMeterTelemetry
 import com.maxrave.domain.data.player.GenericCastState
+import com.maxrave.domain.data.player.SavedAutoEqBehavior
 import com.maxrave.domain.data.player.audioOutputFallbackKeyFor
 import com.maxrave.domain.data.player.audioOutputKeyFor
 import com.maxrave.domain.data.player.GenericCommandButton
@@ -736,7 +738,15 @@ internal class MediaServiceHandlerImpl(
                 dataStoreManager.setEqualizerPreamp(saved.manualPreampDb)
                 dataStoreManager.setEqualizerBands(saved.bandsDb)
                 dataStoreManager.setEqualizerEnhancements(saved.toEnhancements())
-                saved.autoEqLayer?.let { dataStoreManager.setEqualizerAutoEqLayer(it) }
+                when (saved.resolvedAutoEqBehavior) {
+                    SavedAutoEqBehavior.APPLY_SAVED ->
+                        saved.autoEqLayer?.let { dataStoreManager.setEqualizerAutoEqLayer(it) }
+                    SavedAutoEqBehavior.CLEAR -> {
+                        dataStoreManager.setEqualizerAutoEqLayer(null)
+                        dataStoreManager.setEqualizerAutoEqProfile("", emptyList())
+                    }
+                    SavedAutoEqBehavior.KEEP_CURRENT -> Unit
+                }
                 dataStoreManager.setEqualizerActiveProfileId(saved.id)
                 Logger.d(TAG, "Auto-switched EQ profile '${saved.name}' for output $primaryKey")
             }
@@ -3255,11 +3265,13 @@ internal class MediaServiceHandlerImpl(
             }
         when (playbackState) {
             PlayerConstants.STATE_IDLE -> {
+                EqualizerMeterTelemetry.reset()
                 _simpleMediaState.value = SimpleMediaState.Initial
                 Logger.d(TAG, "onPlaybackStateChanged: Idle")
             }
 
             PlayerConstants.STATE_ENDED -> {
+                EqualizerMeterTelemetry.reset()
                 _simpleMediaState.value = SimpleMediaState.Ended
                 Logger.d(TAG, "onPlaybackStateChanged: Ended")
                 if (player.repeatMode != PlayerConstants.REPEAT_MODE_ONE) {
@@ -3365,6 +3377,7 @@ internal class MediaServiceHandlerImpl(
                 updateDiscordRpc(it)
             }
         } else {
+            EqualizerMeterTelemetry.reset()
             if (playTimingReadyLogged && !player.playWhenReady) {
                 playTimingVideoId = null
             }
@@ -3834,6 +3847,9 @@ internal class MediaServiceHandlerImpl(
 
     override fun onCastStateChanged(castState: GenericCastState) {
         _castState.value = castState
+        if (castState.isRemote) {
+            EqualizerMeterTelemetry.reset()
+        }
     }
 
     private fun reorderShuffledQueue(list: List<GenericMediaItem>) {

@@ -36,7 +36,7 @@ const val EQUALIZER_BASS_MONO_HZ: Double = 100.0
 
 @Serializable
 enum class PreampMode {
-    /** Cuts ~35% of positive peak above +1 dB (capped at -4.5 dB) and lets the transparent limiter handle rare peaks. */
+    /** Cuts 85% of positive combined peak above +0.3 dB (capped at -12.0 dB), leaving ~1 dB for the transparent true-peak limiter. */
     AUTO_BALANCED,
 
     /** Cuts the full summed response peak (-0.5 dB margin) for strict studio headroom. */
@@ -70,8 +70,22 @@ data class ParametricBand(
 }
 
 @Serializable
+enum class BassMonoMode {
+    OFF,
+    AUTO_ON_WIDEN,
+    ALWAYS,
+}
+
+@Serializable
+enum class SavedAutoEqBehavior {
+    KEEP_CURRENT,
+    APPLY_SAVED,
+    CLEAR,
+}
+
+@Serializable
 data class EqualizerEnhancements(
-    val preampMode: PreampMode = PreampMode.AUTO_BALANCED,
+    val preampMode: PreampMode = PreampMode.AUTO_STRICT,
     val bassBoostDb: Float = 0f,
     val trebleBoostDb: Float = 0f,
     val stereoWidth: Float = 1f,
@@ -82,7 +96,22 @@ data class EqualizerEnhancements(
     val subsonicFilterEnabled: Boolean = true,
     val limiterEnabled: Boolean = true,
     val bypassAutoEqOnSpeaker: Boolean = true,
+    val bassMonoMode: BassMonoMode? = null,
 ) {
+    val resolvedBassMonoMode: BassMonoMode
+        get() =
+            bassMonoMode ?: if (bassMonoEnabled) {
+                BassMonoMode.AUTO_ON_WIDEN
+            } else {
+                BassMonoMode.OFF
+            }
+
+    fun withBassMonoMode(mode: BassMonoMode): EqualizerEnhancements =
+        copy(
+            bassMonoEnabled = mode != BassMonoMode.OFF,
+            bassMonoMode = mode,
+        )
+
     fun sanitized(): EqualizerEnhancements =
         copy(
             bassBoostDb = finiteOr(bassBoostDb, 0f).coerceIn(0f, EQUALIZER_BASS_MAX_DB),
@@ -97,6 +126,7 @@ data class EqualizerEnhancements(
             bassBoostDb == 0f &&
                 trebleBoostDb == 0f &&
                 abs(stereoWidth - 1f) < 0.005f &&
+                resolvedBassMonoMode != BassMonoMode.ALWAYS &&
                 spatialStage < 0.01f &&
                 !crossfeedEnabled &&
                 loudnessAmount == 0f
@@ -172,22 +202,35 @@ data class EqualizerConfig(
             }
             PreampMode.AUTO_BALANCED -> {
                 val peak = computePeakResponseDb(this, sampleRate)
-                val target = if (peak > 0.5f) -((peak - 0.5f) * 0.58f) else 0f
-                target.coerceIn(-8.0f, 0f)
+                val target = if (peak > 0.3f) -((peak - 0.3f) * 0.85f) else 0f
+                target.coerceIn(-12.0f, 0f)
             }
         }
+    }
+
+    /**
+     * True when the 28 Hz Butterworth subsonic high-pass filter should be active, including when
+     * an active [AutoEqLayer] boosts low-shelf or sub-bass/bass frequencies (<= 150 Hz).
+     */
+    fun shouldEnableSubsonicFilter(): Boolean {
+        if (!safeEnhancements.subsonicFilterEnabled) return false
+        val hasManualOrToneBassGain =
+            safeEnhancements.bassBoostDb > 0.1f ||
+                safeEnhancements.loudnessAmount > 0.05f ||
+                normalizedBandsDb.take(3).any { it > 0.5f }
+        if (hasManualOrToneBassGain) return true
+        return safeAutoEqLayer?.takeIf { it.enabled }?.bands?.any { band ->
+            band.gainDb > 0.5f &&
+                (band.kind == BiquadFilterKind.LOW_SHELF || band.freqHz <= 150f)
+        } == true
     }
 
     /** Builds the exact list of biquad filter stages representing the active EQ/tone response. */
     fun tonalBiquadStages(): List<ParametricBand> {
         val stages = ArrayList<ParametricBand>(26)
 
-        // Subsonic rumble guard: active when user enables it and any bass gain or EQ is active.
-        val hasBassGain =
-            safeEnhancements.bassBoostDb > 0.1f ||
-                safeEnhancements.loudnessAmount > 0.05f ||
-                normalizedBandsDb.take(3).any { it > 0.5f }
-        if (safeEnhancements.subsonicFilterEnabled && hasBassGain) {
+        // Subsonic rumble guard: active when user enables it and any bass gain or AutoEq bass boost is active.
+        if (shouldEnableSubsonicFilter()) {
             stages += ParametricBand(BiquadFilterKind.HIGH_PASS, EQUALIZER_SUBSONIC_HZ.toFloat(), 0f, 0.7071f)
         }
 
@@ -276,20 +319,39 @@ data class SavedEqualizerProfile(
     val bypassAutoEqOnSpeaker: Boolean = true,
     val autoEqLayer: AutoEqLayer? = null,
     val updatedAtEpochMs: Long = 0L,
+    val bassMonoMode: BassMonoMode? = null,
+    val autoEqBehavior: SavedAutoEqBehavior? = null,
 ) {
+    val resolvedBassMonoMode: BassMonoMode
+        get() =
+            bassMonoMode ?: if (bassMonoEnabled) {
+                BassMonoMode.AUTO_ON_WIDEN
+            } else {
+                BassMonoMode.OFF
+            }
+
+    val resolvedAutoEqBehavior: SavedAutoEqBehavior
+        get() =
+            autoEqBehavior ?: if (autoEqLayer != null) {
+                SavedAutoEqBehavior.APPLY_SAVED
+            } else {
+                SavedAutoEqBehavior.KEEP_CURRENT
+            }
+
     fun toEnhancements(): EqualizerEnhancements =
         EqualizerEnhancements(
             preampMode = preampMode,
             bassBoostDb = bassBoostDb,
             trebleBoostDb = trebleBoostDb,
             stereoWidth = stereoWidth,
-            bassMonoEnabled = bassMonoEnabled,
+            bassMonoEnabled = resolvedBassMonoMode != BassMonoMode.OFF,
             spatialStage = spatialStage,
             crossfeedEnabled = crossfeedEnabled,
             loudnessAmount = loudnessAmount,
             subsonicFilterEnabled = subsonicFilterEnabled,
             limiterEnabled = limiterEnabled,
             bypassAutoEqOnSpeaker = bypassAutoEqOnSpeaker,
+            bassMonoMode = resolvedBassMonoMode,
         ).sanitized()
 
     fun matches(
@@ -308,16 +370,22 @@ data class SavedEqualizerProfile(
         if (abs(bassBoostDb - safeEnh.bassBoostDb) >= 0.05f) return false
         if (abs(trebleBoostDb - safeEnh.trebleBoostDb) >= 0.05f) return false
         if (abs(stereoWidth - safeEnh.stereoWidth) >= 0.02f) return false
-        if (bassMonoEnabled != safeEnh.bassMonoEnabled) return false
+        if (resolvedBassMonoMode != safeEnh.resolvedBassMonoMode) return false
         if (abs(spatialStage - safeEnh.spatialStage) >= 0.02f) return false
         if (crossfeedEnabled != safeEnh.crossfeedEnabled) return false
         if (abs(loudnessAmount - safeEnh.loudnessAmount) >= 0.02f) return false
         if (subsonicFilterEnabled != safeEnh.subsonicFilterEnabled) return false
         if (limiterEnabled != safeEnh.limiterEnabled) return false
         if (bypassAutoEqOnSpeaker != safeEnh.bypassAutoEqOnSpeaker) return false
-        val savedAutoPath = autoEqLayer?.takeIf { it.enabled }?.path
         val curAutoPath = currentAutoEqLayer?.takeIf { it.enabled }?.path
-        return savedAutoPath == curAutoPath
+        return when (resolvedAutoEqBehavior) {
+            SavedAutoEqBehavior.APPLY_SAVED -> {
+                val savedAutoPath = autoEqLayer?.takeIf { it.enabled }?.path
+                savedAutoPath == curAutoPath
+            }
+            SavedAutoEqBehavior.CLEAR -> curAutoPath == null
+            SavedAutoEqBehavior.KEEP_CURRENT -> true
+        }
     }
 }
 

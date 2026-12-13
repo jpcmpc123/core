@@ -5,15 +5,14 @@ internal data class VolumeNormalizationResult(
 )
 
 /**
- * Offset above YouTube's `-14 LUFS` baseline for a mobile/Bluetooth `-10 LUFS` target.
- * Keeps normal commercial masters in `0..+4 dB` at exact unity (`0 dB`) without attenuation,
- * gently cuts overly hot tracks down to `-5 dB`, and cleanly lifts quiet tracks up to `+3.5 dB`
- * inside our 64-bit float DSP chain guarded by the transparent 4x True-Peak lookahead limiter
- * — completely avoiding Android's `LoudnessEnhancer` adaptive dynamic-range compressor.
+ * YouTube's `-14 LUFS` baseline target with cut-only ReplayGain.
+ * Leaves tracks at or below `-14 LUFS` at exact unity (`0 dB`) without blind positive boost
+ * (since `loudnessDb` carries no true-peak headroom metadata), and gently attenuates hotter
+ * commercial masters down to `-5 dB` inside our 64-bit float DSP chain.
  */
-internal const val NORMALIZATION_REFERENCE_OFFSET_DB = 4.0f
+internal const val NORMALIZATION_REFERENCE_OFFSET_DB = 0.0f
 internal const val NORMALIZATION_MIN_GAIN_DB = -5.0f
-internal const val NORMALIZATION_MAX_BOOST_DB = 3.5f
+internal const val NORMALIZATION_MAX_BOOST_DB = 0.0f
 
 /**
  * Computes pure linear ReplayGain adjustment in dB from YouTube's `loudnessDb` metadata.

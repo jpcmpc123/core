@@ -135,12 +135,12 @@ class StreamRepositoryAudioSelectionTest {
     }
 
     @Test
-    fun computeVolumeNormalizationTargetsMobileLoudAndCapsCutsAndBoosts() {
-        // Normal commercial range (0..+4 dB above -14 LUFS) stays at exact unity (0 dB)
+    fun computeVolumeNormalizationTargetsMinus14LufsCutOnlyAndCapsAttenuation() {
+        // Hotter-than-baseline (+2.5 dB above -14 LUFS) attenuates cleanly by -2.5 dB
         val normalHot = computeVolumeNormalization(2.5f)
-        assertEquals(0f, normalHot.gainDb)
+        assertEquals(-2.5f, normalHot.gainDb)
 
-        // Over-hot master (+9 dB -> +5 dB over target) attenuates cleanly by -5 dB
+        // Over-hot master (+9 dB above -14 LUFS) caps cleanly at -5 dB floor
         val veryLoudTrack = computeVolumeNormalization(9.0f)
         assertEquals(-5.0f, veryLoudTrack.gainDb)
 
@@ -148,9 +148,9 @@ class StreamRepositoryAudioSelectionTest {
         val cappedLoudTrack = computeVolumeNormalization(15.0f)
         assertEquals(NORMALIZATION_MIN_GAIN_DB, cappedLoudTrack.gainDb)
 
-        // Quiet tracks boost linearly without HAL DRC up to +3.5 dB
+        // Quiet/dynamic tracks stay at exact unity (0 dB, zero blind positive boost)
         val quietTrack = computeVolumeNormalization(-2.5f)
-        assertEquals(2.5f, quietTrack.gainDb)
+        assertEquals(0f, quietTrack.gainDb)
 
         val veryQuietTrack = computeVolumeNormalization(-12.8f)
         assertEquals(NORMALIZATION_MAX_BOOST_DB, veryQuietTrack.gainDb)

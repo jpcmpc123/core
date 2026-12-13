@@ -1,5 +1,6 @@
 package com.maxrave.media3.audio
 
+import com.maxrave.domain.data.player.BassMonoMode
 import com.maxrave.domain.data.player.BiquadFilterKind
 import com.maxrave.domain.data.player.EQUALIZER_BASS_MONO_HZ
 import com.maxrave.domain.data.player.EQUALIZER_BASS_SHELF_HZ
@@ -16,6 +17,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -28,22 +30,34 @@ import kotlin.math.tanh
  * 1. Independent 64-bit pure linear ReplayGain normalization (200 ms ramp, zero HAL compression)
  * 2. Smooth-ramped input preamp / A-B bypass crossfade (10 ms anti-click transition)
  * 3. Fixed-slot Transposed Direct Form II (TDF-II) Vicanek-matched/RBJ biquad cascade with 10 ms
- *    per-coefficient interpolation so crossing 0 dB or dragging treble sliders never shifts stage
- *    state or produces zipper noise
+ *    per-coefficient interpolation for EQ/tone slots and a click-free 5 ms micro-fade + state
+ *    flush when swapping AutoEq topologies
  * 4. Mid/Side Stereo Width stage (> 100 Hz) with LR2 Bass Mono guard (< 100 Hz), open
  *    early-reflection Spatial Stage, and optional BS2B Headphone Crossfeed (700 Hz / 4.5 dB)
- * 5. 2 ms Lookahead 4x True-Peak Limiter (-0.3 dBFS ceiling, -1.0 dBFS transparent knee, 8-tap
- *    Kaiser-sinc polyphase detector, O(1) monotonic deque, zero heap allocations)
+ * 5. 2 ms Lookahead 4x True-Peak Limiter (-1.0 dBTP linear brickwall ceiling, dual-release
+ *    program-dependent envelope, emergency soft guard >= 0.990, 8-tap Kaiser-sinc polyphase
+ *    detector, O(1) monotonic deque, zero heap allocations)
  * 6. TPDF dither on PCM 16-bit output (zero allocation in audio loop)
  *
  * Kept free of Android framework types so unit tests can run directly on JVM without `android.jar`
  * stubs, matching [EchoKernel].
  */
 internal class EqualizerKernel {
+    private enum class AutoEqSwapState {
+        IDLE,
+        FADING_OUT,
+        FADING_IN,
+    }
+
     private var sampleRate: Int = 0
     private var channelCount: Int = 0
 
     private var appliedConfig: EqualizerConfig? = null
+    private var appliedAutoEqKey: String? = null
+    private var autoEqSwapState = AutoEqSwapState.IDLE
+    private var autoEqSwapGain = 1.0
+    private var autoEqSwapStep = 1.0
+    private var pendingAutoEqSwap = false
 
     /**
      * Fixed-slot biquad coefficients (`TOTAL_SLOTS = 31`), normalized `[b0, b1, b2, a1, a2]`:
@@ -123,7 +137,7 @@ internal class EqualizerKernel {
     private var spatialSendLpfL = 0.0
     private var spatialSendLpfR = 0.0
 
-    private var bassMonoEnabled = true
+    private var bassMonoMode = BassMonoMode.AUTO_ON_WIDEN
     private var limiterEnabled = true
     private var bypassActive = true
 
@@ -143,9 +157,17 @@ internal class EqualizerKernel {
     private var dequeCount = 0
     private var lookSampleSeq = 0L
 
-    private var limiterGain = 1.0
-    private var limiterAttackCoeff = 0.9
-    private var limiterReleaseCoeff = 0.999
+    private var limiterFastGain = 1.0
+    private var limiterSlowGain = 1.0
+    private var limiterFastAttackCoeff = 0.9
+    private var limiterFastReleaseCoeff = 0.999
+    private var limiterSlowAttackCoeff = 0.99
+    private var limiterSlowReleaseCoeff = 0.9999
+    private var minLimiterGainInBuffer = 1.0
+
+    @Volatile
+    var lastGainReductionDb: Float = 0f
+        private set
 
     /** Fast deterministic xorshift64 state for TPDF dither (zero allocation). */
     private var rngState: Long = 0x5EED_C0DE_CAFE_BABEL
@@ -192,16 +214,21 @@ internal class EqualizerKernel {
         this.channelCount = channelCount
         this.stageState = DoubleArray(channelCount * TOTAL_SLOTS * STATE_PER_STAGE)
 
-        // 0.45 ms smooth attack inside the 2 ms lookahead reaches ~98.8% before the peak exits.
-        this.limiterAttackCoeff = exp(-1.0 / (sampleRate * 0.00045))
-        this.limiterReleaseCoeff = exp(-1.0 / (sampleRate * 0.065))
+        // 0.25 ms fast attack settles > 99.9% within the 2 ms lookahead; dual-release pairs a
+        // 75 ms fast stage (for isolated transients) with a 30 ms attack / 240 ms release slow
+        // stage (to eliminate pumping/IMD on sustained 40-80 Hz bass).
+        this.limiterFastAttackCoeff = exp(-1.0 / (sampleRate * LIMITER_FAST_ATTACK_SECONDS))
+        this.limiterFastReleaseCoeff = exp(-1.0 / (sampleRate * LIMITER_FAST_RELEASE_SECONDS))
+        this.limiterSlowAttackCoeff = exp(-1.0 / (sampleRate * LIMITER_SLOW_ATTACK_SECONDS))
+        this.limiterSlowReleaseCoeff = exp(-1.0 / (sampleRate * LIMITER_SLOW_RELEASE_SECONDS))
+        this.autoEqSwapStep = 1.0 / max(1, (sampleRate * AUTOEQ_SWAP_FADE_SECONDS).roundToInt())
 
         val lookSamples = max(1, (sampleRate * LOOKAHEAD_SECONDS).roundToInt())
         this.lookaheadSamples = lookSamples
         this.dequeCap = lookSamples + 2
-        if (channelCount == 2) {
+        if (channelCount == 1 || channelCount == 2) {
             this.lookDelayL = DoubleArray(lookSamples)
-            this.lookDelayR = DoubleArray(lookSamples)
+            this.lookDelayR = if (channelCount == 2) DoubleArray(lookSamples) else DoubleArray(0)
             this.dequeSeq = LongArray(this.dequeCap)
             this.dequeVal = DoubleArray(this.dequeCap)
         } else {
@@ -266,6 +293,20 @@ internal class EqualizerKernel {
         spatialSendLpfR = 0.0
     }
 
+    private fun resetLimiterEnvelopeState() {
+        limiterFastGain = 1.0
+        limiterSlowGain = 1.0
+        minLimiterGainInBuffer = 1.0
+        lastGainReductionDb = 0f
+    }
+
+    private fun resetAutoEqSwapState() {
+        appliedAutoEqKey = null
+        autoEqSwapState = AutoEqSwapState.IDLE
+        autoEqSwapGain = 1.0
+        pendingAutoEqSwap = false
+    }
+
     fun flush() {
         flushEqStateOnly()
         lookDelayL.fill(0.0)
@@ -278,7 +319,8 @@ internal class EqualizerKernel {
         dequeTail = 0
         dequeCount = 0
         lookSampleSeq = 0L
-        limiterGain = 1.0
+        resetLimiterEnvelopeState()
+        resetAutoEqSwapState()
         hasProcessedSamples = false
     }
 
@@ -310,6 +352,7 @@ internal class EqualizerKernel {
         currentCrossfeed = 0.0
         targetCrossfeed = 0.0
         crossfeedStep = 0.0
+        bassMonoMode = BassMonoMode.AUTO_ON_WIDEN
         bypassActive = true
     }
 
@@ -334,6 +377,23 @@ internal class EqualizerKernel {
         }
     }
 
+    private fun autoEqKeyFor(config: EqualizerConfig): String? =
+        config.safeAutoEqLayer?.takeIf { it.enabled }?.let { layer ->
+            buildString {
+                append(layer.path)
+                layer.bands.forEach { b ->
+                    append('|')
+                        .append(b.kind.ordinal)
+                        .append(':')
+                        .append(b.freqHz)
+                        .append(':')
+                        .append(b.gainDb)
+                        .append(':')
+                        .append(b.q)
+                }
+            }
+        }
+
     fun syncConfig(config: EqualizerConfig) {
         if (config === appliedConfig) return
         appliedConfig = config
@@ -353,6 +413,10 @@ internal class EqualizerKernel {
             crossfeedStep = (targetCrossfeed - currentCrossfeed) / rampSamples
             if (currentWet <= 1e-6) {
                 bypassActive = true
+                resetAutoEqSwapState()
+                if (!hasPositiveNormalization()) {
+                    resetLimiterEnvelopeState()
+                }
             }
             return
         }
@@ -365,6 +429,7 @@ internal class EqualizerKernel {
         val enh = config.safeEnhancements
         targetPreampGain = 10.0.pow(preampDb / 20.0).coerceIn(0.05, 4.0)
         val nextCrossfeed = if (enh.crossfeedEnabled) BS2B_FEED_K else 0.0
+        val nextAutoEqKey = autoEqKeyFor(config)
         if (wasFullBypass) {
             if (hasActiveNormalization()) {
                 flushEqStateOnly()
@@ -396,15 +461,59 @@ internal class EqualizerKernel {
         targetWet = 1.0
         wetStep = (targetWet - currentWet) / rampSamples
 
-        bassMonoEnabled = enh.bassMonoEnabled
+        bassMonoMode = enh.resolvedBassMonoMode
         limiterEnabled = enh.limiterEnabled
+        if (!limiterEnabled && !hasPositiveNormalization()) {
+            resetLimiterEnvelopeState()
+        }
 
         populateTargetCoeffs(config, fs)
         if (wasFullBypass) {
+            resetAutoEqSwapState()
+            appliedAutoEqKey = nextAutoEqKey
             applyTargetCoeffsImmediately()
         } else {
-            scheduleCoeffRamp(rampSamples)
+            val autoEqChanged = nextAutoEqKey != appliedAutoEqKey
+            // Always ramp EQ/tone slots (0..14) via per-coefficient interpolation; AutoEq slots
+            // (15..30) swap via a 5 ms micro-fade + state flush so poles never sweep mid-spectrum.
+            scheduleCoeffRamp(rampSamples, 0, SLOT_AUTOEQ_BASE)
+            if (autoEqChanged) {
+                appliedAutoEqKey = nextAutoEqKey
+                pendingAutoEqSwap = true
+                for (slot in SLOT_AUTOEQ_BASE until TOTAL_SLOTS) {
+                    rampingMask = rampingMask and (1 shl slot).inv()
+                }
+                autoEqSwapState = AutoEqSwapState.FADING_OUT
+            }
         }
+    }
+
+    private fun commitPendingAutoEqSwap() {
+        var nextActive = activeMask
+        var nextRamping = rampingMask
+        for (slot in SLOT_AUTOEQ_BASE until TOTAL_SLOTS) {
+            val base = slot * COEFFS_PER_STAGE
+            for (k in 0 until COEFFS_PER_STAGE) {
+                currCoeffs[base + k] = targetCoeffs[base + k]
+                stepCoeffs[base + k] = 0.0
+            }
+            for (ch in 0 until channelCount) {
+                val s = ch * TOTAL_SLOTS * STATE_PER_STAGE + slot * STATE_PER_STAGE
+                stageState[s] = 0.0
+                stageState[s + 1] = 0.0
+            }
+            val bit = 1 shl slot
+            nextRamping = nextRamping and bit.inv()
+            nextActive =
+                if (isSlotIdentity(targetCoeffs, base)) {
+                    nextActive and bit.inv()
+                } else {
+                    nextActive or bit
+                }
+        }
+        activeMask = nextActive
+        rampingMask = nextRamping
+        pendingAutoEqSwap = false
     }
 
     private fun setSlotIdentityTarget(slot: Int) {
@@ -446,12 +555,8 @@ internal class EqualizerKernel {
         val enh = config.safeEnhancements
         val autoLayer = config.safeAutoEqLayer?.takeIf { it.enabled }
 
-        // Slot 0: Subsonic HPF
-        val hasBassGain =
-            enh.bassBoostDb > 0.1f ||
-                enh.loudnessAmount > 0.05f ||
-                bands.take(3).any { it > 0.5f }
-        if (enh.subsonicFilterEnabled && hasBassGain) {
+        // Slot 0: Subsonic HPF (includes AutoEq low-shelf / <= 150 Hz bass boosts)
+        if (config.shouldEnableSubsonicFilter()) {
             setSlotBandTarget(
                 SLOT_SUBSONIC,
                 ParametricBand(BiquadFilterKind.HIGH_PASS, EQUALIZER_SUBSONIC_HZ.toFloat(), 0f, 0.7071f),
@@ -546,11 +651,15 @@ internal class EqualizerKernel {
         coeffRampRemaining = 0
     }
 
-    private fun scheduleCoeffRamp(rampSamples: Int) {
+    private fun scheduleCoeffRamp(
+        rampSamples: Int,
+        startSlot: Int = 0,
+        endExclusive: Int = TOTAL_SLOTS,
+    ) {
         val invRamp = 1.0 / rampSamples
         var nextRampMask = 0
         var nextActiveMask = activeMask
-        for (slot in 0 until TOTAL_SLOTS) {
+        for (slot in startSlot until endExclusive) {
             val base = slot * COEFFS_PER_STAGE
             var changed = false
             for (k in 0 until COEFFS_PER_STAGE) {
@@ -634,7 +743,10 @@ internal class EqualizerKernel {
         config: EqualizerConfig,
     ) {
         syncConfig(config)
-        if (canDirectBypass() || sampleRate <= 0 || channelCount <= 0) return
+        if (canDirectBypass() || sampleRate <= 0 || channelCount <= 0) {
+            lastGainReductionDb = 0f
+            return
+        }
 
         val chans = channelCount
         var idx = 0
@@ -646,6 +758,8 @@ internal class EqualizerKernel {
                 processStereoFrame(dryL, dryR)
                 samples[idx] = outFrameL
                 samples[idx + 1] = outFrameR
+            } else if (chans == 1) {
+                samples[idx] = processMonoFrame(samples[idx])
             } else {
                 hasProcessedSamples = true
                 val eqOnlyBypass = bypassActive && currentWet <= 1e-6 && targetWet <= 1e-6
@@ -658,7 +772,7 @@ internal class EqualizerKernel {
                         if (eqOnlyBypass) {
                             norm
                         } else {
-                            val filtered = runBiquads(norm * currentPreampGain, ch)
+                            val filtered = runBiquads(norm * currentPreampGain, ch) * autoEqSwapGain
                             val blended = norm * (1.0 - currentWet) + filtered * currentWet
                             if (blended.isFinite()) blended else norm
                         }
@@ -674,7 +788,7 @@ internal class EqualizerKernel {
             }
             idx += chans
         }
-        maybeEnterIdleBypass()
+        finishBufferPass()
     }
 
     /** Processes an interleaved PCM 16-bit short buffer directly into [outShorts]. */
@@ -688,6 +802,7 @@ internal class EqualizerKernel {
         val total = frameCount * channelCount
         if (canDirectBypass() || sampleRate <= 0 || channelCount <= 0) {
             inShorts.copyInto(outShorts, 0, 0, total)
+            lastGainReductionDb = 0f
             return
         }
 
@@ -701,56 +816,39 @@ internal class EqualizerKernel {
                 processStereoFrame(dryL, dryR)
                 outShorts[idx] = quantizePcm16WithTpdf(outFrameL)
                 outShorts[idx + 1] = quantizePcm16WithTpdf(outFrameR)
+            } else if (chans == 1) {
+                outShorts[idx] = quantizePcm16WithTpdf(processMonoFrame(inShorts[idx] / PCM16_SCALE))
             } else {
                 hasProcessedSamples = true
                 val eqOnlyBypass = bypassActive && currentWet <= 1e-6 && targetWet <= 1e-6
                 val needsNormBoostLimiter = currentNormGain > 1.0005 || targetNormGain > 1.0005
                 var framePeak = 0.0
-                if (chans == 1) {
-                    val norm = (inShorts[idx] / PCM16_SCALE) * currentNormGain
+                for (ch in 0 until chans) {
+                    val norm = (inShorts[idx + ch] / PCM16_SCALE) * currentNormGain
                     val clean =
                         if (eqOnlyBypass) {
                             norm
                         } else {
-                            val filtered = runBiquads(norm * currentPreampGain, 0)
+                            val filtered = runBiquads(norm * currentPreampGain, ch) * autoEqSwapGain
                             val blended = norm * (1.0 - currentWet) + filtered * currentWet
                             if (blended.isFinite()) blended else norm
                         }
-                    val limited =
-                        if (if (eqOnlyBypass) needsNormBoostLimiter else limiterEnabled) {
-                            softCeilingGuard(clean * stepSingleChannelLimiter(abs(clean)))
-                        } else {
-                            clean
-                        }
-                    outShorts[idx] = quantizePcm16WithTpdf(limited)
-                } else {
-                    for (ch in 0 until chans) {
-                        val norm = (inShorts[idx + ch] / PCM16_SCALE) * currentNormGain
-                        val clean =
-                            if (eqOnlyBypass) {
-                                norm
-                            } else {
-                                val filtered = runBiquads(norm * currentPreampGain, ch)
-                                val blended = norm * (1.0 - currentWet) + filtered * currentWet
-                                if (blended.isFinite()) blended else norm
-                            }
-                        framePeak = max(framePeak, abs(clean))
-                        outShorts[idx + ch] = quantizePcm16WithTpdf(clean)
-                    }
-                    if (if (eqOnlyBypass) needsNormBoostLimiter else limiterEnabled) {
-                        val gain = stepSingleChannelLimiter(framePeak)
-                        if (framePeak > LIMITER_THRESHOLD) {
-                            for (ch in 0 until chans) {
-                                val norm = outShorts[idx + ch] / PCM16_SCALE
-                                outShorts[idx + ch] = quantizePcm16WithTpdf(softCeilingGuard(norm * gain))
-                            }
+                    framePeak = max(framePeak, abs(clean))
+                    outShorts[idx + ch] = quantizePcm16WithTpdf(clean)
+                }
+                if (if (eqOnlyBypass) needsNormBoostLimiter else limiterEnabled) {
+                    val gain = stepSingleChannelLimiter(framePeak)
+                    if (framePeak > LIMITER_CEILING) {
+                        for (ch in 0 until chans) {
+                            val norm = outShorts[idx + ch] / PCM16_SCALE
+                            outShorts[idx + ch] = quantizePcm16WithTpdf(softCeilingGuard(norm * gain))
                         }
                     }
                 }
             }
             idx += chans
         }
-        maybeEnterIdleBypass()
+        finishBufferPass()
     }
 
     /** Single stereo sample helper for frame-by-frame processing without heap allocation. */
@@ -772,6 +870,9 @@ internal class EqualizerKernel {
         channel: Int,
     ): Double {
         if (channel == 0) stepRamps()
+        if (channelCount == 1) {
+            return processMonoFrame(dry)
+        }
         hasProcessedSamples = true
         val norm = (if (dry.isFinite()) dry else 0.0) * currentNormGain
         if (bypassActive && currentWet <= 1e-6 && targetWet <= 1e-6) {
@@ -781,7 +882,7 @@ internal class EqualizerKernel {
                 norm
             }
         }
-        val filtered = runBiquads(norm * currentPreampGain, channel)
+        val filtered = runBiquads(norm * currentPreampGain, channel) * autoEqSwapGain
         val blended = norm * (1.0 - currentWet) + filtered * currentWet
         val clean = if (blended.isFinite()) blended else norm
         return if (limiterEnabled) {
@@ -793,8 +894,19 @@ internal class EqualizerKernel {
 
     fun quantizeSampleToPcm16(normSample: Double): Short = quantizePcm16WithTpdf(normSample)
 
+    private fun hasPositiveNormalization(): Boolean =
+        currentNormGain > 1.0005 || targetNormGain > 1.0005
+
     fun finishBufferPass() {
         maybeEnterIdleBypass()
+        val limiterRan = (!bypassActive && limiterEnabled) || hasPositiveNormalization()
+        lastGainReductionDb =
+            if (limiterRan && minLimiterGainInBuffer < 0.999) {
+                (20.0 * log10(minLimiterGainInBuffer)).toFloat()
+            } else {
+                0f
+            }
+        minLimiterGainInBuffer = 1.0
     }
 
     private fun maybeEnterIdleBypass() {
@@ -802,8 +914,12 @@ internal class EqualizerKernel {
             currentWet = 0.0
             if (!bypassActive) {
                 bypassActive = true
+                resetAutoEqSwapState()
                 if (hasActiveNormalization()) {
                     flushEqStateOnly()
+                    if (!hasPositiveNormalization()) {
+                        resetLimiterEnvelopeState()
+                    }
                 } else {
                     flush()
                 }
@@ -869,6 +985,26 @@ internal class EqualizerKernel {
         if (coeffRampRemaining > 0) {
             stepCoeffRamps()
         }
+        when (autoEqSwapState) {
+            AutoEqSwapState.IDLE -> Unit
+            AutoEqSwapState.FADING_OUT -> {
+                autoEqSwapGain -= autoEqSwapStep
+                if (autoEqSwapGain <= 0.0) {
+                    autoEqSwapGain = 0.0
+                    if (pendingAutoEqSwap) {
+                        commitPendingAutoEqSwap()
+                    }
+                    autoEqSwapState = AutoEqSwapState.FADING_IN
+                }
+            }
+            AutoEqSwapState.FADING_IN -> {
+                autoEqSwapGain += autoEqSwapStep
+                if (autoEqSwapGain >= 1.0) {
+                    autoEqSwapGain = 1.0
+                    autoEqSwapState = AutoEqSwapState.IDLE
+                }
+            }
+        }
     }
 
     private fun processStereoFrame(
@@ -882,7 +1018,7 @@ internal class EqualizerKernel {
         // Fast ReplayGain-only path when EQ is bypassed: zero biquads, zero M/S, zero coloration.
         // Attenuation (<= 0 dB) is pure 64-bit multiplication; positive boost (> 0 dB) passes
         // through the transparent 4x True-Peak lookahead limiter so dynamics stay 100% intact
-        // below -1.0 dBFS while guaranteeing zero inter-sample clipping.
+        // below -1.0 dBTP while guaranteeing zero inter-sample clipping.
         if (bypassActive && currentWet <= 1e-6 && targetWet <= 1e-6) {
             if ((currentNormGain > 1.0005 || targetNormGain > 1.0005) && lookDelayL.isNotEmpty()) {
                 stepLookaheadStereoLimiter(normL, normR)
@@ -893,24 +1029,36 @@ internal class EqualizerKernel {
             return
         }
 
-        var eqL = runBiquads(normL * currentPreampGain, 0)
-        var eqR = runBiquads(normR * currentPreampGain, 1)
+        var eqL = runBiquads(normL * currentPreampGain, 0) * autoEqSwapGain
+        var eqR = runBiquads(normR * currentPreampGain, 1) * autoEqSwapGain
 
         // Stereo width M/S + Bass Mono (< 100 Hz Butterworth TDF-II, unity phase polarity)
-        if (abs(currentStereoWidth - 1.0) > 0.002) {
+        val widthActive = abs(currentStereoWidth - 1.0) > 0.002
+        val applyBassMono =
+            when (bassMonoMode) {
+                BassMonoMode.OFF -> false
+                BassMonoMode.AUTO_ON_WIDEN -> widthActive
+                BassMonoMode.ALWAYS -> true
+            }
+        if (widthActive || applyBassMono) {
             val mid = 0.5 * (eqL + eqR)
             val side = 0.5 * (eqL - eqR)
             val shapedSide =
-                if (bassMonoEnabled) {
+                if (applyBassMono) {
                     val hpSide = bassMonoHpCoeffs[0] * side + bassMonoZ1
                     bassMonoZ1 = bassMonoHpCoeffs[1] * side - bassMonoHpCoeffs[3] * hpSide + bassMonoZ2
                     bassMonoZ2 = bassMonoHpCoeffs[2] * side - bassMonoHpCoeffs[4] * hpSide
                     hpSide * currentStereoWidth
                 } else {
+                    bassMonoZ1 = 0.0
+                    bassMonoZ2 = 0.0
                     side * currentStereoWidth
                 }
             eqL = mid + shapedSide
             eqR = mid - shapedSide
+        } else {
+            bassMonoZ1 = 0.0
+            bassMonoZ2 = 0.0
         }
 
         // Spatial Stage: Wavelet-style open early reflections (band-limited 240 Hz..6.5 kHz, zero echo)
@@ -984,7 +1132,7 @@ internal class EqualizerKernel {
         val s3 = hist[(writeIdx + 3) and 7]
         val s4 = hist[(writeIdx + 4) and 7]
         val basePeak = max(abs(s3), abs(s4))
-        // Fast path: bandlimited audio below -7 dBFS cannot produce an inter-sample peak near -1 dBFS.
+        // Fast path: bandlimited audio below -7 dBFS cannot produce an inter-sample peak near -1 dBTP.
         if (basePeak <= TP_FAST_THRESHOLD) return basePeak
 
         val s0 = hist[writeIdx]
@@ -1010,6 +1158,29 @@ internal class EqualizerKernel {
                     TP_T25_3 * s4 + TP_T25_2 * s5 + TP_T25_1 * s6 + TP_T25_0 * s7,
             )
         return max(max(basePeak, p50), max(p25, p75))
+    }
+
+    private fun computeLinearTargetGain(peak: Double): Double =
+        if (peak <= LIMITER_CEILING) {
+            1.0
+        } else {
+            (LIMITER_CEILING / peak).coerceIn(0.05, 1.0)
+        }
+
+    private fun stepDualEnvelope(targetGain: Double): Double {
+        limiterFastGain =
+            if (targetGain < limiterFastGain) {
+                limiterFastAttackCoeff * limiterFastGain + (1.0 - limiterFastAttackCoeff) * targetGain
+            } else {
+                limiterFastReleaseCoeff * limiterFastGain + (1.0 - limiterFastReleaseCoeff) * targetGain
+            }
+        limiterSlowGain =
+            if (targetGain < limiterSlowGain) {
+                limiterSlowAttackCoeff * limiterSlowGain + (1.0 - limiterSlowAttackCoeff) * targetGain
+            } else {
+                limiterSlowReleaseCoeff * limiterSlowGain + (1.0 - limiterSlowReleaseCoeff) * targetGain
+            }
+        return min(limiterFastGain, limiterSlowGain)
     }
 
     private fun stepLookaheadStereoLimiter(
@@ -1058,30 +1229,100 @@ internal class EqualizerKernel {
         val futurePeak = if (dequeCount > 0) dequeVal[dequeHead] else peak
         val windowPeak = max(delayedPeak, futurePeak)
 
-        val targetGain =
-            if (windowPeak <= LIMITER_THRESHOLD) {
-                1.0
-            } else {
-                val headroom = LIMITER_CEILING - LIMITER_THRESHOLD
-                val compressed = LIMITER_THRESHOLD + headroom * tanh((windowPeak - LIMITER_THRESHOLD) / headroom)
-                min(compressed / windowPeak, LIMITER_CEILING / windowPeak).coerceIn(0.05, 1.0)
-            }
+        val targetGain = computeLinearTargetGain(windowPeak)
+        var effectiveGain = stepDualEnvelope(targetGain)
 
-        limiterGain =
-            if (targetGain < limiterGain) {
-                limiterAttackCoeff * limiterGain + (1.0 - limiterAttackCoeff) * targetGain
-            } else {
-                limiterReleaseCoeff * limiterGain + (1.0 - limiterReleaseCoeff) * targetGain
-            }
-
-        if (delayedPeak > LIMITER_CEILING && delayedPeak * limiterGain > LIMITER_CEILING) {
-            limiterGain = (LIMITER_CEILING / delayedPeak).coerceIn(0.05, 1.0)
+        if (delayedPeak > LIMITER_CEILING && delayedPeak * effectiveGain > LIMITER_CEILING) {
+            val emergency = (LIMITER_CEILING / delayedPeak).coerceIn(0.05, 1.0)
+            limiterFastGain = min(limiterFastGain, emergency)
+            effectiveGain = min(limiterFastGain, limiterSlowGain)
         }
 
-        val limL = softCeilingGuard(delayedL * limiterGain)
-        val limR = softCeilingGuard(delayedR * limiterGain)
+        if (effectiveGain < minLimiterGainInBuffer) {
+            minLimiterGainInBuffer = effectiveGain
+        }
+
+        val limL = softCeilingGuard(delayedL * effectiveGain)
+        val limR = softCeilingGuard(delayedR * effectiveGain)
         outFrameL = if (limL.isFinite()) limL else 0.0
         outFrameR = if (limR.isFinite()) limR else 0.0
+    }
+
+    private fun processMonoFrame(dry: Double): Double {
+        hasProcessedSamples = true
+        val norm = (if (dry.isFinite()) dry else 0.0) * currentNormGain
+        if (bypassActive && currentWet <= 1e-6 && targetWet <= 1e-6) {
+            return if (hasPositiveNormalization() && lookDelayL.isNotEmpty()) {
+                stepLookaheadMonoLimiter(norm)
+            } else {
+                norm
+            }
+        }
+        val filtered = runBiquads(norm * currentPreampGain, 0) * autoEqSwapGain
+        val blended = norm * (1.0 - currentWet) + filtered * currentWet
+        val preLim = if (blended.isFinite()) blended else norm
+        return if (limiterEnabled && lookDelayL.isNotEmpty()) {
+            stepLookaheadMonoLimiter(preLim)
+        } else {
+            preLim
+        }
+    }
+
+    private fun stepLookaheadMonoLimiter(inSample: Double): Double {
+        val safeIn = if (inSample.isFinite()) inSample else 0.0
+        tpHistL[tpHistIdx] = safeIn
+        tpHistIdx = (tpHistIdx + 1) and 7
+
+        val samplePeak = abs(safeIn)
+        val truePeak = detectTruePeak4x(tpHistL, tpHistIdx)
+        val peak = max(samplePeak, truePeak)
+        val cap = dequeCap
+
+        while (dequeCount > 0) {
+            val lastIdx = if (dequeTail == 0) cap - 1 else dequeTail - 1
+            if (dequeVal[lastIdx] <= peak) {
+                dequeTail = lastIdx
+                dequeCount--
+            } else {
+                break
+            }
+        }
+        dequeSeq[dequeTail] = lookSampleSeq
+        dequeVal[dequeTail] = peak
+        dequeTail = if (dequeTail + 1 >= cap) 0 else dequeTail + 1
+        dequeCount++
+
+        val expireBefore = lookSampleSeq - lookaheadSamples
+        while (dequeCount > 0 && dequeSeq[dequeHead] <= expireBefore) {
+            dequeHead = if (dequeHead + 1 >= cap) 0 else dequeHead + 1
+            dequeCount--
+        }
+        lookSampleSeq++
+
+        val delayed = lookDelayL[lookWriteIdx]
+        lookDelayL[lookWriteIdx] = safeIn
+        val nextWrite = lookWriteIdx + 1
+        lookWriteIdx = if (nextWrite >= lookaheadSamples) 0 else nextWrite
+
+        val delayedPeak = abs(delayed)
+        val futurePeak = if (dequeCount > 0) dequeVal[dequeHead] else peak
+        val windowPeak = max(delayedPeak, futurePeak)
+
+        val targetGain = computeLinearTargetGain(windowPeak)
+        var effectiveGain = stepDualEnvelope(targetGain)
+
+        if (delayedPeak > LIMITER_CEILING && delayedPeak * effectiveGain > LIMITER_CEILING) {
+            val emergency = (LIMITER_CEILING / delayedPeak).coerceIn(0.05, 1.0)
+            limiterFastGain = min(limiterFastGain, emergency)
+            effectiveGain = min(limiterFastGain, limiterSlowGain)
+        }
+
+        if (effectiveGain < minLimiterGainInBuffer) {
+            minLimiterGainInBuffer = effectiveGain
+        }
+
+        val limited = softCeilingGuard(delayed * effectiveGain)
+        return if (limited.isFinite()) limited else 0.0
     }
 
     private fun readSpatialDelay(
@@ -1094,21 +1335,12 @@ internal class EqualizerKernel {
     }
 
     private fun stepSingleChannelLimiter(framePeak: Double): Double {
-        val targetGain =
-            if (framePeak <= LIMITER_THRESHOLD) {
-                1.0
-            } else {
-                val headroom = LIMITER_CEILING - LIMITER_THRESHOLD
-                val compressed = LIMITER_THRESHOLD + headroom * tanh((framePeak - LIMITER_THRESHOLD) / headroom)
-                min(compressed / framePeak, LIMITER_CEILING / framePeak).coerceIn(0.05, 1.0)
-            }
-        limiterGain =
-            if (targetGain < limiterGain) {
-                limiterAttackCoeff * limiterGain + (1.0 - limiterAttackCoeff) * targetGain
-            } else {
-                limiterReleaseCoeff * limiterGain + (1.0 - limiterReleaseCoeff) * targetGain
-            }
-        return limiterGain
+        val targetGain = computeLinearTargetGain(framePeak)
+        val effectiveGain = stepDualEnvelope(targetGain)
+        if (effectiveGain < minLimiterGainInBuffer) {
+            minLimiterGainInBuffer = effectiveGain
+        }
+        return effectiveGain
     }
 
     /** Fixed-slot Transposed Direct Form II (TDF-II) biquad cascade skipping inactive slots via bitmask. */
@@ -1198,6 +1430,7 @@ internal class EqualizerKernel {
         private const val RAMP_SECONDS = 0.010
         private const val NORM_RAMP_SECONDS = 0.200
         private const val LOOKAHEAD_SECONDS = 0.002
+        private const val AUTOEQ_SWAP_FADE_SECONDS = 0.005
 
         private const val SPATIAL_WET_MAX = 0.24
 
@@ -1221,12 +1454,15 @@ internal class EqualizerKernel {
         private const val TP_T50_2 = -0.16600833
         private const val TP_T50_3 = 0.62260082
 
-        // 4x True-Peak ceiling at -0.3 dBFS with -1.0 dBFS transparent knee preserves +0.5 dB
-        // more clean loudness than a blind sample-peak limiter while catching inter-sample peaks.
-        private const val LIMITER_THRESHOLD = 0.891
-        private const val LIMITER_CEILING = 0.966
-        private const val LIMITER_SOFT_START = 0.968
-        private const val LIMITER_HARD_LIMIT = 0.990
+        // 100% linear 4x True-Peak brickwall limiter at -1.0 dBTP (0.891), leaving clean
+        // headroom for AudioFlinger resampling & Bluetooth codecs, with emergency guard >= 0.990.
+        private const val LIMITER_FAST_ATTACK_SECONDS = 0.00025
+        private const val LIMITER_FAST_RELEASE_SECONDS = 0.075
+        private const val LIMITER_SLOW_ATTACK_SECONDS = 0.030
+        private const val LIMITER_SLOW_RELEASE_SECONDS = 0.240
+        private const val LIMITER_CEILING = 0.891
+        private const val LIMITER_SOFT_START = 0.990
+        private const val LIMITER_HARD_LIMIT = 0.998
 
         private const val PCM16_SCALE = 32_768.0
         private const val PCM16_MAX = 32_767.0

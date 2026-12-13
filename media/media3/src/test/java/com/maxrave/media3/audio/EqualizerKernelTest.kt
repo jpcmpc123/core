@@ -1,7 +1,9 @@
 package com.maxrave.media3.audio
 
+import com.maxrave.domain.data.player.BassMonoMode
 import com.maxrave.domain.data.player.EqualizerConfig
 import com.maxrave.domain.data.player.EqualizerEnhancements
+import com.maxrave.domain.data.player.EqualizerMeterTelemetry
 import com.maxrave.domain.data.player.PreampMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -123,9 +125,11 @@ class EqualizerKernelTest {
             dryDiff += abs(0.35 * carrier - 0.25 * carrier)
             widenedDiff += abs(highBuf[i * 2] - highBuf[i * 2 + 1])
         }
+        // AUTO_BALANCED (85% above +0.3 dB) applies -1.09 dB preamp for 1.4x width (+1.58 dB peak),
+        // yielding ~1.24x net widening vs dry while keeping peak headroom intact.
         assertTrue(
             "Stereo width 1.4x at 2 kHz should widen L-R separation (widened=$widenedDiff vs dry=$dryDiff)",
-            widenedDiff > dryDiff * 1.30,
+            widenedDiff > dryDiff * 1.20,
         )
     }
 
@@ -596,6 +600,548 @@ class EqualizerKernelTest {
         assertTrue("First echo tap at 100 ms (sample 100) must fire on L", outL[100] > 0.05f)
         assertTrue("First echo tap at 100 ms (sample 100) must preserve polarity on R", outR[100] < -0.02f)
         assertEquals("Silence between impulse and first tap", 0f, outL[50], 1e-6f)
+    }
+
+    @Test
+    fun `linear limiter is bit transparent with zero THD below -1_0 dBTP`() {
+        val fs = 48_000
+        val lookaheadFrames = (fs * 0.002).toInt()
+        val frames = 2_400
+
+        val configWithLimiter =
+            EqualizerConfig(
+                enabled = true,
+                bandsDb = listOf(0f, 0f, 0f, 0f, 0f, 0.05f, 0f, 0f, 0f, 0f),
+                manualPreampDb = -0.1f,
+                enhancements =
+                    EqualizerEnhancements(
+                        preampMode = PreampMode.MANUAL,
+                        limiterEnabled = true,
+                        subsonicFilterEnabled = false,
+                    ),
+            )
+        val configNoLimiter =
+            configWithLimiter.copy(
+                enhancements = configWithLimiter.enhancements.copy(limiterEnabled = false),
+            )
+
+        val dry =
+            DoubleArray(frames * 2) { idx ->
+                val sampleIdx = idx / 2
+                0.87 * sin(2.0 * PI * 1_000.0 * sampleIdx / fs)
+            }
+
+        val limitedBuf = dry.copyOf()
+        val kernelLim = EqualizerKernel()
+        kernelLim.configure(sampleRate = fs, channelCount = 2)
+        kernelLim.processNormalizedFramesInPlace(limitedBuf, frames, configWithLimiter)
+
+        val unlimBuf = dry.copyOf()
+        val kernelUnlim = EqualizerKernel()
+        kernelUnlim.configure(sampleRate = fs, channelCount = 2)
+        kernelUnlim.processNormalizedFramesInPlace(unlimBuf, frames, configNoLimiter)
+
+        var maxDiff = 0.0
+        for (i in lookaheadFrames until frames) {
+            val lDiff = abs(limitedBuf[i * 2] - unlimBuf[(i - lookaheadFrames) * 2])
+            val rDiff = abs(limitedBuf[i * 2 + 1] - unlimBuf[(i - lookaheadFrames) * 2 + 1])
+            maxDiff = max(maxDiff, max(lDiff, rDiff))
+        }
+        assertTrue("Limiter must be bit-transparent below -1.0 dBTP (maxDiff=$maxDiff)", maxDiff < 1e-9)
+        assertEquals("Gain reduction must remain 0 dB below ceiling", 0f, kernelLim.lastGainReductionDb, 1e-5f)
+    }
+
+    @Test
+    fun `dual release recovers fast on short transient and holds smoothly on sustained 50 Hz bass`() {
+        val fs = 48_000
+        val kernel = EqualizerKernel()
+        kernel.configure(sampleRate = fs, channelCount = 2)
+
+        val config =
+            EqualizerConfig(
+                enabled = true,
+                bandsDb = listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0.1f, 0f, 0f),
+                manualPreampDb = 0f,
+                enhancements =
+                    EqualizerEnhancements(
+                        preampMode = PreampMode.MANUAL,
+                        limiterEnabled = true,
+                        subsonicFilterEnabled = false,
+                    ),
+            )
+
+        // Part A: 3 ms burst (+3.2 dB) followed by 120 ms of -6 dBFS (0.50) 1 kHz sine.
+        // Fast release (75 ms) should recover > 90% (> 0.45) by 100..120 ms (a single 240 ms release would sit < 0.39).
+        val burstFrames = 144 // 3 ms
+        val tailFrames = 5_760 // 120 ms
+        val totalFrames = burstFrames + tailFrames
+        val transientBuf = DoubleArray(totalFrames * 2)
+        for (i in 0 until totalFrames) {
+            val amp = if (i < burstFrames) 1.45 else 0.50
+            val s = amp * sin(2.0 * PI * 1_000.0 * i / fs)
+            transientBuf[i * 2] = s
+            transientBuf[i * 2 + 1] = s
+        }
+        kernel.processNormalizedFramesInPlace(transientBuf, totalFrames, config)
+
+        var recoveredPeak = 0.0
+        for (i in (burstFrames + 4_800) until totalFrames) {
+            recoveredPeak = max(recoveredPeak, abs(transientBuf[i * 2]))
+        }
+        assertTrue(
+            "Fast stage (75 ms) should recover > 90% within 100-120 ms after brief transient (peak=$recoveredPeak)",
+            recoveredPeak > 0.45,
+        )
+
+        // Part B: Sustained 50 Hz bass overload (+3 dB) for 300 ms -> slow stage (240 ms) holds
+        // steady without cycle-to-cycle pumping and caps output at -1.0 dBTP (0.891).
+        kernel.flush()
+        val bassFrames = 14_400 // 300 ms
+        val bassBuf = DoubleArray(bassFrames * 2)
+        for (i in 0 until bassFrames) {
+            val s = 1.41 * sin(2.0 * PI * 50.0 * i / fs)
+            bassBuf[i * 2] = s
+            bassBuf[i * 2 + 1] = s
+        }
+        kernel.processNormalizedFramesInPlace(bassBuf, bassFrames, config)
+
+        var steadyMax = 0.0
+        for (i in 7_200 until bassFrames) {
+            steadyMax = max(steadyMax, abs(bassBuf[i * 2]))
+        }
+        assertTrue("Sustained 50 Hz bass must stay at or below -1.0 dBTP ceiling (got $steadyMax)", steadyMax <= 0.896)
+        assertTrue("Expected non-zero GR telemetry during bass limiting (got ${kernel.lastGainReductionDb})", kernel.lastGainReductionDb < -2.5f)
+
+        // Check peak stability across individual 50 Hz cycles (960 samples/cycle) in steady state
+        val cyclePeaks = mutableListOf<Double>()
+        var start = 7_200
+        while (start + 960 <= bassFrames) {
+            var p = 0.0
+            for (i in start until start + 960) {
+                p = max(p, abs(bassBuf[i * 2]))
+            }
+            cyclePeaks += p
+            start += 960
+        }
+        val minCyclePeak = cyclePeaks.minOrNull() ?: 0.0
+        val maxCyclePeak = cyclePeaks.maxOrNull() ?: 1.0
+        assertTrue(
+            "Dual-release slow stage must prevent bass cycle pumping (min=$minCyclePeak, max=$maxCyclePeak)",
+            minCyclePeak > maxCyclePeak * 0.96,
+        )
+    }
+
+    @Test
+    fun `extreme autoeq profile switch uses micro fade without spikes or chirp`() {
+        val fs = 48_000
+        val kernel = EqualizerKernel()
+        kernel.configure(sampleRate = fs, channelCount = 2)
+
+        val autoEqA =
+            EqualizerConfig(
+                enabled = true,
+                enhancements =
+                    EqualizerEnhancements(
+                        preampMode = PreampMode.AUTO_STRICT,
+                        limiterEnabled = true,
+                        subsonicFilterEnabled = false,
+                    ),
+                autoEqLayer =
+                    com.maxrave.domain.data.player.AutoEqLayer(
+                        enabled = true,
+                        label = "ExtremeA",
+                        path = "autoeq/extreme_a",
+                        bands =
+                            listOf(
+                                com.maxrave.domain.data.player.ParametricBand(
+                                    kind = com.maxrave.domain.data.player.BiquadFilterKind.PEAKING,
+                                    freqHz = 100f,
+                                    gainDb = 18f,
+                                    q = 16f,
+                                ),
+                            ),
+                    ),
+            )
+
+        val autoEqB =
+            autoEqA.copy(
+                autoEqLayer =
+                    com.maxrave.domain.data.player.AutoEqLayer(
+                        enabled = true,
+                        label = "ExtremeB",
+                        path = "autoeq/extreme_b",
+                        bands =
+                            listOf(
+                                com.maxrave.domain.data.player.ParametricBand(
+                                    kind = com.maxrave.domain.data.player.BiquadFilterKind.PEAKING,
+                                    freqHz = 12_000f,
+                                    gainDb = -18f,
+                                    q = 16f,
+                                ),
+                                com.maxrave.domain.data.player.ParametricBand(
+                                    kind = com.maxrave.domain.data.player.BiquadFilterKind.PEAKING,
+                                    freqHz = 10_000f,
+                                    gainDb = 18f,
+                                    q = 16f,
+                                ),
+                            ),
+                    ),
+            )
+
+        val frames = 2_400
+        val bufA = DoubleArray(frames * 2)
+        val bufB = DoubleArray(frames * 2)
+        for (i in 0 until frames) {
+            val sA = 0.5 * (0.6 * sin(2.0 * PI * 100.0 * i / fs) + 0.4 * sin(2.0 * PI * 2_000.0 * i / fs))
+            bufA[i * 2] = sA
+            bufA[i * 2 + 1] = sA
+            val j = frames + i
+            val sB = 0.5 * (0.6 * sin(2.0 * PI * 100.0 * j / fs) + 0.4 * sin(2.0 * PI * 2_000.0 * j / fs))
+            bufB[i * 2] = sB
+            bufB[i * 2 + 1] = sB
+        }
+
+        kernel.processNormalizedFramesInPlace(bufA, frames, autoEqA)
+        val lastBeforeSwitch = bufA[(frames - 1) * 2]
+        kernel.processNormalizedFramesInPlace(bufB, frames, autoEqB)
+
+        var maxAbs = 0.0
+        var maxStep = abs(bufB[0] - lastBeforeSwitch)
+        for (i in 0 until frames) {
+            val s = bufB[i * 2]
+            assertTrue("Sample after AutoEq swap must stay finite", s.isFinite())
+            maxAbs = max(maxAbs, abs(s))
+            if (i > 0) {
+                maxStep = max(maxStep, abs(s - bufB[(i - 1) * 2]))
+            }
+        }
+        assertTrue("AutoEq swap must not overshoot ceiling (maxAbs=$maxAbs)", maxAbs <= 0.90)
+        assertTrue("Micro-fade AutoEq swap must prevent boundary spikes or chirps (maxStep=$maxStep)", maxStep < 0.25)
+    }
+
+    @Test
+    fun `rapid consecutive autoeq switches never stall muted and always flush state`() {
+        val fs = 48_000
+        val kernel = EqualizerKernel()
+        kernel.configure(sampleRate = fs, channelCount = 2)
+
+        fun customConfig(
+            path: String,
+            freqHz: Float,
+            gainDb: Float,
+            q: Float = 2.0f,
+        ) = EqualizerConfig(
+            enabled = true,
+            manualPreampDb = 0f,
+            enhancements =
+                EqualizerEnhancements(
+                    preampMode = PreampMode.MANUAL,
+                    limiterEnabled = true,
+                    subsonicFilterEnabled = false,
+                ),
+            autoEqLayer =
+                com.maxrave.domain.data.player.AutoEqLayer(
+                    enabled = true,
+                    label = path,
+                    path = path,
+                    bands =
+                        listOf(
+                            com.maxrave.domain.data.player.ParametricBand(
+                                kind = com.maxrave.domain.data.player.BiquadFilterKind.PEAKING,
+                                freqHz = freqHz,
+                                gainDb = gainDb,
+                                q = q,
+                            ),
+                        ),
+                ),
+        )
+
+        val rapidSequence =
+            listOf(
+                customConfig("custom/a", 120f, 12f, 8f),
+                customConfig("custom/b", 8_000f, -12f, 10f),
+                customConfig("custom/c", 300f, 10f, 6f),
+                customConfig("custom/d", 10_000f, 12f, 12f),
+                // Same path/freq/Q, only gainDb changed (simulates custom re-import overwrite)
+                customConfig("custom/same", 1_000f, -9f, 2.0f),
+                customConfig("custom/same", 1_000f, 6f, 2.0f),
+            )
+
+        var sampleCursor = 0
+        val chunkFrames = 96 // 2 ms per switch (interrupts both FADING_OUT and FADING_IN)
+        for (cfg in rapidSequence) {
+            val chunk = DoubleArray(chunkFrames * 2)
+            for (i in 0 until chunkFrames) {
+                val v = 0.25 * sin(2.0 * PI * 1_000.0 * sampleCursor / fs)
+                chunk[i * 2] = v
+                chunk[i * 2 + 1] = v
+                sampleCursor++
+            }
+            kernel.processNormalizedFramesInPlace(chunk, chunkFrames, cfg)
+        }
+
+        // Now settle for 50 ms on the final profile (custom/same: 1 kHz +6 dB)
+        val settleFrames = 2_400
+        val settleBuf = DoubleArray(settleFrames * 2)
+        for (i in 0 until settleFrames) {
+            val v = 0.25 * sin(2.0 * PI * 1_000.0 * sampleCursor / fs)
+            settleBuf[i * 2] = v
+            settleBuf[i * 2 + 1] = v
+            sampleCursor++
+        }
+        kernel.processNormalizedFramesInPlace(settleBuf, settleFrames, rapidSequence.last())
+
+        var steadyPeak = 0.0
+        for (i in 1_200 until settleFrames) {
+            steadyPeak = max(steadyPeak, abs(settleBuf[i * 2]))
+        }
+        assertTrue(
+            "Rapid consecutive AutoEq switches must never stall muted and must apply final +6 dB gain (peak=$steadyPeak)",
+            steadyPeak > 0.44,
+        )
+    }
+
+    @Test
+    fun `lastGainReductionDb resets cleanly on disable bypass and reset`() {
+        val fs = 48_000
+        val kernel = EqualizerKernel()
+        kernel.configure(sampleRate = fs, channelCount = 2)
+
+        val overloadConfig =
+            EqualizerConfig(
+                enabled = true,
+                bandsDb = listOf(9f, 9f, 6f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+                manualPreampDb = 0f,
+                enhancements =
+                    EqualizerEnhancements(
+                        preampMode = PreampMode.MANUAL,
+                        limiterEnabled = true,
+                        subsonicFilterEnabled = false,
+                    ),
+            )
+        val frames = 1_200 // 25 ms (> 10 ms bypass ramp)
+        fun makeHotBuf() =
+            DoubleArray(frames * 2) { idx ->
+                val sampleIdx = idx / 2
+                0.9 * sin(2.0 * PI * 60.0 * sampleIdx / fs)
+            }
+
+        kernel.processNormalizedFramesInPlace(makeHotBuf(), frames, overloadConfig)
+        assertTrue("Expected active GR on overload (got ${kernel.lastGainReductionDb})", kernel.lastGainReductionDb < -2.0f)
+
+        // 1. Disabling limiter clears GR telemetry
+        val noLimiterConfig = overloadConfig.copy(enhancements = overloadConfig.enhancements.copy(limiterEnabled = false))
+        kernel.processNormalizedFramesInPlace(makeHotBuf(), frames, noLimiterConfig)
+        assertEquals("GR must reset to 0 dB when limiter disabled", 0f, kernel.lastGainReductionDb, 1e-5f)
+
+        // 2. Entering bypass clears GR telemetry
+        kernel.processNormalizedFramesInPlace(makeHotBuf(), frames, overloadConfig)
+        assertTrue(kernel.lastGainReductionDb < -2.0f)
+        kernel.processNormalizedFramesInPlace(makeHotBuf(), frames, EqualizerConfig(enabled = false))
+        assertEquals("GR must reset to 0 dB after entering bypass", 0f, kernel.lastGainReductionDb, 1e-5f)
+
+        // 3. Calling reset() clears GR telemetry
+        kernel.processNormalizedFramesInPlace(makeHotBuf(), frames, overloadConfig)
+        assertTrue(kernel.lastGainReductionDb < -2.0f)
+        kernel.reset()
+        assertEquals("GR must reset to 0 dB on kernel.reset()", 0f, kernel.lastGainReductionDb, 1e-5f)
+    }
+
+    @Test
+    fun `mono 4x true peak lookahead limiter catches fs over 4 inter sample peaks`() {
+        val fs = 48_000
+        val kernel = EqualizerKernel()
+        kernel.configure(sampleRate = fs, channelCount = 1)
+
+        val config =
+            EqualizerConfig(
+                enabled = true,
+                bandsDb = listOf(0f, 0f, 0f, 0f, 0f, 0.1f, 0f, 0f, 0f, 0f),
+                manualPreampDb = 0f,
+                enhancements =
+                    EqualizerEnhancements(
+                        preampMode = PreampMode.MANUAL,
+                        limiterEnabled = true,
+                        subsonicFilterEnabled = false,
+                    ),
+            )
+
+        // Fs/4 sine shifted by pi/4: every raw sample sits at |1.15 * cos(pi/4)| ~= 0.813 < 0.891 (-1 dBTP),
+        // while the true reconstructed inter-sample peak reaches 1.15 (+1.21 dBFS).
+        val frames = 2_400
+        val monoBuf =
+            DoubleArray(frames) { n ->
+                1.15 * sin(2.0 * PI * 0.25 * n + PI / 4.0)
+            }
+        kernel.processNormalizedFramesInPlace(monoBuf, frames, config)
+
+        var maxTruePeak = 0.0
+        for (i in 600 until frames - 1) {
+            val a = monoBuf[i]
+            val b = monoBuf[i + 1]
+            val reconstructedPeak = kotlin.math.hypot(a, b)
+            maxTruePeak = max(maxTruePeak, reconstructedPeak)
+        }
+        assertTrue(
+            "Mono 4x True-Peak limiter must keep Fs/4 shifted peak near -1.0 dBTP (was $maxTruePeak)",
+            maxTruePeak <= 0.92,
+        )
+        assertTrue(
+            "Expected active GR telemetry on Mono ISP overload (got ${kernel.lastGainReductionDb})",
+            kernel.lastGainReductionDb < -1.5f,
+        )
+
+        // Verify single-channel sample entry path used by AudioProcessor also engages Mono lookahead.
+        val procKernel = EqualizerKernel()
+        procKernel.configure(sampleRate = fs, channelCount = 1)
+        procKernel.syncConfig(config)
+        var maxProcTruePeak = 0.0
+        var prevOut = 0.0
+        for (n in 0 until frames) {
+            val out = procKernel.stepRampsAndProcessSingleChannel(1.15 * sin(2.0 * PI * 0.25 * n + PI / 4.0), 0)
+            if (n > 600) {
+                maxProcTruePeak = max(maxProcTruePeak, kotlin.math.hypot(prevOut, out))
+            }
+            prevOut = out
+        }
+        assertTrue("Mono single-channel path must enforce True-Peak <= 0.92 (was $maxProcTruePeak)", maxProcTruePeak <= 0.92)
+    }
+
+    @Test
+    fun `mono lookahead limiter is bit transparent below minus 1_0 dBTP`() {
+        val fs = 48_000
+        val lookSamples = (fs * 0.002).toInt()
+        val frames = 2_400
+
+        val configWithLimiter =
+            EqualizerConfig(
+                enabled = true,
+                bandsDb = listOf(0f, 0f, 0f, 0f, 0f, 0.05f, 0f, 0f, 0f, 0f),
+                manualPreampDb = -0.1f,
+                enhancements =
+                    EqualizerEnhancements(
+                        preampMode = PreampMode.MANUAL,
+                        limiterEnabled = true,
+                        subsonicFilterEnabled = false,
+                    ),
+            )
+        val configNoLimiter =
+            configWithLimiter.copy(
+                enhancements = configWithLimiter.enhancements.copy(limiterEnabled = false),
+            )
+
+        val dry = DoubleArray(frames) { n -> 0.85 * sin(2.0 * PI * 1_000.0 * n / fs) }
+        val limitedBuf = dry.copyOf()
+        val kernelLim = EqualizerKernel()
+        kernelLim.configure(sampleRate = fs, channelCount = 1)
+        kernelLim.processNormalizedFramesInPlace(limitedBuf, frames, configWithLimiter)
+
+        val unlimBuf = dry.copyOf()
+        val kernelUnlim = EqualizerKernel()
+        kernelUnlim.configure(sampleRate = fs, channelCount = 1)
+        kernelUnlim.processNormalizedFramesInPlace(unlimBuf, frames, configNoLimiter)
+
+        var maxDiff = 0.0
+        for (i in lookSamples until frames) {
+            maxDiff = max(maxDiff, abs(limitedBuf[i] - unlimBuf[i - lookSamples]))
+        }
+        assertTrue("Mono limiter must stay bit-transparent below -1 dBTP (maxDiff=$maxDiff)", maxDiff < 1e-9)
+        assertEquals(0f, kernelLim.lastGainReductionDb, 1e-6f)
+    }
+
+    @Test
+    fun `bass mono always centers low frequencies even at 100 percent stereo width`() {
+        val fs = 48_000
+        val frames = 9_600 // 200 ms
+
+        fun renderStereoLOnly(
+            freqHz: Double,
+            mode: BassMonoMode,
+        ): Pair<Double, Double> {
+            val kernel = EqualizerKernel()
+            kernel.configure(sampleRate = fs, channelCount = 2)
+            val cfg =
+                EqualizerConfig(
+                    enabled = true,
+                    manualPreampDb = 0f,
+                    enhancements =
+                        EqualizerEnhancements(
+                            preampMode = PreampMode.MANUAL,
+                            stereoWidth = 1.0f,
+                            bassMonoMode = mode,
+                            limiterEnabled = false,
+                            subsonicFilterEnabled = false,
+                        ),
+                )
+            val buf = DoubleArray(frames * 2)
+            for (n in 0 until frames) {
+                buf[n * 2] = 0.6 * sin(2.0 * PI * freqHz * n / fs)
+                buf[n * 2 + 1] = 0.0
+            }
+            kernel.processNormalizedFramesInPlace(buf, frames, cfg)
+            var sumSqL = 0.0
+            var sumSqR = 0.0
+            val start = frames / 2
+            for (n in start until frames) {
+                val l = buf[n * 2]
+                val r = buf[n * 2 + 1]
+                sumSqL += l * l
+                sumSqR += r * r
+            }
+            val count = frames - start
+            return kotlin.math.sqrt(sumSqL / count) to kotlin.math.sqrt(sumSqR / count)
+        }
+
+        val (alwaysLowL, alwaysLowR) = renderStereoLOnly(60.0, BassMonoMode.ALWAYS)
+        assertTrue("BassMonoMode.ALWAYS should center 60 Hz from L to R (rmsR=$alwaysLowR)", alwaysLowR > 0.20)
+        assertTrue("BassMonoMode.ALWAYS should balance 60 Hz L/R levels (L=$alwaysLowL, R=$alwaysLowR)", abs(alwaysLowL - alwaysLowR) < 0.12)
+
+        val (alwaysHighL, alwaysHighR) = renderStereoLOnly(2_000.0, BassMonoMode.ALWAYS)
+        assertTrue("2 kHz stereo separation must stay on L with BassMonoMode.ALWAYS (L=$alwaysHighL)", alwaysHighL > 0.35)
+        assertTrue("2 kHz must not leak into R with BassMonoMode.ALWAYS (R=$alwaysHighR)", alwaysHighR < 0.03)
+
+        val (_, autoLowR) = renderStereoLOnly(60.0, BassMonoMode.AUTO_ON_WIDEN)
+        assertTrue("AUTO_ON_WIDEN must leave 100% width L-only 60 Hz untouched (R=$autoLowR)", autoLowR < 1e-6)
+    }
+
+    @Test
+    fun `reverb soft guard stays bit transparent below 0_985 and prevents clipping above unity`() {
+        assertEquals(0.95f, softGuardReverbSample(0.95f), 0f)
+        assertEquals(-0.985f, softGuardReverbSample(-0.985f), 0f)
+
+        val moderate = softGuardReverbSample(1.005f)
+        assertTrue("Expected moderate overload strictly inside knee (was $moderate)", moderate > 0.985f && moderate < 0.998f)
+
+        val hotPos = softGuardReverbSample(2.5f)
+        val hotNeg = softGuardReverbSample(-3.0f)
+        assertTrue("Expected extreme positive reverb clamped at <= 0.998 (was $hotPos)", hotPos in 0.985f..0.998f)
+        assertTrue("Expected extreme negative reverb clamped at >= -0.998 (was $hotNeg)", hotNeg in -0.998f..-0.985f)
+
+        assertEquals(0f, softGuardReverbSample(Float.NaN), 0f)
+        assertEquals(0f, softGuardReverbSample(Float.POSITIVE_INFINITY), 0f)
+    }
+
+    @Test
+    fun `equalizer meter telemetry publishes clamps resets and expires when stale`() {
+        EqualizerMeterTelemetry.reset()
+        assertEquals(0f, EqualizerMeterTelemetry.readFresh(), 0f)
+
+        EqualizerMeterTelemetry.publish(-4.5f, elapsedMs = 1_000L)
+        assertEquals(-4.5f, EqualizerMeterTelemetry.readFresh(staleAfterMs = 350L, nowElapsedMs = 1_200L), 1e-6f)
+
+        // Clamps extreme negative GR and rejects positive / non-finite values
+        EqualizerMeterTelemetry.publish(-40f, elapsedMs = 1_000L)
+        assertEquals(-24f, EqualizerMeterTelemetry.readFresh(staleAfterMs = 350L, nowElapsedMs = 1_100L), 1e-6f)
+
+        EqualizerMeterTelemetry.publish(1.5f, elapsedMs = 1_000L)
+        assertEquals(0f, EqualizerMeterTelemetry.readFresh(staleAfterMs = 350L, nowElapsedMs = 1_100L), 1e-6f)
+
+        // Staleness check expires readings older than staleAfterMs
+        EqualizerMeterTelemetry.publish(-3.0f, elapsedMs = 1_000L)
+        assertEquals(0f, EqualizerMeterTelemetry.readFresh(staleAfterMs = 350L, nowElapsedMs = 1_400L), 0f)
+
+        EqualizerMeterTelemetry.reset()
+        assertEquals(0f, EqualizerMeterTelemetry.readFresh(staleAfterMs = 350L, nowElapsedMs = 1_050L), 0f)
     }
 }
 

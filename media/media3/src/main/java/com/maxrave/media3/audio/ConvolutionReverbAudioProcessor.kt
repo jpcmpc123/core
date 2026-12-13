@@ -9,6 +9,8 @@ import com.maxrave.domain.data.player.ReverbImpulseResponse
 import com.maxrave.domain.data.player.ReverbPreset
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.tanh
 
 /**
  * Media3 [AudioProcessor] applying the convolution reverb.
@@ -267,7 +269,7 @@ class ConvolutionReverbAudioProcessor(
                 for (channel in 0 until channelCount) {
                     val blended = dry[dryHead] * dryLevel + scratch[channel][frame] * wetLevel
                     dryHead++
-                    output.putFloat(blended)
+                    output.putFloat(softGuardReverbSample(blended))
                 }
             }
         } else {
@@ -420,5 +422,17 @@ class ConvolutionReverbAudioProcessor(
         const val PCM16_MIN = -32_768f
         const val PCM16_MAX = 32_767f
     }
+}
+
+internal const val REVERB_SOFT_GUARD_START = 0.985f
+internal const val REVERB_SOFT_GUARD_CEILING = 0.998f
+
+internal fun softGuardReverbSample(sample: Float): Float {
+    if (!sample.isFinite()) return 0f
+    val a = abs(sample)
+    if (a <= REVERB_SOFT_GUARD_START) return sample
+    val span = REVERB_SOFT_GUARD_CEILING - REVERB_SOFT_GUARD_START
+    val guarded = REVERB_SOFT_GUARD_START + span * tanh(((a - REVERB_SOFT_GUARD_START) / span).toDouble()).toFloat()
+    return if (sample >= 0f) guarded else -guarded
 }
 
