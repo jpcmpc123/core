@@ -306,6 +306,7 @@ data class QueueData(
         val playlistName: String? = null,
         val playlistType: PlaylistType? = null,
         val continuation: String? = null,
+        val allowEndlessQueue: Boolean = true,
     )
 
     enum class StateSource {
@@ -405,7 +406,7 @@ fun QueueData?.addToQueueBlock(endlessQueue: Boolean): AddToQueueBlock? =
     when {
         this == null || data.listTracks.isEmpty() -> null
         this?.data?.playlistId?.isEndlessQueueId() == true -> AddToQueueBlock.RADIO
-        endlessQueue -> AddToQueueBlock.ENDLESS_QUEUE
+        endlessQueue && data.allowEndlessQueue -> AddToQueueBlock.ENDLESS_QUEUE
         else -> null
     }
 
@@ -419,6 +420,7 @@ enum class PlaylistType {
      */
     ALBUM,
     LOCAL_PLAYLIST,
+    PODCAST,
     RADIO,
 }
 

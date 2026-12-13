@@ -180,11 +180,16 @@ internal class PlaylistRepositoryImpl(
                                         count = 3
                                     }
                             }
-                            val listTrackResult = data.toListTrack()
+                            val filtered =
+                                data
+                                    .distinctBy { it.id }
+                                    .filterRadioItems(dataStoreManager, isRadio = true)
+                            val listTrackResult = filtered.toListTrack()
                             if (originalTrack != null) {
+                                listTrackResult.removeAll { it.videoId == originalTrack.videoId }
                                 listTrackResult.add(0, originalTrack.toTrack())
                             }
-                            Logger.w("Repository", "data: ${data.size}")
+                            Logger.w("Repository", "data: ${data.size}, filtered: ${listTrackResult.size}")
                             val playlistBrowse =
                                 PlaylistBrowse(
                                     author = Author(id = "", name = "YouTube Music"),

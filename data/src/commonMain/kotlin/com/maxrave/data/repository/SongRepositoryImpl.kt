@@ -21,6 +21,7 @@ import com.maxrave.domain.data.model.download.DownloadProgress
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
@@ -423,47 +424,6 @@ internal class SongRepositoryImpl(
             emit(localDataSource.getQueue())
         }.flowOn(Dispatchers.IO)
 
-    /**
-     * With "Play audio version instead of MV in radio" on, a radio plays each recording as a song:
-     * a video row YouTube also shipped as a song ([SongItem.counterpart], sent to a logged-in
-     * client only) is swapped for that song, and a video with no song version — a fan remix or
-     * mashup — is skipped. [isRadio] gates it because the setting is deliberately radio-scoped: a
-     * playlist or album the user picked themselves must still play exactly what it contains.
-     *
-     * Only entries YouTube *named* as a video count as one. A null `musicVideoType` means the
-     * response never said, which is not a claim of "audio" — those are kept rather than guessed at
-     * (see [MusicVideoType]).
-     *
-     * This used to drop every video, which was harmless in a radio started from a song — measured
-     * logged in (197 entries over four pages), the only videos in one were UGC. A radio started
-     * from a VIDEO is nothing but videos (measured on a UGC seed: 38 OMV, 11 UGC, 1 podcast
-     * episode, no song), so dropping emptied the queue outright. A page that still ends up empty —
-     * no counterparts, as for a client that is not logged in — is kept as it came: a radio that
-     * plays videos beats one that plays nothing.
-     */
-    private suspend fun List<SongItem>.preferAudioVariant(isRadio: Boolean): List<SongItem> {
-        val radioOnly = isRadio && dataStoreManager.radioAudioOnly.first() == TRUE
-        val swapCounterpartOnly = !radioOnly && dataStoreManager.watchVideoInsteadOfPlayingAudio.first() != TRUE
-        if (!radioOnly && !swapCounterpartOnly) return this
-        val songs =
-            mapNotNull { item ->
-                if (MusicVideoType.isVideoSong(item.musicVideoType)) {
-                    val audioCounterpart =
-                        item.counterpart?.takeIf { MusicVideoType.isAudio(it.musicVideoType) }
-                    when {
-                        audioCounterpart != null -> audioCounterpart
-                        radioOnly -> null
-                        else -> item
-                    }
-                } else {
-                    item
-                }
-            }.distinctBy { it.id }
-        val swapped = count { MusicVideoType.isVideoSong(it.musicVideoType) && MusicVideoType.isAudio(it.counterpart?.musicVideoType) }
-        Logger.d(TAG, "Audio variant pass (radioOnly=$radioOnly): $size rows, $swapped swapped to song, ${songs.size} kept")
-        return songs.ifEmpty { this }
-    }
-
     override fun getContinueTrack(
         playlistId: String,
         continuation: String,
@@ -492,7 +452,7 @@ internal class SongRepositoryImpl(
                             // own playlistId.
                             val isRadio =
                                 playlistId.startsWith("RRDAMVM") || playlistId.isRadioQueueId()
-                            data.addAll(next.items.preferAudioVariant(isRadio))
+                            data.addAll(next.items.filterRadioItems(dataStoreManager, isRadio))
                             newContinuation = next.continuation
                             emit(Pair(data.toListTrack(), newContinuation))
                         }.onFailure { exception ->
@@ -521,11 +481,12 @@ internal class SongRepositoryImpl(
                                             it.musicResponsiveListItemRenderer ?: return@mapNotNull null,
                                         )
                                     } ?: emptyList()
+                            val filteredMore = dataMore.filterExplicitIfDisabled(dataStoreManager)
                             newContinuation =
                                 values.getPlaylistContinuation()
                             emit(
                                 Pair<ArrayList<Track>?, String?>(
-                                    dataMore.toListTrack(),
+                                    filteredMore.toListTrack(),
                                     newContinuation,
                                 ),
                             )
@@ -699,29 +660,23 @@ internal class SongRepositoryImpl(
     override fun getRelatedData(videoId: String): Flow<Resource<Pair<List<Track>, String?>>> =
         flow {
             runCatching {
-                youTube
-                    .next(WatchEndpoint(videoId = videoId))
-                    .onSuccess { next ->
-                        val data: ArrayList<SongItem> = arrayListOf()
-                        // Always a radio, though not directly: `next(videoId)` alone answers with
-                        // just two rows — the song itself and an `automixPreviewVideoRenderer`
-                        // pointing at its `RDAMVM…` radio. `YouTube.next` follows that pointer and
-                        // splices the radio in, so everything here past the first row is radio
-                        // content, and this is what extends the queue once it runs dry.
-                        data.addAll(
-                            next.items
-                                .filter { it.id != videoId }
-                                .toSet()
-                                .toList()
-                                .preferAudioVariant(isRadio = true),
-                        )
-                        val nextContinuation = next.continuation
-                        emit(Resource.Success<Pair<List<Track>, String?>>(Pair(data.toListTrack().toList(), nextContinuation)))
-                    }.onFailure { exception ->
-                        if (exception is CancellationException) throw exception
-                        exception.printStackTrace()
-                        emit(Resource.Error<Pair<List<Track>, String?>>(exception.message.toString()))
-                    }
+                val radioAudioOnly = dataStoreManager.radioAudioOnly.first() == TRUE
+                val watchVideo = dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == TRUE
+                val explicitEnabled = dataStoreManager.explicitContentEnabled.first() != FALSE
+                fetchRelatedTracksWithFallback(
+                    videoId = videoId,
+                    radioAudioOnly = radioAudioOnly,
+                    watchVideoInsteadOfPlayingAudio = watchVideo,
+                    explicitContentEnabled = explicitEnabled,
+                ) { endpoint ->
+                    youTube.next(endpoint)
+                }.onSuccess { (items, nextContinuation) ->
+                    emit(Resource.Success<Pair<List<Track>, String?>>(Pair(items.toListTrack().toList(), nextContinuation)))
+                }.onFailure { exception ->
+                    if (exception is CancellationException) throw exception
+                    exception.printStackTrace()
+                    emit(Resource.Error<Pair<List<Track>, String?>>(exception.message.toString()))
+                }
             }.onFailure {
                 if (it is CancellationException) throw it
             }
@@ -810,7 +765,8 @@ internal class SongRepositoryImpl(
                     .next(endpoint.toWatchEndpoint())
                     .onSuccess { next ->
                         val items =
-                            next.items.preferAudioVariant(
+                            next.items.filterRadioItems(
+                                dataStoreManager = dataStoreManager,
                                 isRadio = endpoint.playlistId?.isRadioQueueId() == true,
                             )
                         emit(Resource.Success(Pair(items.toListTrack(), next.continuation)))
