@@ -3,6 +3,8 @@ package com.maxrave.domain.home
 import com.maxrave.domain.data.model.home.Content
 import com.maxrave.domain.data.model.home.HomeItem
 import com.maxrave.domain.data.model.home.isClassicQuickPicksShelf
+import com.maxrave.domain.data.model.home.isDailyDiscoverShelf
+import com.maxrave.domain.data.model.home.isDailyDiscoverTitle
 import com.maxrave.domain.data.model.home.isQuickPicksShelf
 import com.maxrave.domain.data.model.home.isQuickPicksStrapline
 import com.maxrave.domain.data.model.home.isQuickPicksTitle
@@ -191,5 +193,51 @@ class HomeQuickPicksOrderTest {
         assertEquals(listOf("Song mixes", "Álbuns para você"), songMixesVsSynthetic.map { it.title })
         assertEquals(1, songMixesVsSynthetic.count { it.isQuickPicksShelf() })
         assertEquals("sm1", songMixesVsSynthetic.first().contents.first()?.videoId)
+    }
+
+    @Test
+    fun dailyDiscoverRecognitionIsMultilingualNeverCollidesWithQuickPicksAndPreservesNativeOrder() {
+        assertTrue(isDailyDiscoverTitle("Your daily discover"))
+        assertTrue(isDailyDiscoverTitle("Suas descobertas diárias"))
+        assertTrue(isDailyDiscoverTitle("Descoberta diária"))
+        assertTrue(isDailyDiscoverTitle("Descubrimiento diario"))
+        assertTrue(isDailyDiscoverTitle("Découvertes du jour"))
+        assertTrue(isDailyDiscoverTitle("Tägliche Entdeckungen"))
+        assertTrue(isDailyDiscoverTitle("Scoperte del giorno"))
+        assertFalse(isDailyDiscoverTitle("Quick picks"))
+
+        val emptyDiscover = HomeItem(contents = emptyList(), title = "Your daily discover")
+        assertFalse(emptyDiscover.isDailyDiscoverShelf())
+
+        val playlistOnlyDiscover = HomeItem(contents = listOf(playlistCard()), title = "Suas descobertas diárias")
+        assertFalse(playlistOnlyDiscover.isDailyDiscoverShelf())
+
+        val discoverEnWithRadioSubtitle =
+            HomeItem(
+                contents = listOf(songContent("dd1")),
+                title = "Your daily discover",
+                subtitle = "Start radio from a song",
+            )
+        val discoverPtWithRadioSubtitle =
+            HomeItem(
+                contents = listOf(songContent("dd2")),
+                title = "Suas descobertas diárias",
+                subtitle = "Inicie um rádio a partir de uma música",
+            )
+        assertTrue(discoverEnWithRadioSubtitle.isDailyDiscoverShelf())
+        assertTrue(discoverPtWithRadioSubtitle.isDailyDiscoverShelf())
+        assertFalse(discoverEnWithRadioSubtitle.isClassicQuickPicksShelf())
+        assertFalse(discoverEnWithRadioSubtitle.isQuickPicksShelf())
+        assertFalse(discoverPtWithRadioSubtitle.isClassicQuickPicksShelf())
+        assertFalse(discoverPtWithRadioSubtitle.isQuickPicksShelf())
+
+        val listenAgain = HomeItem(contents = listOf(songContent("la1")), title = "Ouvir novamente")
+        val quickPicks = HomeItem(contents = listOf(songContent("qp1")), title = "Escolha a dedo")
+        val albumsShelf = HomeItem(contents = listOf(playlistCard(title = "Mixtape")), title = "Álbuns para você")
+        val ordered = listOf(listenAgain, albumsShelf, discoverPtWithRadioSubtitle, quickPicks).normalizeQuickPicksShelves()
+        assertEquals(
+            listOf("Escolha a dedo", "Ouvir novamente", "Álbuns para você", "Suas descobertas diárias"),
+            ordered.map { it.title },
+        )
     }
 }

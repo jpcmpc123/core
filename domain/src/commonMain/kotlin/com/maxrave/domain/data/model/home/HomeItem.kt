@@ -99,6 +99,42 @@ fun isQuickPicksTitle(
     localizedQuickPicksTitle: String? = null,
 ): Boolean = isClassicQuickPicksTitle(title, localizedQuickPicksTitle)
 
+fun isDailyDiscoverTitle(
+    title: String,
+    localizedDailyDiscoverTitle: String? = null,
+): Boolean {
+    val trimmed = title.trim()
+    if (trimmed.isEmpty()) return false
+    if (!localizedDailyDiscoverTitle.isNullOrBlank() && trimmed.equals(localizedDailyDiscoverTitle, ignoreCase = true)) {
+        return true
+    }
+    return trimmed.contains("daily discover", ignoreCase = true) ||
+        trimmed.contains("descobertas diárias", ignoreCase = true) ||
+        trimmed.contains("descobertas diarias", ignoreCase = true) ||
+        trimmed.contains("descoberta diária", ignoreCase = true) ||
+        trimmed.contains("descoberta diaria", ignoreCase = true) ||
+        trimmed.contains("descubrimiento diario", ignoreCase = true) ||
+        trimmed.contains("descubrimientos diarios", ignoreCase = true) ||
+        trimmed.contains("découvertes du jour", ignoreCase = true) ||
+        trimmed.contains("tägliche entdeckungen", ignoreCase = true) ||
+        trimmed.contains("scoperte del giorno", ignoreCase = true) ||
+        trimmed.contains("penemuan harian", ignoreCase = true) ||
+        trimmed.contains("codzienne odkrycia", ignoreCase = true) ||
+        trimmed.contains("günlük keşif", ignoreCase = true) ||
+        trimmed.contains("dagelijkse ontdekking", ignoreCase = true) ||
+        trimmed.contains("khám phá hằng ngày", ignoreCase = true) ||
+        trimmed.contains("khám phá hàng ngày", ignoreCase = true) ||
+        trimmed.contains("デイリー ディスカバー", ignoreCase = true) ||
+        trimmed.contains("오늘의 추천", ignoreCase = true) ||
+        trimmed.contains("ежедневные открытия", ignoreCase = true) ||
+        trimmed.contains("denní objevy", ignoreCase = true)
+}
+
+fun HomeItem.isDailyDiscoverShelf(localizedDailyDiscoverTitle: String? = null): Boolean {
+    if (!hasPlayableSongs() || isSyntheticQuickPicks) return false
+    return isDailyDiscoverTitle(title, localizedDailyDiscoverTitle)
+}
+
 fun isQuickPicksStrapline(subtitle: String?): Boolean {
     val normalized = subtitle?.trim() ?: return false
     if (normalized.isEmpty()) return false
@@ -118,6 +154,7 @@ fun isQuickPicksStrapline(subtitle: String?): Boolean {
 
 fun HomeItem.isClassicQuickPicksShelf(localizedQuickPicksTitle: String? = null): Boolean {
     if (!hasPlayableSongs() || isSyntheticQuickPicks) return false
+    if (isDailyDiscoverTitle(title)) return false
     return isClassicQuickPicksTitle(title, localizedQuickPicksTitle) || isQuickPicksStrapline(subtitle)
 }
 
