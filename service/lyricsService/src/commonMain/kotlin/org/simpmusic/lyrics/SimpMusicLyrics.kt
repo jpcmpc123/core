@@ -370,6 +370,11 @@ class SimpMusicLyrics {
         limit: Int,
         token: String,
     ) = httpClient.get("https://amp-api-edge.music.apple.com/v1/catalog/us/search") {
+        timeout {
+            connectTimeoutMillis = AM_ARTWORK_CONNECT_TIMEOUT_MS
+            requestTimeoutMillis = AM_ARTWORK_REQUEST_TIMEOUT_MS
+            socketTimeoutMillis = AM_ARTWORK_REQUEST_TIMEOUT_MS
+        }
         parameter("term", query)
         parameter("types", "albums")
         // Narrowing to the fields actually read drops ~23% off the response without losing
@@ -409,6 +414,11 @@ class SimpMusicLyrics {
         limit: Int,
         token: String,
     ) = httpClient.get("https://amp-api-edge.music.apple.com/v1/catalog/us/search") {
+        timeout {
+            connectTimeoutMillis = AM_ARTWORK_CONNECT_TIMEOUT_MS
+            requestTimeoutMillis = AM_ARTWORK_REQUEST_TIMEOUT_MS
+            socketTimeoutMillis = AM_ARTWORK_REQUEST_TIMEOUT_MS
+        }
         parameter("term", query)
         parameter("types", "songs")
         parameter("include[songs]", "albums")
@@ -510,4 +520,9 @@ class SimpMusicLyrics {
             }
             parameter("id", appleSongId)
         }
+
+    private companion object {
+        const val AM_ARTWORK_CONNECT_TIMEOUT_MS = 5_000L
+        const val AM_ARTWORK_REQUEST_TIMEOUT_MS = 8_000L
+    }
 }

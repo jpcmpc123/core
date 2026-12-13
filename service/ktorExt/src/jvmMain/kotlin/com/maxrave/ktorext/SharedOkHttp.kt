@@ -29,16 +29,28 @@ object SharedOkHttp {
         NonShutdownExecutorService(delegate)
     }
 
+    @Volatile
+    private var initialized = false
+
     val baseClient: OkHttpClient by lazy {
+        initialized = true
         OkHttpClient
             .Builder()
             .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .pingInterval(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .dispatcher(
                 Dispatcher(sharedExecutor).apply {
                     maxRequests = 64
                     maxRequestsPerHost = 16
                 },
             ).build()
+    }
+
+    fun evictAll() {
+        if (initialized) {
+            baseClient.connectionPool.evictAll()
+        }
     }
 
     fun clientFor(proxy: Proxy?): OkHttpClient =

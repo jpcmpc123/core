@@ -69,4 +69,24 @@ class DirectFallbackClientsTest {
         val error = RuntimeException("Socket timeout\nwith extra stack info")
         assertEquals("Socket timeout", summarizeDirectFallbackError(error))
     }
+
+    @Test
+    fun buildDirectFallbackClientsSkipsAnonymousAndroidWhenBotCheckDetected() {
+        val loggedOut =
+            buildDirectFallbackClients(
+                altClientTried = false,
+                hasLoginCookie = false,
+                skipAnonymous = true,
+            )
+        assertEquals(emptyList(), loggedOut)
+
+        val loggedIn =
+            buildDirectFallbackClients(
+                altClientTried = false,
+                hasLoginCookie = true,
+                skipAnonymous = true,
+            )
+        assertEquals(listOf(YouTubeClient.TVHTML5 to true), loggedIn)
+    }
 }
+

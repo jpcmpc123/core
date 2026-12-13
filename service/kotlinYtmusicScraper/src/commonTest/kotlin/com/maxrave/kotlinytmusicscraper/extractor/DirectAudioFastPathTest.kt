@@ -532,6 +532,7 @@ class DirectAudioFastPathTest {
     @Test
     fun definitiveContentUnavailableOnlyMatchesNonRecoverableUnplayableReasons() {
         assertTrue(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "O vídeo não está disponível"))
+        assertTrue(DirectAudioFastPathState.isDefinitiveContentUnavailable("ERROR", "Este vídeo não está disponível"))
         assertTrue(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "This video is not available"))
         assertTrue(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "Private video"))
         assertFalse(DirectAudioFastPathState.isDefinitiveContentUnavailable("LOGIN_REQUIRED", "Sign in to confirm your age"))
@@ -539,5 +540,86 @@ class DirectAudioFastPathTest {
         assertFalse(DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", "The uploader has not made this video available in your country"))
         assertFalse(DirectAudioFastPathState.isDefinitiveContentUnavailable("OK", null))
     }
+
+    @Test
+    fun botCheckDetectionAndCooldownBehavior() {
+        assertTrue(
+            DirectAudioFastPathState.isBotCheck(
+                "LOGIN_REQUIRED",
+                "Sign in to confirm you’re not a bot",
+            ),
+        )
+        assertTrue(
+            DirectAudioFastPathState.isBotCheck(
+                "LOGIN_REQUIRED",
+                "Faça login para confirmar que você não é um robô",
+            ),
+        )
+        assertFalse(
+            DirectAudioFastPathState.isBotCheck(
+                "LOGIN_REQUIRED",
+                "Sign in to confirm your age",
+            ),
+        )
+        assertFalse(
+            DirectAudioFastPathState.isBotCheck(
+                "UNPLAYABLE",
+                "not a bot",
+            ),
+        )
+
+        val state = DirectAudioFastPathState()
+        assertFalse(state.isBotCheckActive(1_000L))
+        state.markBotCheck(1_000L)
+        assertTrue(state.isBotCheckActive(50_000L))
+        assertFalse(state.isBotCheckActive(91_000L))
+
+        state.markBotCheck(100_000L)
+        state.recordServed("vid1")
+        assertFalse(state.isBotCheckActive(105_000L))
+    }
+
+    @Test
+    fun combinedContentUnavailableConfirmsAcrossVisionOsAndWebRemix() {
+        assertTrue(
+            DirectAudioFastPathState.isCombinedContentUnavailable(
+                visionOsReason = "unplayable",
+                visionOsMessage = "O vídeo não está disponível",
+                webStatus = "ERROR",
+                webReason = "",
+            ),
+        )
+        assertFalse(
+            DirectAudioFastPathState.isCombinedContentUnavailable(
+                visionOsReason = "unplayable",
+                visionOsMessage = "O vídeo não está disponível",
+                webStatus = "LOGIN_REQUIRED",
+                webReason = "Sign in to confirm your age",
+            ),
+        )
+        assertFalse(
+            DirectAudioFastPathState.isCombinedContentUnavailable(
+                visionOsReason = "login_required",
+                visionOsMessage = "Sign in to confirm you're not a bot",
+                webStatus = "UNPLAYABLE",
+                webReason = null,
+            ),
+        )
+    }
+
+    @Test
+    fun streamHealthRegistryTracksUnavailableTracksAndBotCheckTtl() {
+        StreamHealthRegistry.clear()
+        val start = 1_000_000L
+        StreamHealthRegistry.markDefinitiveUnavailable("Videoabc123", nowMs = start)
+        assertTrue(StreamHealthRegistry.isDefinitiveUnavailable("abc123", nowMs = start + 60_000L))
+        assertFalse(StreamHealthRegistry.isDefinitiveUnavailable("abc123", nowMs = start + 31 * 60_000L))
+
+        StreamHealthRegistry.markBotCheck(nowMs = start)
+        assertTrue(StreamHealthRegistry.isBotCheckActive(nowMs = start + 30_000L))
+        assertFalse(StreamHealthRegistry.isBotCheckActive(nowMs = start + 95_000L))
+        StreamHealthRegistry.clear()
+    }
 }
+
 

@@ -93,9 +93,20 @@ internal class LyricsCanvasRepositoryImpl(
      */
     private val amArtworkInFlight = mutableSetOf<String>()
     private val amArtworkLock = Mutex()
+    private var amArtworkConsecutiveTransportFailures = 0
+    private var amArtworkCircuitUntilMs = 0L
     private val ytmOfficialCacheLock = Mutex()
     private val ytmOfficialCache = LinkedHashMap<String, ProviderFetchOutcome>(24)
     private val ytmLyricsEndpointCache = LinkedHashMap<String, com.maxrave.kotlinytmusicscraper.models.BrowseEndpoint?>(32)
+
+    init {
+        com.maxrave.common.NetworkCoordinator.registerNetworkListener { online, switched ->
+            if (online && switched) {
+                amArtworkConsecutiveTransportFailures = 0
+                amArtworkCircuitUntilMs = 0L
+            }
+        }
+    }
 
     private val lyricsResolver =
         LyricsResolver(
@@ -315,6 +326,17 @@ internal class LyricsCanvasRepositoryImpl(
                 return@flow
             }
 
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d(AM_ARTWORK_TAG, "Skipping $videoId while offline")
+                emit(Resource.Error<CanvasResult>("Offline"))
+                return@flow
+            }
+            if (isAmArtworkCircuitOpen()) {
+                Logger.d(AM_ARTWORK_TAG, "Skipping $videoId: AMArtwork circuit breaker open")
+                emit(Resource.Error<CanvasResult>("AMArtwork temporarily paused"))
+                return@flow
+            }
+
             // The caller launches this outside the collector that triggered it, so a second
             // timeline emission for the same track — the duration changes once buffering finishes —
             // fires an identical second search while the first is still in the air. Claiming the id
@@ -334,17 +356,29 @@ internal class LyricsCanvasRepositoryImpl(
                 // Tier 1 — the album name, which is what AM indexes one animated artwork against.
                 // Only an exact answer is taken: see pickAlbumMatch for why a near-miss is worse
                 // than no answer at all here.
+                var albumTransportFailed = false
                 val byAlbum =
                     albumName?.let { name ->
                         simpMusicLyrics
                             .searchAMAlbum("$name $artist".cleanForSearch(), limit = AM_SEARCH_LIMIT)
                             .onFailure {
                                 if (it is CancellationException) throw it
-                                Logger.e(AM_ARTWORK_TAG, "album search failed: ${it.message}")
+                                if (com.maxrave.common.NetworkCoordinator.isTransientNetworkError(it)) {
+                                    albumTransportFailed = true
+                                    recordAmArtworkTransportFailure()
+                                    Logger.w(AM_ARTWORK_TAG, "album search transport error: ${it.message}")
+                                } else {
+                                    Logger.w(AM_ARTWORK_TAG, "album search failed: ${it.message}")
+                                }
                             }
                             .getOrNull()
                             ?.pickAlbumMatch(name, artist)
                     }
+
+                if (albumTransportFailed) {
+                    emit(Resource.Error<CanvasResult>("AMArtwork network unavailable"))
+                    return@flow
+                }
 
                 // Tier 2 — the track itself, which carries the album it belongs to. A title cannot
                 // be searched as an album (AM answers a title with the singles that share it), so
@@ -355,7 +389,12 @@ internal class LyricsCanvasRepositoryImpl(
                         .searchAMSongsWithAlbums("${song.title} $artist".cleanForSearch(), limit = AM_SEARCH_LIMIT)
                         .onFailure {
                             if (it is CancellationException) throw it
-                            Logger.e(AM_ARTWORK_TAG, "song search failed: ${it.message}")
+                            if (com.maxrave.common.NetworkCoordinator.isTransientNetworkError(it)) {
+                                recordAmArtworkTransportFailure()
+                                Logger.w(AM_ARTWORK_TAG, "song search transport error: ${it.message}")
+                            } else {
+                                Logger.w(AM_ARTWORK_TAG, "song search failed: ${it.message}")
+                            }
                         }
                         .getOrNull()
                         ?.pickSongMatch(
@@ -365,6 +404,7 @@ internal class LyricsCanvasRepositoryImpl(
                             albumHint = albumName,
                         )
                         ?.album
+                        ?.also { resetAmArtworkTransportFailures() }
 
                 val master =
                     album
@@ -419,6 +459,28 @@ internal class LyricsCanvasRepositoryImpl(
         amArtworkLock.withLock {
             if (videoId in amArtworkInFlight) false else amArtworkInFlight.add(videoId)
         }
+
+    private suspend fun isAmArtworkCircuitOpen(): Boolean =
+        amArtworkLock.withLock {
+            Clock.System.now().toEpochMilliseconds() < amArtworkCircuitUntilMs
+        }
+
+    private suspend fun recordAmArtworkTransportFailure() {
+        amArtworkLock.withLock {
+            amArtworkConsecutiveTransportFailures++
+            if (amArtworkConsecutiveTransportFailures >= 2) {
+                amArtworkCircuitUntilMs = Clock.System.now().toEpochMilliseconds() + 10 * 60 * 1000L
+                Logger.w(AM_ARTWORK_TAG, "AMArtwork circuit breaker opened for 10m after $amArtworkConsecutiveTransportFailures transport failures")
+            }
+        }
+    }
+
+    private suspend fun resetAmArtworkTransportFailures() {
+        amArtworkLock.withLock {
+            amArtworkConsecutiveTransportFailures = 0
+            amArtworkCircuitUntilMs = 0L
+        }
+    }
 
     override suspend fun updateCanvasUrl(
         videoId: String,
@@ -683,9 +745,11 @@ internal class LyricsCanvasRepositoryImpl(
                             // genuinely has nothing, and that is worth remembering.
                             emit(Resource.Success(ArtistEditorial(logo = artistLogo, motion = motion)))
                         }.onFailure {
+                            if (it is CancellationException) throw it
                             emit(Resource.Error<ArtistEditorial>(it.message ?: "Failed to fetch artist"))
                         }
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     emit(Resource.Error<ArtistEditorial>(it.message ?: "Artist search failed"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -734,6 +798,7 @@ internal class LyricsCanvasRepositoryImpl(
                             emit(Resource.Success(translatedLyrics))
                         }
                     }.onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
                         Logger.e("AI Translation", "Error: ${throwable.message}")
                         emit(Resource.Error<Lyrics>(throwable.message ?: "Translation failed"))
                     }
@@ -762,6 +827,7 @@ internal class LyricsCanvasRepositoryImpl(
                     .onSuccess { result ->
                         emit(Resource.Success(result))
                     }.onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
                         Logger.e("Free Translation", "Error: ${throwable.message}")
                         emit(Resource.Error(throwable.message ?: "Translation failed"))
                     }
@@ -792,6 +858,7 @@ internal class LyricsCanvasRepositoryImpl(
                     .onSuccess { result ->
                         emit(Resource.Success(result))
                     }.onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
                         Logger.d("Letras Translation", "Skipped: ${throwable.message}")
                         emit(Resource.Success(null))
                     }
@@ -822,6 +889,7 @@ internal class LyricsCanvasRepositoryImpl(
                     .onSuccess { result ->
                         emit(Resource.Success(result))
                     }.onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
                         Logger.d("Vagalume Translation", "Skipped: ${throwable.message}")
                         emit(Resource.Success(null))
                     }
@@ -881,6 +949,7 @@ internal class LyricsCanvasRepositoryImpl(
                             ),
                         )
                     }.onFailure {
+                        if (it is CancellationException) throw it
                         logSimpMusicLyricsFailure("Get Lyrics Error", it)
                         emit(Resource.Error<Lyrics>(it.message ?: "Failed to get lyrics"))
                     }
@@ -923,6 +992,7 @@ internal class LyricsCanvasRepositoryImpl(
                             ),
                         )
                     }.onFailure {
+                        if (it is CancellationException) throw it
                         logSimpMusicLyricsFailure("Get Translated Lyrics Error", it)
                         emit(Resource.Error<Lyrics>(it.message ?: "Failed to get translated lyrics"))
                     }
@@ -945,6 +1015,7 @@ internal class LyricsCanvasRepositoryImpl(
                     Logger.d(simpMusicLyricsTag, "Vote Lyrics Success: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(simpMusicLyricsTag, "Vote Lyrics Error: ${it.message}")
                     emit(Resource.Error<String>(it.message ?: "Failed to vote lyrics"))
                 }
@@ -961,6 +1032,7 @@ internal class LyricsCanvasRepositoryImpl(
                     Logger.d(simpMusicLyricsTag, "Vote Translated Lyrics Success: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(simpMusicLyricsTag, "Vote Translated Lyrics Error: ${it.message}")
                     emit(Resource.Error<String>(it.message ?: "Failed to vote translated lyrics"))
                 }
@@ -1013,6 +1085,7 @@ internal class LyricsCanvasRepositoryImpl(
                     Logger.d(simpMusicLyricsTag, "Inserted Lyrics: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(simpMusicLyricsTag, "Insert Lyrics Error: ${it.message}")
                     emit(Resource.Error<String>(it.message ?: "Failed to insert lyrics"))
                 }
@@ -1046,6 +1119,7 @@ internal class LyricsCanvasRepositoryImpl(
                     Logger.d(simpMusicLyricsTag, "Inserted Translated Lyrics: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(simpMusicLyricsTag, "Insert Translated Lyrics Error: ${it.message}")
                     emit(Resource.Error<String>(it.message ?: "Failed to insert translated lyrics"))
                 }

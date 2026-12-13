@@ -8,11 +8,13 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.SimpleCache
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
 import com.maxrave.media3.extension.isFullyCached
+import com.maxrave.media3.service.mediasourcefactory.UnrecoverableStreamException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -113,6 +115,14 @@ internal class TrackCachePreloader(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (hasUnrecoverableFailure(e)) {
+                        Logger.d(TAG, "Full-track cache giving up on $mediaId: ${e.message}")
+                        return
+                    }
+                    if (!NetworkCoordinator.isOnline) {
+                        Logger.d(TAG, "Full-track cache paused for $mediaId: device is offline")
+                        return
+                    }
                     Logger.w(TAG, "Full-track cache pass $attempt for $mediaId failed: ${e.message}")
                     if (isResolveOrNetworkFailure(e) && isMetered()) {
                         consecutiveResolveFailures++
@@ -149,6 +159,17 @@ internal class TrackCachePreloader(
             }
         }
         Logger.w(TAG, "Full-track cache gave up on $mediaId after $MAX_ATTEMPTS attempts")
+    }
+
+    private fun hasUnrecoverableFailure(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 8) {
+            if (current is UnrecoverableStreamException) return true
+            current = current.cause
+            depth++
+        }
+        return false
     }
 
     private fun isResolveOrNetworkFailure(error: Throwable): Boolean {
@@ -195,10 +216,14 @@ internal class TrackCachePreloader(
             val length = storedLength?.takeIf { it in 1..MAX_AUDIO_BYTES }
             if (length == null) {
                 // Unknown or oversized length is a permanent condition for this track.
-                Logger.w(TAG, "Skipping full-track cache for $mediaId: unusable content length ($storedLength)")
+                Logger.d(TAG, "Skipping full-track cache for $mediaId: unusable content length ($storedLength)")
                 return@withContext PassOutcome.GIVE_UP
             }
             if (playerCache.isCached(mediaId, 0, length)) return@withContext PassOutcome.COMPLETE
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d(TAG, "Skipping full-track cache for $mediaId while offline")
+                return@withContext PassOutcome.GIVE_UP
+            }
             val cachedBefore = playerCache.getCachedBytes(mediaId, 0, length)
             val buffer = ByteArray(64 * 1024)
             var position = 0L

@@ -30,12 +30,15 @@ import com.maxrave.kotlinytmusicscraper.models.body.NextBody
 import com.maxrave.kotlinytmusicscraper.models.body.PerformCommentActionBody
 import com.maxrave.kotlinytmusicscraper.models.body.PlayerBody
 import com.maxrave.kotlinytmusicscraper.models.body.SearchBody
+import com.maxrave.common.NetworkCoordinator
+import com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState
 import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
 import com.maxrave.kotlinytmusicscraper.utils.parseCookieString
 import com.maxrave.kotlinytmusicscraper.utils.sha1
 import com.maxrave.ktorext.curl.CurlLogger
 import com.maxrave.ktorext.encoding.brotli
+import com.maxrave.ktorext.evictSharedHttpConnections
 import com.maxrave.ktorext.getEngine
 import com.maxrave.logger.Logger
 import io.ktor.client.HttpClient
@@ -45,6 +48,7 @@ import io.ktor.client.plugins.HttpRedirect
 import io.ktor.client.plugins.HttpResponseValidator
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
 import io.ktor.client.plugins.compression.ContentEncoding
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.defaultRequest
@@ -188,6 +192,7 @@ class Ytmusic {
 
     init {
         extractor.init()
+        NetworkCoordinator.registerEvictHandler { evictSharedHttpConnections() }
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -569,6 +574,11 @@ class Ytmusic {
         anonymousVisitorData: String,
         cpn: String?,
     ) = httpClient.post("https://youtubei.googleapis.com/youtubei/v1/player") {
+            timeout {
+                connectTimeoutMillis = 5_000L
+                requestTimeoutMillis = 6_000L
+                socketTimeoutMillis = 6_000L
+            }
             contentType(ContentType.Application.Json)
             header(HttpHeaders.UserAgent, YouTubeClient.visionOsUserAgent(locale.gl))
             header("X-Goog-Api-Format-Version", "2")
@@ -644,6 +654,7 @@ class Ytmusic {
         cpn: String?,
         signatureTimestamp: Int? = null,
         setLogin: Boolean = true,
+        requestTimeoutMs: Long = 6_000L,
     ): HttpResponse {
         val isMusicClient = client == WEB_REMIX || client == ANDROID_MUSIC
         val endpointUrl =
@@ -654,6 +665,11 @@ class Ytmusic {
             }
         val origin = if (isMusicClient) "https://music.youtube.com" else "https://www.youtube.com"
         return httpClient.post(endpointUrl) {
+            timeout {
+                connectTimeoutMillis = 5_000L
+                requestTimeoutMillis = requestTimeoutMs
+                socketTimeoutMillis = requestTimeoutMs
+            }
             ytClient(client, setLogin = setLogin, origin = origin)
             setBody(
                 PlayerBody(
@@ -954,44 +970,68 @@ class Ytmusic {
         countryCode: String? = null,
         setLogin: Boolean = false,
         noLogin: Boolean = false,
-    ) = httpClient.post("browse") {
-        val sendLogin = !noLogin && (setLogin || !cookie.isNullOrEmpty())
-        ytClient(client, sendLogin, isUsingReferer = false)
+    ): HttpResponse {
+        suspend fun executeBrowse(): HttpResponse =
+            httpClient.post("browse") {
+                timeout {
+                    connectTimeoutMillis = 8_000L
+                    requestTimeoutMillis = 15_000L
+                    socketTimeoutMillis = 15_000L
+                }
+                val sendLogin = !noLogin && (setLogin || !cookie.isNullOrEmpty())
+                ytClient(client, sendLogin, isUsingReferer = false)
 
-        if (continuation != null && browseId != null) {
-            setBody(
-                BrowseBody(
-                    context = client.toContext(locale, visitorData),
-                    browseId = browseId.ifEmpty { null },
-                    params = params,
-                    continuation = continuation,
-                ),
-            )
-        } else if (continuation != null) {
-            setBody(
-                BrowseBody(
-                    context = client.toContext(locale, visitorData),
-                    params = params,
-                    continuation = continuation,
-                ),
-            )
-        } else if (countryCode != null) {
-            setBody(
-                BrowseBody(
-                    context = client.toContext(locale, visitorData),
-                    browseId = if (browseId.isNullOrEmpty()) null else browseId,
-                    params = params,
-                    formData = FormData(listOf(countryCode)),
-                ),
-            )
-        } else {
-            setBody(
-                BrowseBody(
-                    context = client.toContext(locale, visitorData),
-                    browseId = if (browseId.isNullOrEmpty()) null else browseId,
-                    params = params,
-                ),
-            )
+                if (continuation != null && browseId != null) {
+                    setBody(
+                        BrowseBody(
+                            context = client.toContext(locale, visitorData),
+                            browseId = browseId.ifEmpty { null },
+                            params = params,
+                            continuation = continuation,
+                        ),
+                    )
+                } else if (continuation != null) {
+                    setBody(
+                        BrowseBody(
+                            context = client.toContext(locale, visitorData),
+                            params = params,
+                            continuation = continuation,
+                        ),
+                    )
+                } else if (countryCode != null) {
+                    setBody(
+                        BrowseBody(
+                            context = client.toContext(locale, visitorData),
+                            browseId = if (browseId.isNullOrEmpty()) null else browseId,
+                            params = params,
+                            formData = FormData(listOf(countryCode)),
+                        ),
+                    )
+                } else {
+                    setBody(
+                        BrowseBody(
+                            context = client.toContext(locale, visitorData),
+                            browseId = if (browseId.isNullOrEmpty()) null else browseId,
+                            params = params,
+                        ),
+                    )
+                }
+            }
+
+        return try {
+            executeBrowse()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (NetworkCoordinator.isOnline &&
+                !DirectAudioFastPathState.isOfflineNetworkError(e) &&
+                DirectAudioFastPathState.isTransientNetworkError(e)
+            ) {
+                NetworkCoordinator.evictAllPools()
+                executeBrowse()
+            } else {
+                throw e
+            }
         }
     }
 
@@ -1650,6 +1690,11 @@ class Ytmusic {
         val text =
             httpClient
                 .get(if (dev) REMOTE_CONFIG_DEV_URL else TIDAL_REMOTE_CONFIG_URL) {
+                    timeout {
+                        connectTimeoutMillis = 5_000L
+                        requestTimeoutMillis = 8_000L
+                        socketTimeoutMillis = 8_000L
+                    }
                     accept(ContentType.Application.Json)
                 }.bodyAsText()
         return normalJson.decodeFromString(RemoteConfig.serializer(), text)

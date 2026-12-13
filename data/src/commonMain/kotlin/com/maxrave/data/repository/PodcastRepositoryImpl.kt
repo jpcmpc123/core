@@ -15,6 +15,7 @@ import com.maxrave.domain.repository.PodcastRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.logger.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -158,6 +159,7 @@ internal class PodcastRepositoryImpl(
                                             ?.nextContinuationData
                                             ?.continuation
                                 }.onFailure {
+                                    if (it is CancellationException) throw it
                                     it.printStackTrace()
                                     continueParam = null
                                 }
@@ -179,9 +181,12 @@ internal class PodcastRepositoryImpl(
                             emit(Resource.Error<PodcastBrowse>("Error"))
                         }
                     }.onFailure { error ->
+                        if (error is CancellationException) throw error
                         Logger.w("Podcast", "Error: ${error.message}")
                         emit(Resource.Error<PodcastBrowse>(error.message.toString()))
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }
 

@@ -496,6 +496,7 @@ internal class SongRepositoryImpl(
                             newContinuation = next.continuation
                             emit(Pair(data.toListTrack(), newContinuation))
                         }.onFailure { exception ->
+                            if (exception is CancellationException) throw exception
                             exception.printStackTrace()
                             emit(Pair(null, null))
                         }
@@ -596,9 +597,12 @@ internal class SongRepositoryImpl(
                             },
                         )
                     }.onFailure {
+                        if (it is CancellationException) throw it
                         it.printStackTrace()
                         emit(YouTubeLikeStatus.INDIFFERENT)
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 
@@ -612,9 +616,12 @@ internal class SongRepositoryImpl(
                             Logger.d(TAG, "Liked -> Success: $it")
                             emit(it)
                         }.onFailure {
+                            if (it is CancellationException) throw it
                             it.printStackTrace()
                             emit(0)
                         }
+                }.onFailure {
+                    if (it is CancellationException) throw it
                 }
             }
         }.flowOn(Dispatchers.IO)
@@ -629,9 +636,12 @@ internal class SongRepositoryImpl(
                             Logger.d(TAG, "Disliked -> Success: $it")
                             emit(it)
                         }.onFailure {
+                            if (it is CancellationException) throw it
                             it.printStackTrace()
                             emit(0)
                         }
+                }.onFailure {
+                    if (it is CancellationException) throw it
                 }
             }
         }.flowOn(Dispatchers.IO)
@@ -646,9 +656,12 @@ internal class SongRepositoryImpl(
                             Logger.d(TAG, "Liked -> Success: $it")
                             emit(it)
                         }.onFailure {
+                            if (it is CancellationException) throw it
                             it.printStackTrace()
                             emit(0)
                         }
+                }.onFailure {
+                    if (it is CancellationException) throw it
                 }
             }
         }.flowOn(Dispatchers.IO)
@@ -705,9 +718,12 @@ internal class SongRepositoryImpl(
                         val nextContinuation = next.continuation
                         emit(Resource.Success<Pair<List<Track>, String?>>(Pair(data.toListTrack().toList(), nextContinuation)))
                     }.onFailure { exception ->
+                        if (exception is CancellationException) throw exception
                         exception.printStackTrace()
                         emit(Resource.Error<Pair<List<Track>, String?>>(exception.message.toString()))
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 
@@ -723,6 +739,7 @@ internal class SongRepositoryImpl(
                     emit(Resource.Success<YouTubeCommentsPage?>(it?.toYouTubeCommentsPage()))
                 }
                 .onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(COMMENTS_TAG, "Comments for $videoId failed", it)
                     emit(Resource.Error<YouTubeCommentsPage?>(it.message.toString()))
                 }
@@ -734,6 +751,7 @@ internal class SongRepositoryImpl(
                 .commentsPage(token)
                 .onSuccess { emit(Resource.Success(it.toYouTubeCommentsPage())) }
                 .onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(COMMENTS_TAG, "Comments page failed", it)
                     emit(Resource.Error<YouTubeCommentsPage>(it.message.toString()))
                 }
@@ -750,6 +768,7 @@ internal class SongRepositoryImpl(
                     Logger.i(COMMENTS_TAG, "Comment posted, returned=${it != null}")
                     emit(Resource.Success<YouTubeComment?>(it?.toYouTubeComment()))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(COMMENTS_TAG, "Posting a comment failed", it)
                     emit(Resource.Error<YouTubeComment?>(it.message.toString()))
                 }
@@ -766,6 +785,7 @@ internal class SongRepositoryImpl(
                     Logger.i(COMMENTS_TAG, "Reply posted, returned=${it != null}")
                     emit(Resource.Success<YouTubeComment?>(it?.toYouTubeComment()))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(COMMENTS_TAG, "Posting a reply failed", it)
                     emit(Resource.Error<YouTubeComment?>(it.message.toString()))
                 }
@@ -777,6 +797,7 @@ internal class SongRepositoryImpl(
                 .performCommentAction(action)
                 .onSuccess { emit(Resource.Success(Unit)) }
                 .onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(COMMENTS_TAG, "Comment action failed", it)
                     emit(Resource.Error<Unit>(it.message.toString()))
                 }
@@ -794,9 +815,12 @@ internal class SongRepositoryImpl(
                             )
                         emit(Resource.Success(Pair(items.toListTrack(), next.continuation)))
                     }.onFailure {
+                        if (it is CancellationException) throw it
                         it.printStackTrace()
                         emit(Resource.Error(it.message ?: "Error"))
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }
 }

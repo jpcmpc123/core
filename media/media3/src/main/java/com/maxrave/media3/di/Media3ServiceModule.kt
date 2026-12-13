@@ -53,6 +53,7 @@ import com.maxrave.common.Config.MAIN_PLAYER
 import com.maxrave.common.Config.PLAYER_CACHE
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
@@ -88,10 +89,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -301,7 +305,11 @@ private val mediaServiceModule =
 private const val STORED_URL_EXPIRY_MARGIN_SECONDS = 600L
 
 /** Longest a single stream resolution may take before the load fails into the retry path. */
-private const val STREAM_RESOLVE_TIMEOUT_MS = 20_000L
+private const val STREAM_RESOLVE_TIMEOUT_MS = 25_000L
+private const val PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS = 14_000L
+private const val SECONDARY_RESOLVE_ATTEMPT_TIMEOUT_MS = 10_000L
+
+private val transportRecoveryMutex = Mutex()
 
 @UnstableApi
 private fun provideResolvingDataSourceFactory(
@@ -378,24 +386,19 @@ private fun provideResolvingDataSourceFactory(
         }
         var dataSpecReturn: DataSpec = dataSpec
         var resolved = false
+        var unrecoverableRefusal: String? = null
         val resolveStartedAtNs = System.nanoTime()
         runCancellableStreamResolve(streamResolveCoordinator, videoId, mediaId) {
             withTimeoutOrNull(STREAM_RESOLVE_TIMEOUT_MS) {
-                if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                    val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                val isVideoTrack = mediaId.contains(MERGING_DATA_TYPE.VIDEO)
+                val targetId = if (isVideoTrack) videoId else mediaId
+                if (isVideoTrack) {
                     val storedVideoFormat =
                         streamRepository.getNewFormat(mediaId).lastOrNull()
-                            ?: streamRepository.getNewFormat(id).lastOrNull()
+                            ?: streamRepository.getNewFormat(targetId).lastOrNull()
                     var videoResolveReason = "missing_format"
                     storedVideoFormat?.let {
                         val videoUrl = it.videoUrl
-                        // Stored URLs are trusted until shortly before they expire instead of
-                        // being probed with a HEAD on every chunk: they only die early when
-                        // the client IP changes (the media service drops all stored formats
-                        // on a network switch for exactly that), and a URL that still turns
-                        // out dead fails the load with a 403, which the player adapter
-                        // already answers by dropping the stored format and reloading with
-                        // a fresh resolve.
                         if (videoUrl != null && it.expiredTime > now().plusSeconds(STORED_URL_EXPIRY_MARGIN_SECONDS)) {
                             Logger.d("Stream", videoUrl)
                             Logger.d("Stream", "Video from format")
@@ -405,28 +408,12 @@ private fun provideResolvingDataSourceFactory(
                         }
                         videoResolveReason = if (videoUrl == null) "null_video_url" else "expired_or_invalidated"
                     }
-                    Logger.i("Stream", "Resolving video stream for $id (reason=$videoResolveReason, pos=${dataSpec.position})")
-                    streamRepository
-                        .getStream(
-                            dataStoreManager,
-                            id,
-                            isDownloading = false,
-                            isVideo = true,
-                        ).lastOrNull()
-                        ?.let {
-                            Logger.d("Stream", it)
-                            Logger.d("Stream", "Video")
-                            dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
-                            resolved = true
-                        }
+                    Logger.i("Stream", "Resolving video stream for $targetId (reason=$videoResolveReason, pos=${dataSpec.position})")
                 } else {
                     val storedAudioFormat = streamRepository.getNewFormat(mediaId).lastOrNull()
                     var audioResolveReason = "missing_format"
                     storedAudioFormat?.let {
                         val audioUrl = it.audioUrl
-                        // See the video branch above: no HEAD probe on stored URLs — trust
-                        // the stored expiry (with margin), invalidate on network switches,
-                        // and let the adapter's 403 handling re-resolve a dead URL.
                         if (audioUrl != null && it.expiredTime > now().plusSeconds(STORED_URL_EXPIRY_MARGIN_SECONDS)) {
                             Logger.d("Stream", audioUrl)
                             Logger.d("Stream", "Audio from format")
@@ -437,19 +424,67 @@ private fun provideResolvingDataSourceFactory(
                         audioResolveReason = if (audioUrl == null) "null_audio_url" else "expired_or_invalidated"
                     }
                     Logger.i("Stream", "Resolving audio stream for $mediaId (reason=$audioResolveReason, pos=${dataSpec.position})")
-                    streamRepository
-                        .getStream(
-                            dataStoreManager,
-                            mediaId,
-                            isDownloading = false,
-                            isVideo = false,
-                        ).lastOrNull()
-                        ?.let {
-                            Logger.d("Stream", it)
-                            Logger.d("Stream", "Audio")
-                            dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
-                            resolved = true
+                }
+
+                if (!NetworkCoordinator.isOnline) {
+                    Logger.w("Stream", "Offline while resolving $mediaId; skipping network resolve")
+                    return@withTimeoutOrNull
+                }
+
+                suspend fun attemptStreamResolve(attemptTimeoutMs: Long): String? =
+                    withTimeoutOrNull(attemptTimeoutMs) {
+                        streamRepository
+                            .getStream(
+                                dataStoreManager,
+                                targetId,
+                                isDownloading = false,
+                                isVideo = isVideoTrack,
+                            ).lastOrNull()
+                    }
+
+                val isBackgroundPreResolve =
+                    NetworkCoordinator.activeMediaId != null &&
+                        videoId != NetworkCoordinator.activeMediaId &&
+                        NetworkCoordinator.isRecentTransportFailure(System.currentTimeMillis())
+
+                val resolvedUrl =
+                    if (isBackgroundPreResolve) {
+                        transportRecoveryMutex.withLock {
+                            if (!NetworkCoordinator.isOnline) {
+                                null
+                            } else {
+                                attemptStreamResolve(PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS)
+                            }
                         }
+                    } else {
+                        val firstUrl = attemptStreamResolve(PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS)
+                        if (firstUrl != null || LiveStreamRegistry.isLive(videoId)) {
+                            firstUrl
+                        } else {
+                            val refusal = streamRepository.consumeLastUnrecoverableError(videoId)
+                            if (refusal != null) {
+                                unrecoverableRefusal = refusal
+                                null
+                            } else if (NetworkCoordinator.isOnline) {
+                                Logger.w("Stream", "Primary stream resolve failed for $mediaId; evicting pools for second chance")
+                                NetworkCoordinator.evictAllPools()
+                                delay(350L)
+                                if (NetworkCoordinator.isOnline) {
+                                    attemptStreamResolve(SECONDARY_RESOLVE_ATTEMPT_TIMEOUT_MS)
+                                } else {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
+                        }
+                    }
+
+                resolvedUrl?.let {
+                    Logger.d("Stream", it)
+                    Logger.d("Stream", if (isVideoTrack) "Video" else "Audio")
+                    dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                    resolved = true
                 }
             }
         }
@@ -457,14 +492,23 @@ private fun provideResolvingDataSourceFactory(
         // not be read as a file, so this source fails and the track is rebuilt as HLS.
         if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
         if (!resolved) {
-            val refusal = streamRepository.consumeLastUnrecoverableError(videoId)
+            val refusal = unrecoverableRefusal ?: streamRepository.consumeLastUnrecoverableError(videoId)
             if (refusal != null) {
                 Logger.e("Stream", "Unrecoverable stream failure for $mediaId: $refusal")
                 throw com.maxrave.media3.service.mediasourcefactory.UnrecoverableStreamException(refusal)
             }
             val elapsedMs = (System.nanoTime() - resolveStartedAtNs) / 1_000_000
-            val reason = if (elapsedMs >= STREAM_RESOLVE_TIMEOUT_MS) "timeout" else "no URL returned"
-            Logger.e("Stream", "Failed to resolve stream URL for $mediaId ($reason after ${elapsedMs}ms)")
+            val reason =
+                when {
+                    !NetworkCoordinator.isOnline -> "offline"
+                    elapsedMs >= STREAM_RESOLVE_TIMEOUT_MS -> "timeout"
+                    else -> "no URL returned"
+                }
+            if (!NetworkCoordinator.isOnline) {
+                Logger.w("Stream", "Deferred stream URL resolve for $mediaId ($reason after ${elapsedMs}ms)")
+            } else {
+                Logger.e("Stream", "Failed to resolve stream URL for $mediaId ($reason after ${elapsedMs}ms)")
+            }
             throw java.io.IOException("Failed to resolve stream URL for $mediaId")
         }
         return@Factory dataSpecReturn
@@ -715,10 +759,21 @@ private fun provideCacheDataSource(
         ).setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
+@Volatile
+private var sharedMediaOkHttpInitialized = false
+
 internal val sharedMediaOkHttpClient: OkHttpClient by lazy {
+    sharedMediaOkHttpInitialized = true
+    NetworkCoordinator.registerEvictHandler {
+        if (sharedMediaOkHttpInitialized) {
+            sharedMediaOkHttpClient.connectionPool.evictAll()
+        }
+    }
     OkHttpClient
         .Builder()
         .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
+        .pingInterval(15, java.util.concurrent.TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .connectTimeout(8.seconds)
         .readTimeout(15.seconds)
         .build()

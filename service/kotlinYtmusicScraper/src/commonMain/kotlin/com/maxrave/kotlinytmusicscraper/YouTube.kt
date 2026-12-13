@@ -2,6 +2,7 @@ package com.maxrave.kotlinytmusicscraper
 
 import com.eygraber.uri.toKmpUri
 import com.maxrave.common.ITAG
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
 import com.maxrave.kotlinytmusicscraper.extension.toListFormat
@@ -10,6 +11,7 @@ import com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractTiming
 import com.maxrave.kotlinytmusicscraper.extractor.ParsedDirectPlayerResponse
+import com.maxrave.kotlinytmusicscraper.extractor.StreamHealthRegistry
 import com.maxrave.kotlinytmusicscraper.extractor.StreamProbeResult
 import com.maxrave.kotlinytmusicscraper.extractor.applyDecodedCiphersToPlayerResponse
 import com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf
@@ -122,6 +124,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -132,10 +135,12 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -165,9 +170,11 @@ import kotlin.time.Instant
 
 private const val TAG = "YouTubeScraper"
 
-/** Cap on one Innertube player request: a hung POST falls to the alternate client inside the
- * resolver budget instead of eating the whole budget while the resolver waits on it. */
-private const val PLAYER_REQUEST_TIMEOUT_MS = 10_000L
+/** Cap on primary WEB_REMIX Innertube player request so fallbacks start inside the resolver budget. */
+private const val PLAYER_REQUEST_TIMEOUT_MS = 6_000L
+
+/** Cap on fallback ANDROID/TVHTML5 player requests after WEB_REMIX fails or times out. */
+private const val FALLBACK_PLAYER_REQUEST_TIMEOUT_MS = 5_000L
 
 /** Cap on OMV -> ATV official audio lookup so poor networks still resolve studio tracks reliably. */
 private const val AUDIO_VARIANT_RESOLVE_TIMEOUT_MS = 5_000L
@@ -181,11 +188,17 @@ private const val VISIONOS_FAST_PATH_TIMEOUT_MS = 4_500L
 /** Delay before starting BravePipe while VISIONOS races in parallel (or 0ms on early failure). */
 private const val VISIONOS_BRAVE_HEDGE_DELAY_MS = 700L
 
-/** Total wall-clock budget for serial direct client fallback requests under poor 4G connectivity. */
-private const val DIRECT_FALLBACK_BUDGET_MS = 18_000L
+/** Brief wait for WEB_REMIX confirmation when VISIONOS reports definitive content unavailability. */
+private const val DEFINITIVE_WEB_REMIX_WAIT_MS = 1_500L
+
+/** Total wall-clock budget for serial direct client fallback requests under poor connectivity. */
+private const val DIRECT_FALLBACK_BUDGET_MS = 12_000L
 
 /** Reuse anonymous VISIONOS visitorData (fetched without session cookies) for up to 30 minutes. */
 private const val VISIONOS_VISITOR_DATA_TTL_MS = 30 * 60 * 1000L
+
+private const val ALBUM_ATV_CACHE_MAX_SIZE = 200
+private const val ALBUM_ATV_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
 
 /**
  * Typed outcome of an `OMV -> ATV` official studio audio lookup so callers distinguish between a
@@ -600,11 +613,72 @@ class YouTube {
             }
         }
 
+    private data class CachedAtvUpgrade(
+        val audioId: String,
+        val duration: Int?,
+        val musicVideoType: String,
+        val expiresAtMs: Long,
+    )
+
+    private val albumAtvCache = MutableStateFlow<Map<String, CachedAtvUpgrade>>(emptyMap())
+
+    @OptIn(ExperimentalTime::class)
+    private fun getCachedAlbumAtvUpgrade(
+        videoId: String,
+        nowMs: Long,
+    ): CachedAtvUpgrade? = albumAtvCache.value[videoId]?.takeIf { nowMs < it.expiresAtMs }
+
+    @OptIn(ExperimentalTime::class)
+    private fun recordAlbumAtvUpgrade(
+        originalVideoId: String,
+        resolvedAudio: SongItem,
+        nowMs: Long,
+    ) {
+        val entry =
+            CachedAtvUpgrade(
+                audioId = resolvedAudio.id,
+                duration = resolvedAudio.duration,
+                musicVideoType = resolvedAudio.musicVideoType ?: "MUSIC_VIDEO_TYPE_ATV",
+                expiresAtMs = nowMs + ALBUM_ATV_CACHE_TTL_MS,
+            )
+        albumAtvCache.update { current ->
+            val updated = current.filterValues { nowMs < it.expiresAtMs }.toMutableMap()
+            updated.remove(originalVideoId)
+            updated[originalVideoId] = entry
+            while (updated.size > ALBUM_ATV_CACHE_MAX_SIZE) {
+                val eldest = updated.keys.firstOrNull() ?: break
+                updated.remove(eldest)
+            }
+            updated
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
     private suspend fun resolveAlbumVideoSongs(
         playlistId: String,
         songs: List<SongItem>,
     ): List<SongItem> {
         if (songs.none { MusicVideoType.isVideoSong(it.musicVideoType) }) return songs
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        val afterCache =
+            songs.map { song ->
+                if (!MusicVideoType.isVideoSong(song.musicVideoType)) {
+                    song
+                } else {
+                    val cached = getCachedAlbumAtvUpgrade(song.id, nowMs)
+                    if (cached != null) {
+                        song.copy(
+                            id = cached.audioId,
+                            duration = cached.duration ?: song.duration,
+                            musicVideoType = cached.musicVideoType,
+                        )
+                    } else {
+                        song
+                    }
+                }
+            }
+        if (afterCache.none { MusicVideoType.isVideoSong(it.musicVideoType) }) return afterCache
+
         val nextItems =
             withTimeoutOrNull(2_500L) {
                 runCatching {
@@ -613,9 +687,9 @@ class YouTube {
             }.orEmpty()
         val afterNext =
             if (nextItems.isEmpty()) {
-                songs
+                afterCache
             } else {
-                songs.map { song ->
+                afterCache.map { song ->
                     if (!MusicVideoType.isVideoSong(song.musicVideoType)) {
                         return@map song
                     }
@@ -635,6 +709,7 @@ class YouTube {
                                     )
                             }
                     if (resolvedAudio != null) {
+                        recordAlbumAtvUpgrade(song.id, resolvedAudio, nowMs)
                         Logger.i(
                             TAG,
                             "Album track upgraded to ATV audio: ${song.title} (${song.id} ${song.musicVideoType} -> ${resolvedAudio.id} ${resolvedAudio.musicVideoType})",
@@ -695,8 +770,10 @@ class YouTube {
                 }
             }.orEmpty()
         if (searchReplacements.isEmpty()) return afterNext
+        val searchNowMs = Clock.System.now().toEpochMilliseconds()
         return afterNext.mapIndexed { idx, song ->
             val resolvedAudio = searchReplacements[idx] ?: return@mapIndexed song
+            recordAlbumAtvUpgrade(song.id, resolvedAudio, searchNowMs)
             Logger.i(
                 TAG,
                 "Album track upgraded to ATV audio (search): ${song.title} (${song.id} ${song.musicVideoType} -> ${resolvedAudio.id} ${resolvedAudio.musicVideoType})",
@@ -1876,11 +1953,19 @@ class YouTube {
         cpn: String,
         signatureTimestamp: Int,
         setLogin: Boolean = true,
+        timeoutMs: Long = PLAYER_REQUEST_TIMEOUT_MS,
     ): PlayerResponse =
-        withTimeoutOrNull(PLAYER_REQUEST_TIMEOUT_MS) {
+        withTimeoutOrNull(timeoutMs) {
             ytMusic
-                .player(client, videoId, playlistId, cpn, signatureTimestamp, setLogin = setLogin)
-                .body<PlayerResponse>()
+                .player(
+                    client,
+                    videoId,
+                    playlistId,
+                    cpn,
+                    signatureTimestamp,
+                    setLogin = setLogin,
+                    requestTimeoutMs = timeoutMs,
+                ).body<PlayerResponse>()
                 .let {
                     val fexp =
                         it.streamingData
@@ -1944,7 +2029,7 @@ class YouTube {
                             ),
                     )
                 }
-        } ?: throw Exception("Player request timed out after $PLAYER_REQUEST_TIMEOUT_MS ms")
+        } ?: throw Exception("Player request timed out after $timeoutMs ms")
 
     /** Types a player request that failed on both clients: an HTTP answer means YouTube refused; no answer means the network did. */
     private fun playerRequestFailure(
@@ -1970,16 +2055,24 @@ class YouTube {
         videoId: String,
         tempRes: PlayerResponse,
         extractorProducedStreams: Boolean = false,
+        botCheckDetected: Boolean = false,
     ): StreamResolutionException {
         val playability = tempRes.playabilityStatus
         if (playability.status == "OK") {
-            return StreamResolutionException(
-                // When YouTube itself returned OK but extractors produced zero streams (timeout,
-                // transient 429/connection failure, or pool starvation), treat it as recoverable
-                // instead of bricking playback with UnrecoverableStreamException.
-                if (extractorProducedStreams) StreamResolutionException.Reason.UNAVAILABLE else StreamResolutionException.Reason.NO_NETWORK,
-                "No stream URL found for $videoId",
-            )
+            return if (botCheckDetected) {
+                StreamResolutionException(
+                    StreamResolutionException.Reason.BOT_CHECK,
+                    "YouTube temporarily requested bot verification for $videoId",
+                )
+            } else {
+                StreamResolutionException(
+                    // When YouTube itself returned OK but extractors produced zero streams (timeout,
+                    // transient 429/connection failure, or pool starvation), treat it as recoverable
+                    // instead of bricking playback with UnrecoverableStreamException.
+                    if (extractorProducedStreams) StreamResolutionException.Reason.UNAVAILABLE else StreamResolutionException.Reason.NO_NETWORK,
+                    "No stream URL found for $videoId",
+                )
+            }
         }
         val reasonText = playability.reason?.let { ": $it" } ?: ""
         // A premiere or scheduled live that has not started reports LIVE_STREAM_OFFLINE; that
@@ -1988,6 +2081,11 @@ class YouTube {
             StreamResolutionException(
                 StreamResolutionException.Reason.UNAVAILABLE,
                 "The stream for $videoId has not started yet$reasonText",
+            )
+        } else if (botCheckDetected || DirectAudioFastPathState.isBotCheck(playability.status, playability.reason)) {
+            StreamResolutionException(
+                StreamResolutionException.Reason.BOT_CHECK,
+                "YouTube refused $videoId (${playability.status})$reasonText",
             )
         } else {
             StreamResolutionException(
@@ -2007,6 +2105,7 @@ class YouTube {
         data class Failure(
             val reason: String,
             val elapsedMs: Long,
+            val message: String? = null,
         ) : DirectAudioOutcome
     }
 
@@ -2076,6 +2175,10 @@ class YouTube {
         preferredAudioLanguage: String?,
     ): DirectAudioOutcome {
         val startMs = Clock.System.now().toEpochMilliseconds()
+        if (!NetworkCoordinator.isOnline) {
+            Logger.d(TAG, "VISIONOS skipped while offline for $videoId")
+            return DirectAudioOutcome.Failure("offline", 0L)
+        }
         val visitorResult =
             try {
                 getVisionOsVisitorData()
@@ -2141,11 +2244,15 @@ class YouTube {
         }
         if (parsed.status != "OK") {
             Logger.w(TAG, "VISIONOS refused $videoId (${parsed.status}: ${parsed.reason})")
-            if (!DirectAudioFastPathState.isPerTrackPlayabilityRefusal(parsed.status)) {
+            if (DirectAudioFastPathState.isBotCheck(parsed.status, parsed.reason)) {
+                val nowMs = Clock.System.now().toEpochMilliseconds()
+                directAudioFastPath.markBotCheck(nowMs)
+                StreamHealthRegistry.markBotCheck(nowMs)
+            } else if (!DirectAudioFastPathState.isPerTrackPlayabilityRefusal(parsed.status)) {
                 invalidateVisionOsVisitorData()
                 directAudioFastPath.markFailedOrRejected(Clock.System.now().toEpochMilliseconds())
             }
-            return DirectAudioOutcome.Failure(parsed.status.lowercase(), elapsed)
+            return DirectAudioOutcome.Failure(parsed.status.lowercase(), elapsed, message = parsed.reason)
         }
         val directStreams = DirectAudioFastPathParser.extractDirectAudioStreams(parsed)
         val probeUrl = DirectAudioFastPathParser.pickHeadProbeUrl(directStreams, preferredAudioLanguage)
@@ -2304,6 +2411,7 @@ class YouTube {
             // ended with anyway. The deferred is a child of the caller's job, so cancelling
             // the resolution cancels it too.
             val extractionId = Random.nextLong().let { if (it == 0L) 1L else it }
+            val webRemixStatusDeferred = CompletableDeferred<PlayerResponse?>()
             val streamsDeferred =
                 CoroutineScope(coroutineContext).async(Dispatchers.IO) {
                     if (directDeferred != null) {
@@ -2313,6 +2421,31 @@ class YouTube {
                             }
                         if (earlyDirect is DirectAudioOutcome.Success) {
                             return@async emptyList()
+                        }
+                        if (earlyDirect is DirectAudioOutcome.Failure) {
+                            if (DirectAudioFastPathState.isBotCheck("LOGIN_REQUIRED", earlyDirect.message) ||
+                                (earlyDirect.reason == "login_required" && StreamHealthRegistry.isBotCheckActive())
+                            ) {
+                                return@async emptyList()
+                            }
+                            if (earlyDirect.reason == "unplayable" &&
+                                DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", earlyDirect.message)
+                            ) {
+                                val webStatus =
+                                    withTimeoutOrNull(DEFINITIVE_WEB_REMIX_WAIT_MS) {
+                                        webRemixStatusDeferred.await()
+                                    }
+                                if (webStatus != null &&
+                                    DirectAudioFastPathState.isCombinedContentUnavailable(
+                                        visionOsReason = earlyDirect.reason,
+                                        visionOsMessage = earlyDirect.message,
+                                        webStatus = webStatus.playabilityStatus.status,
+                                        webReason = webStatus.playabilityStatus.reason,
+                                    )
+                                ) {
+                                    return@async emptyList()
+                                }
+                            }
                         }
                     }
                     extractFallbackStreams(
@@ -2333,6 +2466,7 @@ class YouTube {
                     try {
                         directDeferred.await()
                     } catch (e: CancellationException) {
+                        webRemixStatusDeferred.complete(null)
                         bgWebRemixDeferred?.cancel()
                         streamsDeferred.cancel()
                         throw e
@@ -2346,8 +2480,11 @@ class YouTube {
                             expectedDurationSec = expectedDurationSec,
                         )
                     if (standalone != null) {
+                        webRemixStatusDeferred.complete(null)
                         streamsDeferred.cancel()
                         directAudioFastPath.recordServed(videoId)
+                        StreamHealthRegistry.clearBotCheck()
+                        NetworkCoordinator.clearTransportFailure()
                         ExtractSource.record(videoId, "VISIONOS")
                         ExtractTiming.consume(videoId)
                         val elapsedMs = Clock.System.now().toEpochMilliseconds() - resolveStartMs
@@ -2399,17 +2536,34 @@ class YouTube {
             var altClientTried = false
             var tempRes: PlayerResponse =
                 try {
-                    if (bgWebRemixDeferred != null) {
-                        bgWebRemixDeferred.await()
-                    } else {
-                        fetchPlayerResponse(WEB_REMIX, videoId, playlistId, cpn, signatureTimestamp)
-                    }
+                    (
+                        if (bgWebRemixDeferred != null) {
+                            bgWebRemixDeferred.await()
+                        } else {
+                            fetchPlayerResponse(
+                                WEB_REMIX,
+                                videoId,
+                                playlistId,
+                                cpn,
+                                signatureTimestamp,
+                                timeoutMs = PLAYER_REQUEST_TIMEOUT_MS,
+                            )
+                        }
+                    ).also { webRemixStatusDeferred.complete(it) }
                 } catch (e: CancellationException) {
+                    webRemixStatusDeferred.complete(null)
                     directDeferred?.cancel()
                     bgWebRemixDeferred?.cancel()
                     streamsDeferred.cancel()
                     throw e
                 } catch (e: Exception) {
+                    webRemixStatusDeferred.complete(null)
+                    if (DirectAudioFastPathState.isTransientNetworkError(e) &&
+                        !DirectAudioFastPathState.isOfflineNetworkError(e)
+                    ) {
+                        NetworkCoordinator.recordTransportFailure(Clock.System.now().toEpochMilliseconds())
+                        NetworkCoordinator.evictAllPools()
+                    }
                     // The WEB_REMIX request itself failed (an HTTP error status, or no answer
                     // at all). One attempt with the ANDROID client before giving up: a refusal
                     // aimed at the web client does not necessarily apply to it, and the extra
@@ -2421,7 +2575,14 @@ class YouTube {
                         "WEB_REMIX player request failed for $videoId (${e.message}); trying the ANDROID client",
                     )
                     try {
-                        fetchPlayerResponse(ANDROID, videoId, playlistId, cpn, signatureTimestamp)
+                        fetchPlayerResponse(
+                            ANDROID,
+                            videoId,
+                            playlistId,
+                            cpn,
+                            signatureTimestamp,
+                            timeoutMs = FALLBACK_PLAYER_REQUEST_TIMEOUT_MS,
+                        )
                     } catch (altError: CancellationException) {
                         directDeferred?.cancel()
                         bgWebRemixDeferred?.cancel()
@@ -2457,26 +2618,39 @@ class YouTube {
                 return@runCatching Triple(cpn, tempRes.asLiveStream(liveHlsUrl), MediaType.Video)
             }
 
-            if (DirectAudioFastPathState.isDefinitiveContentUnavailable(
-                    tempRes.playabilityStatus.status,
-                    tempRes.playabilityStatus.reason,
+            val earlyOrCombinedDirect =
+                immediateFallbackOutcome
+                    ?: directDeferred?.let { deferred ->
+                        if (deferred.isCompleted) {
+                            deferred.await()
+                        } else if (tempRes.playabilityStatus.status != "OK") {
+                            withTimeoutOrNull(400L) { deferred.await() }
+                        } else {
+                            null
+                        }
+                    }
+            if (earlyOrCombinedDirect is DirectAudioOutcome.Failure && immediateFallbackOutcome == null) {
+                vrFailurePrefix = "visionos:${earlyOrCombinedDirect.reason}/${earlyOrCombinedDirect.elapsedMs}ms"
+            }
+
+            if (DirectAudioFastPathState.isCombinedContentUnavailable(
+                    visionOsReason = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.reason,
+                    visionOsMessage = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.message,
+                    webStatus = tempRes.playabilityStatus.status,
+                    webReason = tempRes.playabilityStatus.reason,
                 )
             ) {
-                val directOutcome =
-                    immediateFallbackOutcome
-                        ?: directDeferred?.let { deferred ->
-                            withTimeoutOrNull(400L) { deferred.await() }
-                        }
-                val directUnplayable =
-                    directOutcome is DirectAudioOutcome.Failure &&
-                        directOutcome.reason == "unplayable"
-                if (directUnplayable) {
+                val directConfirmedOrSkipped =
+                    earlyOrCombinedDirect == null ||
+                        (earlyOrCombinedDirect is DirectAudioOutcome.Failure && earlyOrCombinedDirect.reason == "unplayable")
+                if (directConfirmedOrSkipped) {
                     directDeferred?.cancel()
                     streamsDeferred.cancel()
+                    StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
                     val tierSummary = vrFailurePrefix ?: "visionos:unplayable"
                     Logger.w(
                         "PlayTiming",
-                        "id=$videoId fail post=${playerResponseMs}ms extractor=0ms tier=[$tierSummary] alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
+                        "id=$videoId fail post=${playerResponseMs}ms extractor=0ms tier=[$tierSummary] web=${tempRes.playabilityStatus.status} alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
                     )
                     throw noStreamFailure(videoId, tempRes, extractorProducedStreams = false)
                 }
@@ -2543,6 +2717,18 @@ class YouTube {
             // The retries below pair the extractor's URLs onto another response, so they
             // only make sense when the extractor produced URLs at all.
             var altRes: PlayerResponse? = null
+            var botCheckDetected =
+                DirectAudioFastPathState.isBotCheck(
+                    tempRes.playabilityStatus.status,
+                    tempRes.playabilityStatus.reason,
+                ) ||
+                    (
+                        earlyOrCombinedDirect is DirectAudioOutcome.Failure &&
+                            (
+                                DirectAudioFastPathState.isBotCheck("LOGIN_REQUIRED", earlyOrCombinedDirect.message) ||
+                                    (earlyOrCombinedDirect.reason == "login_required" && StreamHealthRegistry.isBotCheckActive())
+                            )
+                    )
             if (response == null && streams.isEmpty()) {
                 fun firstDirectAudioUrl(res: PlayerResponse): String? =
                     res.streamingData
@@ -2604,7 +2790,12 @@ class YouTube {
                     // mobile+cookie combinations (including Made-for-Kids and LOGIN_REQUIRED
                     // tracks where anonymous web/VISIONOS extractors fail).
                     val hasLoginCookie = !noLogIn && !cookie.isNullOrBlank()
-                    val fallbackClients = buildDirectFallbackClients(altClientTried, hasLoginCookie)
+                    val fallbackClients =
+                        buildDirectFallbackClients(
+                            altClientTried = altClientTried,
+                            hasLoginCookie = hasLoginCookie,
+                            skipAnonymous = botCheckDetected,
+                        )
                     val fallbackStartedMs = Clock.System.now().toEpochMilliseconds()
                     var consecutiveTransportErrors = 0
                     var fallbackSignatureTimestamp: Int? = null
@@ -2634,6 +2825,7 @@ class YouTube {
                                     cpn,
                                     requestSignatureTimestamp,
                                     setLogin = withLogin,
+                                    timeoutMs = FALLBACK_PLAYER_REQUEST_TIMEOUT_MS,
                                 )
                             } catch (e: CancellationException) {
                                 throw e
@@ -2651,6 +2843,8 @@ class YouTube {
                             break
                         }
                         if (candidate == null && transportFailure) {
+                            NetworkCoordinator.recordTransportFailure(Clock.System.now().toEpochMilliseconds())
+                            NetworkCoordinator.evictAllPools()
                             consecutiveTransportErrors++
                             if (consecutiveTransportErrors >= 2) {
                                 Logger.w(
@@ -2676,6 +2870,14 @@ class YouTube {
                                     Logger.w(TAG, "${client.clientName} direct URL unusable for $videoId")
                                 }
                             } else {
+                                if (DirectAudioFastPathState.isBotCheck(
+                                        candidate.playabilityStatus.status,
+                                        candidate.playabilityStatus.reason,
+                                    )
+                                ) {
+                                    botCheckDetected = true
+                                    StreamHealthRegistry.markBotCheck(Clock.System.now().toEpochMilliseconds())
+                                }
                                 Logger.w(
                                     TAG,
                                     "${client.clientName} direct fallback refused $videoId " +
@@ -2708,7 +2910,14 @@ class YouTube {
                     altClientTried = true
                     altRes =
                         try {
-                            fetchPlayerResponse(ANDROID, videoId, playlistId, cpn, signatureTimestamp)
+                            fetchPlayerResponse(
+                                ANDROID,
+                                videoId,
+                                playlistId,
+                                cpn,
+                                signatureTimestamp,
+                                timeoutMs = FALLBACK_PLAYER_REQUEST_TIMEOUT_MS,
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -2758,6 +2967,8 @@ class YouTube {
             }
             if (response != null) {
                 decodedSigResponse = response
+                StreamHealthRegistry.clearBotCheck()
+                NetworkCoordinator.clearTransportFailure()
                 Logger.d(TAG, "YouTube Player found URL")
             } else {
                 Logger.d(TAG, "YouTube Player no URL found")
@@ -2769,11 +2980,26 @@ class YouTube {
                         .joinToString(" -> ")
                         .ifEmpty { "none" }
             if (decodedSigResponse == null) {
+                val finalResponse = altRes ?: tempRes
+                if (DirectAudioFastPathState.isCombinedContentUnavailable(
+                        visionOsReason = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.reason,
+                        visionOsMessage = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.message,
+                        webStatus = finalResponse.playabilityStatus.status,
+                        webReason = finalResponse.playabilityStatus.reason,
+                    )
+                ) {
+                    StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
+                }
                 Logger.w(
                     "PlayTiming",
-                    "id=$videoId fail post=${playerResponseMs}ms extractor=${extractorMs}ms tier=[$tierSummary] alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
+                    "id=$videoId fail post=${playerResponseMs}ms extractor=${extractorMs}ms tier=[$tierSummary] web=${finalResponse.playabilityStatus.status} alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
                 )
-                throw noStreamFailure(videoId, altRes ?: tempRes, extractorProducedStreams = streams.isNotEmpty())
+                throw noStreamFailure(
+                    videoId = videoId,
+                    tempRes = finalResponse,
+                    extractorProducedStreams = streams.isNotEmpty(),
+                    botCheckDetected = botCheckDetected,
+                )
             }
             Logger.i(
                 "PlayTiming",
@@ -3439,46 +3665,13 @@ class YouTube {
         }
 
     /**
-     * Ensure a valid Tidal OAuth token is available, refreshing if expired.
-     * In-memory only — token is re-fetched on each app launch (follows Spotify auth pattern).
-     */
-    private suspend fun ensureTidalToken(): String =
-        tidalTokenMutex.withLock {
-            val now = Clock.System.now().toEpochMilliseconds()
-            val cached = tidalAccessToken
-            if (cached != null && now < tidalTokenExpiresAt) return@withLock cached
-
-            val response = ytMusic.getTidalOAuthToken().body<TidalOAuthResponse>()
-            tidalAccessToken = response.accessToken
-            tidalTokenExpiresAt = now + (response.expiresIn * 1000L) - 60_000L
-            Logger.d("Stream", "Tidal OAuth token refreshed, expires in ${response.expiresIn}s")
-            response.accessToken
-        }
-
-    /**
      * Search Tidal official API for metadata (bpm, key, keyScale).
-     * Token is managed in-memory and auto-refreshed when expired.
+     * Disabled because TIDAL public credentials are blocked (HTTP 429).
      */
     suspend fun searchTidalMetadata(
         query: String,
         durationSeconds: Int,
-    ) = runCatching {
-        val token = ensureTidalToken()
-        val searchRes = ytMusic.searchTidalId(token, query).body<TidalSearchResponse>()
-        val matchedItem =
-            searchRes.tracks
-                ?.items
-                ?.filterNotNull()
-                ?.filter { it.duration?.let { dur -> abs(dur - durationSeconds) <= 1 } ?: false }
-                ?.minByOrNull { abs((it.duration ?: 0) - durationSeconds) }
-                ?: throw Exception("No matching track found")
-        val attrs = matchedItem.audioAnalysisAttributes
-        TidalMetadataResult(
-            bpm = attrs?.bpm?.toDoubleOrNull()?.toInt(),
-            musicKey = attrs?.key,
-            keyScale = attrs?.keyScale,
-        )
-    }
+    ): Result<TidalMetadataResult> = Result.failure(UnsupportedOperationException("TIDAL metadata lookup disabled"))
 
     // Any format carrying a signatureCipher would do; medium Opus is the one YouTube returns for
     // every video, logged in or not, which is why the lookup pins that itag rather than scanning.
@@ -3703,9 +3896,10 @@ class YouTube {
 internal fun buildDirectFallbackClients(
     altClientTried: Boolean,
     hasLoginCookie: Boolean,
+    skipAnonymous: Boolean = false,
 ): List<Pair<YouTubeClient, Boolean>> =
     buildList {
-        if (!altClientTried) add(ANDROID to false)
+        if (!altClientTried && !skipAnonymous) add(ANDROID to false)
         if (hasLoginCookie) {
             add(TVHTML5 to true)
         }

@@ -13,6 +13,7 @@ import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.AlbumItem
 import com.maxrave.logger.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -116,9 +117,12 @@ internal class AlbumRepositoryImpl(
                     .onSuccess { result ->
                         emit(Resource.Success(parseAlbumData(result)))
                     }.onFailure { e ->
+                        if (e is CancellationException) throw e
                         Logger.d(TAG, "getAlbumData -> error: ${e.message}")
                         emit(Resource.Error(e.message.toString()))
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 
@@ -144,9 +148,12 @@ internal class AlbumRepositoryImpl(
                             ),
                         )
                     }.onFailure {
+                        if (it is CancellationException) throw it
                         it.printStackTrace()
                         emit(null)
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 }

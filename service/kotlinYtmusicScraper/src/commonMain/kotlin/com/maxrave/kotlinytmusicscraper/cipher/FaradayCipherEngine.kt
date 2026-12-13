@@ -221,7 +221,14 @@ class FaradayCipherEngine(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            logger.w(TAG, "iframe_api fetch failed", details = mapOf("exceptionType" to error.logType()))
+            val details = mapOf("exceptionType" to error.logType())
+            if (!com.maxrave.common.NetworkCoordinator.isOnline ||
+                com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState.isOfflineNetworkError(error)
+            ) {
+                logger.d(TAG, "iframe_api fetch failed while offline", details = details)
+            } else {
+                logger.w(TAG, "iframe_api fetch failed", details = details)
+            }
             null
         }
 
@@ -301,7 +308,14 @@ class FaradayCipherEngine(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            logger.w(TAG, "player script fetch failed", details = mapOf("exceptionType" to error.logType()))
+            val details = mapOf("exceptionType" to error.logType())
+            if (!com.maxrave.common.NetworkCoordinator.isOnline ||
+                com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState.isOfflineNetworkError(error)
+            ) {
+                logger.d(TAG, "player script fetch failed while offline", details = details)
+            } else {
+                logger.w(TAG, "player script fetch failed", details = details)
+            }
             null
         }
 

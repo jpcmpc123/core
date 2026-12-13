@@ -17,6 +17,9 @@ class StreamResolutionException(
         /** YouTube answered but refused: a playability status other than OK, or an HTTP error status. */
         REFUSED_BY_YOUTUBE,
 
+        /** YouTube temporarily requested an anti-bot login verification for this IP/session. */
+        BOT_CHECK,
+
         /** The track was reached but no playable stream came out of it (gone, not started yet, empty). */
         UNAVAILABLE,
     }

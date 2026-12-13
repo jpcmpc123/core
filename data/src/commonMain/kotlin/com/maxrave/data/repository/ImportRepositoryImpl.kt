@@ -11,6 +11,7 @@ import com.maxrave.domain.repository.ImportProgress
 import com.maxrave.domain.repository.ImportRepository
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.logger.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
@@ -100,6 +101,7 @@ internal class ImportRepositoryImpl(
                 Logger.i(TAG, "import: $result")
                 emit(ImportProgress.Success(result))
             }.onFailure { throwable ->
+                if (throwable is CancellationException) throw throwable
                 Logger.e(TAG, "import: failed while writing - ${throwable.message}")
                 emit(ImportProgress.Error(throwable.message ?: invalidFileMessage))
             }

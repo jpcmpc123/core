@@ -25,6 +25,7 @@ import com.maxrave.common.LOCAL_DEVICE_PLAYLIST_ID
 import com.maxrave.common.LOCAL_PLAYLIST_ID
 import com.maxrave.common.LOCAL_PLAYLIST_ID_SAVED_QUEUE
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.common.SPONSOR_BLOCK_MIN_SEGMENT_SECONDS
 import com.maxrave.common.SPONSOR_BLOCK_SKIP_MARGIN_MS
 import com.maxrave.common.SponsorBlockType
@@ -237,8 +238,21 @@ internal class MediaServiceHandlerImpl(
     private val networkCallback =
         object : ConnectivityManager.NetworkCallback() {
             override fun onLost(network: Network) {
-                networkWasLost = true
-                pendingNetworkRestoredEmit = false
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val active = cm?.activeNetwork
+                val hasOtherInternet =
+                    active != null &&
+                        active != network &&
+                        runCatching {
+                            cm.getNetworkCapabilities(active)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                        }.getOrDefault(false)
+                if (!hasOtherInternet) {
+                    networkWasLost = true
+                    pendingNetworkRestoredEmit = false
+                    NetworkCoordinator.onNetworkChanged(online = false, switched = false, evictPools = true)
+                } else {
+                    NetworkCoordinator.evictAllPools()
+                }
                 // player getters belong on Main — dispatch rather than reading on ConnectivityThread.
                 coroutineScope.launch {
                     if (player.playWhenReady &&
@@ -255,9 +269,17 @@ internal class MediaServiceHandlerImpl(
                 val previousNetwork = lastConnectedNetwork
                 val switchedNetwork = previousNetwork != null && previousNetwork != network
                 lastConnectedNetwork = network
-                if (!networkWasLost && !switchedNetwork) return
+                if (!networkWasLost && !switchedNetwork) {
+                    NetworkCoordinator.isOnline = true
+                    return
+                }
                 val wasLost = networkWasLost
                 networkWasLost = false
+                NetworkCoordinator.onNetworkChanged(
+                    online = true,
+                    switched = switchedNetwork || wasLost,
+                    evictPools = true,
+                )
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 val isValidated =
                     cm?.getNetworkCapabilities(network)
@@ -295,10 +317,14 @@ internal class MediaServiceHandlerImpl(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
-                if (pendingNetworkRestoredEmit &&
-                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                ) {
+                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val isValidated = hasInternet && networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (isValidated) {
+                    NetworkCoordinator.isOnline = true
+                }
+                if (pendingNetworkRestoredEmit && isValidated) {
                     pendingNetworkRestoredEmit = false
+                    NetworkCoordinator.onNetworkChanged(online = true, switched = false, evictPools = false)
                     _networkRestoredEvents.tryEmit(Unit)
                 }
             }
@@ -515,8 +541,20 @@ internal class MediaServiceHandlerImpl(
         // and removed again in release(). A failure here only loses the instant resume; the
         // timed loader retries and stream recovery keep working as before.
         try {
-            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
-                ?.registerDefaultNetworkCallback(networkCallback)
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val active = cm.activeNetwork
+                val caps = active?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+                val initialOnline =
+                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                NetworkCoordinator.isOnline = initialOnline
+                if (active != null) {
+                    lastConnectedNetwork = active
+                } else {
+                    networkWasLost = true
+                }
+                cm.registerDefaultNetworkCallback(networkCallback)
+            }
         } catch (e: Exception) {
             Logger.e(TAG, "Could not register network callback: ${e.message}")
         }
@@ -864,7 +902,7 @@ internal class MediaServiceHandlerImpl(
                                         val secondPart =
                                             ((skip.segment[1] / skip.videoDuration) * 100).toFloat()
                                         if (current in firstPart..secondPart) {
-                                            Logger.w(TAG, "Seek to $secondPart")
+                                            Logger.d(TAG, "Seek to $secondPart")
                                             Logger.d(TAG, "Seek to Cr: $current, First: $firstPart, Second: $secondPart")
                                             val rawTargetMs = (secondPart * trackDurationMs).toLong() / 100 + SPONSOR_BLOCK_SKIP_MARGIN_MS
                                             val targetMs = if (secondPart >= 99f) rawTargetMs else rawTargetMs.coerceAtMost(trackDurationMs)
@@ -884,7 +922,7 @@ internal class MediaServiceHandlerImpl(
                             if (formatTemp != null && formatTemp.expiredTime >= now()) {
                                 println("format in viewModel: $formatTemp")
                                 Logger.d(TAG, "Collect format ${formatTemp.videoId}")
-                                Logger.w(TAG, "Format expire at ${formatTemp.expiredTime}")
+                                Logger.d(TAG, "Format expire at ${formatTemp.expiredTime}")
                                 Logger.i(TAG, "AtrUrl ${formatTemp.playbackTrackingAtrUrl}")
                                 initPlayback(
                                     formatTemp.playbackTrackingVideostatsPlaybackUrl,
@@ -901,13 +939,13 @@ internal class MediaServiceHandlerImpl(
                     combine(dataStoreManager.playbackSpeed, dataStoreManager.pitch) { speed, pitch ->
                         Pair(speed, pitch)
                     }.distinctUntilChanged().collectLatest { pair ->
-                        Logger.w(TAG, "Playback speed: ${pair.first}, Pitch: ${pair.second}")
+                        Logger.d(TAG, "Playback speed: ${pair.first}, Pitch: ${pair.second}")
                         player.playbackParameters =
                             GenericPlaybackParameters(
                                 pair.first,
                                 2f.pow(pair.second.toFloat() / 12),
                             )
-                        Logger.w(TAG, "Playback current speed: ${player.playbackParameters.speed}, Pitch: ${player.playbackParameters.pitch}")
+                        Logger.d(TAG, "Playback current speed: ${player.playbackParameters.speed}, Pitch: ${player.playbackParameters.pitch}")
                         // A speed change shifts the RPC start/end timestamps (Discord renders the bar
                         // from timestamps client-side), so refresh presence while actively playing.
                         if (player.isPlaying) {
@@ -997,6 +1035,7 @@ internal class MediaServiceHandlerImpl(
             } else {
                 mediaItem.mediaId
             }
+        NetworkCoordinator.activeMediaId = videoId
         val track =
             queueData.value.data.listTracks
                 .find { it.videoId == videoId }
@@ -1037,7 +1076,7 @@ internal class MediaServiceHandlerImpl(
         }
         getDataOfNowPlayingTrackStateJob =
             coroutineScope.launch {
-                Logger.w(TAG, "getDataOfNowPlayingState: $videoId")
+                Logger.d(TAG, "getDataOfNowPlayingState: $videoId")
                 pendingInsertSongJob?.takeIf { it.first == videoId }?.second?.join()
                 songRepository.getSongById(videoId).cancellable().singleOrNull().let { songEntity ->
                     if (songEntity != null) {
@@ -1249,7 +1288,7 @@ internal class MediaServiceHandlerImpl(
                                     }
                             }
                         }
-                        Logger.w("Check updateWatchTime", watchTimeList.toString())
+                        Logger.d("Check updateWatchTime", watchTimeList.toString())
                     }
                 }
             }
@@ -1380,7 +1419,7 @@ internal class MediaServiceHandlerImpl(
                         .getSongById(id)
                         .singleOrNull()
                         ?.liked ?: false
-                Logger.w("Check liked", liked.toString())
+                Logger.d("Check liked", liked.toString())
                 _controlState.value = _controlState.value.copy(isLiked = liked)
                 onUpdateNotification.invoke(
                     listOf(
@@ -1488,7 +1527,7 @@ internal class MediaServiceHandlerImpl(
 
     override fun stopProgressUpdate() {
         progressJob?.cancel()
-        Logger.w(TAG, "stopProgressUpdate: ${progressJob?.isActive}")
+        Logger.d(TAG, "stopProgressUpdate: ${progressJob?.isActive}")
     }
 
     override fun stopBufferedUpdate() {
@@ -1700,7 +1739,7 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun toggleLike() {
-        Logger.w(TAG, "toggleLike: ${nowPlayingState.value.mediaItem.mediaId}")
+        Logger.d(TAG, "toggleLike: ${nowPlayingState.value.mediaItem.mediaId}")
         toggleLikeJob?.cancel()
         toggleLikeJob =
             coroutineScope.launch {
@@ -1916,7 +1955,7 @@ internal class MediaServiceHandlerImpl(
             coroutineScope.launch {
                 if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
                     songRepository.insertSong(firstPlayedTrack.toSongEntity()).collect {
-                        Logger.w(TAG, "Inserted song: ${firstPlayedTrack.title}")
+                        Logger.d(TAG, "Inserted song: ${firstPlayedTrack.title}")
                     }
                     clearMediaItems()
                     firstPlayedTrack.durationSeconds?.let {
@@ -1926,7 +1965,7 @@ internal class MediaServiceHandlerImpl(
                     val longId = playlistId.replace(LOCAL_PLAYLIST_ID, "").toLongOrNull() ?: return@launch
                     val localPlaylist = localPlaylistRepository.getLocalPlaylist(longId).lastOrNull()?.data
                     if (localPlaylist != null) {
-                        Logger.w(TAG, "shufflePlaylist: Local playlist track size ${localPlaylist.tracks?.size}")
+                        Logger.d(TAG, "shufflePlaylist: Local playlist track size ${localPlaylist.tracks?.size}")
                         val trackCount = localPlaylist.tracks?.size ?: return@launch
                         val listPosition =
                             (0 until trackCount).toMutableList().apply {
@@ -1961,9 +2000,9 @@ internal class MediaServiceHandlerImpl(
     override fun loadMore() {
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         val playlistId = _queueData.value.data.playlistId ?: return
-        Logger.w("Check loadMore", playlistId.toString())
+        Logger.d("Check loadMore", playlistId.toString())
         val continuation = _queueData.value.data.continuation
-        Logger.w("Check loadMore", continuation.toString())
+        Logger.d("Check loadMore", continuation.toString())
         if (continuation != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
                 coroutineScope.launch {
@@ -1974,7 +2013,7 @@ internal class MediaServiceHandlerImpl(
                     }
                     try {
                         val longId = playlistId.replace(LOCAL_PLAYLIST_ID, "").toLongOrNull() ?: return@launch
-                        Logger.w("Check loadMore", longId.toString())
+                        Logger.d("Check loadMore", longId.toString())
                         if (continuation.startsWith("SHUFFLE")) {
                             val regex = Regex("(?<=SHUFFLE)\\d+(?=_)")
                             var offset = regex.find(continuation)?.value?.toIntOrNull() ?: return@launch
@@ -1992,7 +2031,7 @@ internal class MediaServiceHandlerImpl(
                                     listPosition.subList(from, if (theLastLoad) listPosition.size else 50 * (offset + 1)),
                                 ).lastOrNull()
                                 ?.let { pair ->
-                                    Logger.w("Check loadMore response", pair.size.toString())
+                                    Logger.d("Check loadMore response", pair.size.toString())
                                     val pairIds = pair.map { p -> p.songId }
                                     val indexById = pairIds.withIndex().associate { (i, id) -> id to i }
                                     songRepository
@@ -2061,7 +2100,7 @@ internal class MediaServiceHandlerImpl(
                                             localDateTime,
                                         ).lastOrNull()
                                         ?.let { pair ->
-                                            Logger.w("Check loadMore response", pair.size.toString())
+                                            Logger.d("Check loadMore response", pair.size.toString())
                                             val pairIds = pair.map { p -> p.songId }
                                             val indexById = pairIds.withIndex().associate { (i, id) -> id to i }
                                             songRepository
@@ -2108,7 +2147,7 @@ internal class MediaServiceHandlerImpl(
                                             filter,
                                         ).lastOrNull()
                                         ?.let { pair ->
-                                            Logger.w("Check loadMore response", pair.size.toString())
+                                            Logger.d("Check loadMore response", pair.size.toString())
                                             val pairIds = pair.map { p -> p.songId }
                                             val indexById = pairIds.withIndex().associate { (i, id) -> id to i }
                                             songRepository
@@ -2154,7 +2193,7 @@ internal class MediaServiceHandlerImpl(
                         )
                     }
                     try {
-                        Logger.w(TAG, "Check loadMore continuation $continuation")
+                        Logger.d(TAG, "Check loadMore continuation $continuation")
                         songRepository
                             .getContinueTrack(playlistId, continuation)
                             .lastOrNull()
@@ -2181,13 +2220,13 @@ internal class MediaServiceHandlerImpl(
                                         )
                                     }
                                     if (endlessQueueEnabled) {
-                                        Logger.w(TAG, "loadMore: Endless Queue")
+                                        Logger.d(TAG, "loadMore: Endless Queue")
                                         val lastTrack =
                                             queueData.value.data.listTracks
                                                 .lastOrNull() ?: return@launch
                                         val radioId = "RDAMVM${lastTrack.videoId}"
                                         if (radioId == queueData.value.data.playlistId) {
-                                            Logger.w(TAG, "loadMore: Already in radio mode")
+                                            Logger.d(TAG, "loadMore: Already in radio mode")
                                             return@launch
                                         }
                                         _queueData.update {
@@ -2214,7 +2253,7 @@ internal class MediaServiceHandlerImpl(
                 }
             }
         } else if (endlessQueueEnabled) {
-            Logger.w(TAG, "loadMore: Endless Queue")
+            Logger.d(TAG, "loadMore: Endless Queue")
             val lastTrack =
                 queueData.value.data.listTracks
                     .lastOrNull() ?: return
@@ -2521,8 +2560,8 @@ internal class MediaServiceHandlerImpl(
         val current = if (index != null) tempQueue.getOrNull(index) else null
         chunkedList.forEachIndexed { chunkIdx, list ->
             val catalogMetadata: ArrayList<Track> = arrayListOf()
-            Logger.w("SimpleMediaServiceHandler", "Catalog size: ${tempQueue.size}")
-            Logger.w("SimpleMediaServiceHandler", "Skip index: $index")
+            Logger.d("SimpleMediaServiceHandler", "Catalog size: ${tempQueue.size}")
+            Logger.d("SimpleMediaServiceHandler", "Skip index: $index")
             for (i in list.indices) {
                 val track = list[i]
                 val globalIndex = chunkIdx * 100 + i
@@ -2714,7 +2753,7 @@ internal class MediaServiceHandlerImpl(
                 it.addToIndex(current, index)
             }
         }
-        Logger.w("SimpleMediaServiceHandler", "current queue: ${player.mediaItemCount}")
+        Logger.d("SimpleMediaServiceHandler", "current queue: ${player.mediaItemCount}")
         return true
     }
 
@@ -3138,7 +3177,8 @@ internal class MediaServiceHandlerImpl(
         }
 
     override fun release() {
-        Logger.w("ServiceHandler", "Starting release process")
+        Logger.d("ServiceHandler", "Starting release process")
+        NetworkCoordinator.activeMediaId = null
         try {
             if (discordRPC?.isRpcRunning() == true) {
                 discordRPC?.closeRPC()
@@ -3198,7 +3238,7 @@ internal class MediaServiceHandlerImpl(
             coroutineScope.cancel()
             backgroundScope.cancel()
 
-            Logger.w("ServiceHandler", "Handler released successfully. Scope active: ${coroutineScope.isActive}")
+            Logger.d("ServiceHandler", "Handler released successfully. Scope active: ${coroutineScope.isActive}")
         } catch (e: Exception) {
             Logger.e("ServiceHandler", "Error during release ${e.message}")
         }
@@ -3364,7 +3404,7 @@ internal class MediaServiceHandlerImpl(
     ) {
         val nextBaseId = mediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)?.takeIf { it.isNotBlank() }
         flushPendingQualityEvictions(keepBaseId = nextBaseId)
-        Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
+        Logger.d(TAG, "Checking current state before transition ${simpleMediaState.value}")
         terminalError = false
         streamRecoveryJob?.cancel()
         streamRecoveryJob = null
@@ -3383,9 +3423,9 @@ internal class MediaServiceHandlerImpl(
         ) {
             mayBeTrackingListeningLocal(lastPlayed, trackedProgressMs)
         }
-        Logger.w(TAG, "Smooth Switching Transition Current Position: ${player.currentPosition}")
+        Logger.d(TAG, "Smooth Switching Transition Current Position: ${player.currentPosition}")
         mayBeNormalizeVolume()
-        Logger.w(TAG, "REASON onMediaItemTransition: $reason")
+        Logger.d(TAG, "REASON onMediaItemTransition: $reason")
         Logger.d(TAG, "Media Item Transition Media Item: ${mediaItem?.metadata?.title}")
         if (mediaItem?.mediaId != _nowPlaying.value?.mediaId) {
             _nowPlaying.value = mediaItem
@@ -3394,10 +3434,11 @@ internal class MediaServiceHandlerImpl(
             _activeAudioTrackInfo.value = null
         }
         if (mediaItem?.mediaId != nowPlayingState.value.mediaItem.mediaId) {
-            Logger.w(TAG, "onMediaItemTransition: ${mediaItem?.mediaId}")
+            Logger.d(TAG, "onMediaItemTransition: ${mediaItem?.mediaId}")
             if (mediaItem != null) {
                 getDataOfNowPlayingState(mediaItem)
             } else {
+                NetworkCoordinator.activeMediaId = null
                 _nowPlayingState.update {
                     NowPlayingTrackState
                         .initial()
@@ -3445,7 +3486,7 @@ internal class MediaServiceHandlerImpl(
                 return@launch
             }
             val percent = (currentPositionMillis / (song.durationSeconds * 1000f))
-            Logger.w(TAG, "${song.title} - $currentPositionMillis ms listened, duration: ${song.durationSeconds * 1000} ms, percent: $percent")
+            Logger.d(TAG, "${song.title} - $currentPositionMillis ms listened, duration: ${song.durationSeconds * 1000} ms, percent: $percent")
             if (percent < 0.2f) {
                 Logger.d(TAG, "Not enough listening time for ${song.title}, skipping tracking")
                 return@launch

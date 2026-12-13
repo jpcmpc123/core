@@ -39,6 +39,7 @@ internal class DirectAudioFastPathState(
     private data class Snapshot(
         val trustedUntilMs: Long = 0L,
         val cooldownUntilMs: Long = 0L,
+        val botCheckUntilMs: Long = 0L,
         val consecutiveTransportFailures: Int = 0,
         val servedVideoIds: List<String> = emptyList(),
     )
@@ -46,6 +47,23 @@ internal class DirectAudioFastPathState(
     private val state = MutableStateFlow(Snapshot())
 
     fun isAvailable(nowMs: Long): Boolean = nowMs >= state.value.cooldownUntilMs
+
+    fun isBotCheckActive(nowMs: Long): Boolean = nowMs < state.value.botCheckUntilMs
+
+    fun markBotCheck(
+        nowMs: Long,
+        botCheckCooldownMs: Long = DEFAULT_BOT_CHECK_COOLDOWN_MS,
+    ) {
+        state.update { current ->
+            current.copy(botCheckUntilMs = maxOf(current.botCheckUntilMs, nowMs + botCheckCooldownMs))
+        }
+    }
+
+    fun clearBotCheck() {
+        state.update { current ->
+            if (current.botCheckUntilMs == 0L) current else current.copy(botCheckUntilMs = 0L)
+        }
+    }
 
     fun isTrusted(nowMs: Long): Boolean {
         val current = state.value
@@ -78,6 +96,7 @@ internal class DirectAudioFastPathState(
             current.copy(
                 servedVideoIds = trimmed,
                 consecutiveTransportFailures = 0,
+                botCheckUntilMs = 0L,
             )
         }
     }
@@ -152,6 +171,7 @@ internal class DirectAudioFastPathState(
         const val DEFAULT_TRUST_WINDOW_MS = 5 * 60 * 1000L
         const val DEFAULT_COOLDOWN_MS = 15 * 60 * 1000L
         const val DEFAULT_TRANSPORT_COOLDOWN_MS = 3 * 60 * 1000L
+        const val DEFAULT_BOT_CHECK_COOLDOWN_MS = 90 * 1000L
         const val DEFAULT_TRANSPORT_FAILURE_THRESHOLD = 3
         const val MAX_SERVED_TRACKS = 32
 
@@ -176,68 +196,15 @@ internal class DirectAudioFastPathState(
          * network route. Offline errors are not a YouTube `VISIONOS` refusal and must not trigger a
          * 15-minute fast-path cooldown.
          */
-        fun isOfflineNetworkError(error: Throwable?): Boolean {
-            var current = error
-            var depth = 0
-            while (current != null && depth < 8) {
-                val className = current::class.simpleName.orEmpty()
-                if (className == "UnknownHostException" ||
-                    className == "UnresolvedAddressException" ||
-                    className == "NoRouteToHostException"
-                ) {
-                    return true
-                }
-                val msg = current.message.orEmpty()
-                if (msg.contains("Unable to resolve host", ignoreCase = true) ||
-                    msg.contains("No address associated with hostname", ignoreCase = true) ||
-                    msg.contains("Network is unreachable", ignoreCase = true) ||
-                    msg.contains("ENETUNREACH", ignoreCase = true)
-                ) {
-                    return true
-                }
-                current = current.cause
-                depth++
-            }
-            return false
-        }
+        fun isOfflineNetworkError(error: Throwable?): Boolean =
+            com.maxrave.common.NetworkCoordinator.isOfflineNetworkError(error)
 
         /**
          * Returns true when [error] (or any cause in its chain) reflects a transient transport/4G
          * timeout or socket drop rather than an HTTP rejection (`403`/`404`) or broken cipher table.
          */
-        fun isTransientNetworkError(error: Throwable?): Boolean {
-            if (error == null) return false
-            if (isOfflineNetworkError(error)) return true
-            var current = error
-            var depth = 0
-            while (current != null && depth < 8) {
-                val className = current::class.simpleName.orEmpty()
-                if (className == "SocketTimeoutException" ||
-                    className == "ConnectException" ||
-                    className == "SocketException" ||
-                    className == "InterruptedIOException" ||
-                    className == "SSLException" ||
-                    className == "EOFException" ||
-                    className == "HttpRequestTimeoutException" ||
-                    className == "ConnectTimeoutException"
-                ) {
-                    return true
-                }
-                val msg = current.message.orEmpty()
-                if (msg.contains("timeout", ignoreCase = true) ||
-                    msg.contains("timed out", ignoreCase = true) ||
-                    msg.contains("failed to connect", ignoreCase = true) ||
-                    msg.contains("connection reset", ignoreCase = true) ||
-                    msg.contains("broken pipe", ignoreCase = true) ||
-                    msg.contains("software caused connection abort", ignoreCase = true)
-                ) {
-                    return true
-                }
-                current = current.cause
-                depth++
-            }
-            return false
-        }
+        fun isTransientNetworkError(error: Throwable?): Boolean =
+            com.maxrave.common.NetworkCoordinator.isTransientNetworkError(error)
 
         private val PER_TRACK_CONTENT_EXCEPTION_CLASSES =
             setOf(
@@ -276,19 +243,36 @@ internal class DirectAudioFastPathState(
         private val DEFINITIVE_UNAVAILABLE_REASON_PATTERNS =
             listOf(
                 "this video is not available",
+                "video not available",
                 "o vídeo não está disponível",
                 "o video nao esta disponivel",
+                "este vídeo não está disponível",
+                "este video nao esta disponivel",
+                "vídeo indisponível",
+                "video indisponivel",
                 "video unavailable",
                 "video is unavailable",
                 "private video",
                 "this video is private",
                 "vídeo privado",
                 "has been removed",
+                "this video has been removed",
                 "foi removido",
                 "no longer available",
                 "não está mais disponível",
                 "account associated with this video has been terminated",
                 "copyright",
+            )
+
+        private val BOT_CHECK_REASON_PATTERNS =
+            listOf(
+                "bot",
+                "não é um robô",
+                "nao e um robo",
+                "not a bot",
+                "confirm you're not",
+                "confirm that you're not",
+                "confirm you’re not",
             )
 
         private val RECOVERABLE_RESTRICTION_HINTS =
@@ -330,6 +314,20 @@ internal class DirectAudioFastPathState(
         }
 
         /**
+         * Returns true when InnerTube [status] + [reason] reflect a temporary IP/session anti-bot
+         * verification gate ("Sign in to confirm you're not a bot").
+         */
+        fun isBotCheck(
+            status: String?,
+            reason: String?,
+        ): Boolean {
+            if (status?.uppercase() != "LOGIN_REQUIRED") return false
+            val normalized = reason?.trim()?.lowercase().orEmpty()
+            if (normalized.isEmpty()) return false
+            return BOT_CHECK_REASON_PATTERNS.any { it in normalized }
+        }
+
+        /**
          * Returns true only when InnerTube [status] + [reason] unequivocally state that the video
          * itself is deleted, private, or unavailable (not login/age/region/bot-gated).
          */
@@ -337,12 +335,104 @@ internal class DirectAudioFastPathState(
             status: String?,
             reason: String?,
         ): Boolean {
-            if (status?.uppercase() != "UNPLAYABLE") return false
+            val upper = status?.uppercase()
+            if (upper != "UNPLAYABLE" && upper != "ERROR") return false
             val normalized = reason?.trim()?.lowercase().orEmpty()
             if (normalized.isEmpty()) return false
             if (RECOVERABLE_RESTRICTION_HINTS.any { it in normalized }) return false
             return DEFINITIVE_UNAVAILABLE_REASON_PATTERNS.any { it in normalized }
         }
+
+        /**
+         * Combined verdict across anonymous `VISIONOS` and authenticated `WEB_REMIX`:
+         * - true if `WEB_REMIX` itself states definitive unavailability; or
+         * - true if `VISIONOS` already stated definitive unavailability AND `WEB_REMIX` returned a
+         *   non-`OK`, non-`LOGIN_REQUIRED` playability status (e.g. `UNPLAYABLE`/`ERROR` with
+         *   localized or empty reason).
+         */
+        fun isCombinedContentUnavailable(
+            visionOsReason: String?,
+            visionOsMessage: String?,
+            webStatus: String?,
+            webReason: String?,
+        ): Boolean {
+            if (isDefinitiveContentUnavailable(webStatus, webReason)) return true
+            if (visionOsReason?.lowercase() == "unplayable" &&
+                isDefinitiveContentUnavailable("UNPLAYABLE", visionOsMessage)
+            ) {
+                val upperWeb = webStatus?.uppercase()
+                return upperWeb != null && upperWeb != "OK" && upperWeb != "LOGIN_REQUIRED"
+            }
+            return false
+        }
+    }
+}
+
+/**
+ * Process-wide session health registry for tracks confirmed definitively unavailable and for
+ * transient YouTube anti-bot challenges.
+ */
+object StreamHealthRegistry {
+    private const val DEFINITIVE_UNAVAILABLE_TTL_MS = 30 * 60 * 1000L
+    private const val BOT_CHECK_TTL_MS = 90 * 1000L
+    private const val MAX_UNAVAILABLE_ENTRIES = 64
+
+    private data class HealthState(
+        val unavailableUntilMs: Map<String, Long> = emptyMap(),
+        val botCheckUntilMs: Long = 0L,
+    )
+
+    private val state = MutableStateFlow(HealthState())
+
+    fun markDefinitiveUnavailable(
+        videoId: String,
+        nowMs: Long = kotlin.time.Clock.System.now().toEpochMilliseconds(),
+        ttlMs: Long = DEFINITIVE_UNAVAILABLE_TTL_MS,
+    ) {
+        if (videoId.isBlank()) return
+        val cleanId = videoId.removePrefix(com.maxrave.common.MERGING_DATA_TYPE.VIDEO)
+        state.update { current ->
+            val pruned = current.unavailableUntilMs.filterValues { it > nowMs }.toMutableMap()
+            pruned.remove(cleanId)
+            pruned[cleanId] = nowMs + ttlMs
+            while (pruned.size > MAX_UNAVAILABLE_ENTRIES) {
+                val eldest = pruned.keys.firstOrNull() ?: break
+                pruned.remove(eldest)
+            }
+            current.copy(unavailableUntilMs = pruned)
+        }
+    }
+
+    fun isDefinitiveUnavailable(
+        videoId: String,
+        nowMs: Long = kotlin.time.Clock.System.now().toEpochMilliseconds(),
+    ): Boolean {
+        if (videoId.isBlank()) return false
+        val cleanId = videoId.removePrefix(com.maxrave.common.MERGING_DATA_TYPE.VIDEO)
+        val until = state.value.unavailableUntilMs[cleanId] ?: return false
+        return nowMs < until
+    }
+
+    fun markBotCheck(
+        nowMs: Long = kotlin.time.Clock.System.now().toEpochMilliseconds(),
+        ttlMs: Long = BOT_CHECK_TTL_MS,
+    ) {
+        state.update { current ->
+            current.copy(botCheckUntilMs = maxOf(current.botCheckUntilMs, nowMs + ttlMs))
+        }
+    }
+
+    fun isBotCheckActive(nowMs: Long = kotlin.time.Clock.System.now().toEpochMilliseconds()): Boolean =
+        nowMs < state.value.botCheckUntilMs
+
+    fun clearBotCheck() {
+        state.update { current ->
+            if (current.botCheckUntilMs == 0L) current else current.copy(botCheckUntilMs = 0L)
+        }
+    }
+
+    fun clear() {
+        state.value = HealthState()
     }
 }
 

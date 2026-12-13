@@ -218,6 +218,7 @@ internal class HomeRepositoryImpl(
                                                 ),
                                             )
                                         }.onFailure { err ->
+                                            if (err is CancellationException) throw err
                                             lastError = err
                                         }
                                     if (fetchedContinue) break
@@ -271,6 +272,7 @@ internal class HomeRepositoryImpl(
                         val background = result.background?.musicThumbnailRenderer?.getThumbnailUrl()
                         emit(Resource.Success(Triple(continueParam, prioritized, background)))
                     }.onFailure { error ->
+                        if (error is CancellationException) throw error
                         emit(Resource.Error<Triple<String?, List<HomeItem>, String?>>(error.message.toString()))
                     }
             }.onFailure { error ->
@@ -308,7 +310,10 @@ internal class HomeRepositoryImpl(
         val nowMs = Clock.System.now().toEpochMilliseconds()
         val encoded = encodeQuickPicksSnapshot(shelf, accountKey, nowMs) ?: return
         runCatching { dataStoreManager.putString(CACHED_QUICK_PICKS_KEY, encoded) }
-            .onFailure { e -> Logger.w("Home", "Failed to save Quick picks cache: ${e.message}") }
+            .onFailure { e ->
+                if (e is CancellationException) throw e
+                Logger.w("Home", "Failed to save Quick picks cache: ${e.message}")
+            }
     }
 
     private suspend fun loadCachedQuickPicks(accountKey: String): List<Content> =
@@ -378,6 +383,7 @@ internal class HomeRepositoryImpl(
                     )
                     emit(Resource.Success(newContinueParam to list))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     emit(Resource.Error<Pair<String?, List<HomeItem>>>(it.message.toString()))
                 }
         }.onFailure { error ->
@@ -397,6 +403,7 @@ internal class HomeRepositoryImpl(
                     .onSuccess { result ->
                         emit(Resource.Success<List<HomeItem>>(parseNewRelease(result, newReleaseString, musicVideoString)))
                     }.onFailure { error ->
+                        if (error is CancellationException) throw error
                         emit(Resource.Error<List<HomeItem>>(error.message.toString()))
                     }
             }.onFailure { error ->
@@ -426,6 +433,7 @@ internal class HomeRepositoryImpl(
                             emit(Resource.Error<Chart>("Error"))
                         }
                     }.onFailure { error ->
+                        if (error is CancellationException) throw error
                         emit(Resource.Error<Chart>(error.message.toString()))
                     }
             }.onFailure { error ->
@@ -472,12 +480,15 @@ internal class HomeRepositoryImpl(
                         emit(Resource.Success<Mood>(mood))
                         dataStoreManager.setMoodAndGenresCache(moodJson.encodeToString(mood))
                     }.onFailure { e ->
+                        if (e is CancellationException) throw e
                         // Already showing the cached copy — surfacing an error over it would
                         // replace working content with an error state.
                         if (cached == null) {
                             emit(Resource.Error<Mood>(e.message.toString()))
                         }
                     }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
             }
         }.flowOn(Dispatchers.IO)
 
@@ -532,6 +543,7 @@ internal class HomeRepositoryImpl(
                             emit(Resource.Error<MoodsMomentObject>("Error"))
                         }
                     }.onFailure { e ->
+                        if (e is CancellationException) throw e
                         emit(Resource.Error<MoodsMomentObject>(e.message.toString()))
                     }
             }.onFailure { e ->
@@ -555,6 +567,7 @@ internal class HomeRepositoryImpl(
                             emit(Resource.Error<GenreObject>("Error"))
                         }
                     }.onFailure { e ->
+                        if (e is CancellationException) throw e
                         emit(Resource.Error<GenreObject>(e.message.toString()))
                     }
             }.onFailure { e ->
@@ -593,6 +606,7 @@ internal class HomeRepositoryImpl(
                         ),
                     )
                 }.onFailure { e ->
+                    if (e is CancellationException) throw e
                     emit(Resource.Error<BrowsePage>(e.message.toString()))
                 }
         }.flowOn(Dispatchers.IO)

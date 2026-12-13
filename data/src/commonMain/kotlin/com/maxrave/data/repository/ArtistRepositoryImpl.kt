@@ -128,6 +128,7 @@ internal class ArtistRepositoryImpl(
             }
         return result
             .onFailure {
+                if (it is CancellationException) throw it
                 Logger.w("ArtistRepositoryImpl", "Channel subscription sync failed: ${it.message}")
             }.isSuccess
     }
@@ -163,6 +164,7 @@ internal class ArtistRepositoryImpl(
                             succeeded = true
                             emit(Resource.Success<ArtistBrowse>(parseArtistData(result)))
                         }.onFailure { e ->
+                            if (e is CancellationException) throw e
                             lastError = e
                             Logger.w("Artist", "getArtistData($channelId) failed (attempt ${attempt + 1}/2): ${e.message}")
                         }

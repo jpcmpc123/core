@@ -2,6 +2,7 @@ package com.maxrave.data.repository
 
 import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.common.QUALITY
 import com.maxrave.common.VIDEO_QUALITY
 import com.maxrave.data.db.datasource.LocalDataSource
@@ -23,6 +24,7 @@ import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.AudioVariantResolution
 import com.maxrave.kotlinytmusicscraper.StreamResolutionException
 import com.maxrave.kotlinytmusicscraper.YouTube
+import com.maxrave.kotlinytmusicscraper.extractor.StreamHealthRegistry
 import com.maxrave.kotlinytmusicscraper.extractor.audioTrackRank
 import com.maxrave.kotlinytmusicscraper.extractor.isUrlDurationCompatible
 import com.maxrave.kotlinytmusicscraper.models.MediaType
@@ -72,6 +74,18 @@ internal class StreamRepositoryImpl(
     private var tidalConsecutive429s: Int = 0
     private var tidalStateHydrated: Boolean = false
 
+    private data class PendingPlaybackPing(
+        val playback: String,
+        val atr: String,
+        val watchTime: String,
+        val cpn: String,
+        val playlistId: String?,
+        val createdAtMs: Long,
+    )
+
+    private val pendingPlaybackMutex = Mutex()
+    private val pendingPlaybackPings = ArrayDeque<PendingPlaybackPing>()
+
     private val lastUnrecoverableErrors = MutableStateFlow<Map<String, String>>(emptyMap())
 
     // In-memory snapshot of recently resolved formats so getNewFormat() answers instantaneously
@@ -88,6 +102,14 @@ internal class StreamRepositoryImpl(
     private val trackingJobLock = Any()
     private var trackingResolveSeq = 0L
     private var activeBackgroundTrackingJob: Job? = null
+
+    init {
+        NetworkCoordinator.registerNetworkListener { online, _ ->
+            if (online) {
+                flushPendingPlaybackPingsAsync()
+            }
+        }
+    }
 
     @kotlin.concurrent.Volatile
     private var prefCollectorsStarted = false
@@ -363,6 +385,10 @@ internal class StreamRepositoryImpl(
 
     override suspend fun updateFormat(videoId: String) {
         withContext(Dispatchers.IO) {
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d("UpdateFormat", "Skipping updateFormat for $videoId while offline")
+                return@withContext
+            }
             val existing = formatCache.value[videoId]?.second ?: localDataSource.getNewFormat(videoId)
             existing?.let { oldFormat ->
                 Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")
@@ -458,15 +484,33 @@ internal class StreamRepositoryImpl(
                                     localDataSource.updateNewFormat(updatedFormat)
                                 }
                             }
-                            Logger.w("UpdateFormat", "Updated format for $videoId")
+                            Logger.d("UpdateFormat", "Updated format for $videoId")
                         }.onFailure { throwable ->
-                            Logger.e("UpdateFormat", "Error: ${throwable.message}")
+                            if (throwable is CancellationException) throw throwable
+                            val isOfflineOrBot =
+                                !NetworkCoordinator.isOnline ||
+                                    NetworkCoordinator.isOfflineNetworkError(throwable) ||
+                                    (
+                                        throwable is StreamResolutionException &&
+                                            (
+                                                throwable.reason == StreamResolutionException.Reason.NO_NETWORK ||
+                                                    throwable.reason == StreamResolutionException.Reason.BOT_CHECK
+                                            )
+                                    )
+                            if (isOfflineOrBot) {
+                                Logger.d("UpdateFormat", "Skipped/deferred for $videoId: ${throwable.message}")
+                            } else if (NetworkCoordinator.isTransientNetworkError(throwable)) {
+                                Logger.w("UpdateFormat", "Transient error for $videoId: ${throwable.message}")
+                            } else {
+                                Logger.e("UpdateFormat", "Error: ${throwable.message}")
+                            }
                         }
                 }
             }
         }
     }
 
+    @OptIn(ExperimentalTime::class)
     override fun getStream(
         dataStoreManager: DataStoreManager,
         videoId: String,
@@ -478,6 +522,21 @@ internal class StreamRepositoryImpl(
             ensurePrefCollectors(dataStoreManager)
             lastUnrecoverableErrors.update { current ->
                 if (videoId in current) current - videoId else current
+            }
+            if (StreamHealthRegistry.isDefinitiveUnavailable(videoId)) {
+                val refusal = "Video unavailable (cached): $videoId"
+                lastUnrecoverableErrors.update { current ->
+                    val base =
+                        if (current.size >= 16 && videoId !in current) {
+                            current - current.keys.first()
+                        } else {
+                            current
+                        }
+                    base + (videoId to refusal)
+                }
+                Logger.i("Stream", "Fast-failing definitively unavailable track $videoId")
+                emit(null)
+                return@flow
             }
             val itag =
                 if (isDownloading) {
@@ -851,7 +910,7 @@ internal class StreamRepositoryImpl(
                         // plus an OAuth fetch on the first song of a run — before the stream
                         // URL could be emitted and the player could start, for data nothing
                         // in playback itself needs.
-                        if (!isDownloading && !isVideo && durationSecond != null && data.third == MediaType.Song) {
+                        if (!TIDAL_DISABLED && !isDownloading && !isVideo && durationSecond != null && data.third == MediaType.Song) {
                             fetchTidalMetadataAsync(
                                 videoId = videoId,
                                 title = response.videoDetails?.title ?: "",
@@ -877,7 +936,15 @@ internal class StreamRepositoryImpl(
                         }
                     }.onFailure {
                         if (it is CancellationException) throw it
-                        if (it is StreamResolutionException && it.reason != StreamResolutionException.Reason.NO_NETWORK) {
+                        val isBotCheck = it is StreamResolutionException && it.reason == StreamResolutionException.Reason.BOT_CHECK
+                        val isNoNetwork =
+                            !NetworkCoordinator.isOnline ||
+                                NetworkCoordinator.isOfflineNetworkError(it) ||
+                                (it is StreamResolutionException && it.reason == StreamResolutionException.Reason.NO_NETWORK)
+                        if (it is StreamResolutionException &&
+                            it.reason != StreamResolutionException.Reason.NO_NETWORK &&
+                            it.reason != StreamResolutionException.Reason.BOT_CHECK
+                        ) {
                             val reason = it.message ?: "YouTube refused $videoId"
                             lastUnrecoverableErrors.update { current ->
                                 val base =
@@ -889,8 +956,11 @@ internal class StreamRepositoryImpl(
                                 base + (videoId to reason)
                             }
                         }
-                        it.printStackTrace()
-                        Logger.e("Stream", "Error: ${it.message}")
+                        when {
+                            isNoNetwork -> Logger.w("Stream", "Offline/no-network resolving $videoId: ${it.message}")
+                            isBotCheck -> Logger.w("Stream", "Temporary bot verification resolving $videoId: ${it.message}")
+                            else -> Logger.e("Stream", "Error resolving $videoId: ${it.message}")
+                        }
                         emit(null)
                     }
             } finally {
@@ -900,6 +970,72 @@ internal class StreamRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
+    @OptIn(ExperimentalTime::class)
+    private suspend fun enqueuePendingPlaybackPing(ping: PendingPlaybackPing) {
+        pendingPlaybackMutex.withLock {
+            val cutoffMs = ping.createdAtMs - PENDING_PLAYBACK_PING_TTL_MS
+            while (pendingPlaybackPings.isNotEmpty() && pendingPlaybackPings.first().createdAtMs < cutoffMs) {
+                pendingPlaybackPings.removeFirst()
+            }
+            pendingPlaybackPings.removeAll { it.cpn == ping.cpn }
+            while (pendingPlaybackPings.size >= PENDING_PLAYBACK_PING_MAX) {
+                pendingPlaybackPings.removeFirst()
+            }
+            pendingPlaybackPings.addLast(ping)
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
+    private fun flushPendingPlaybackPingsAsync() {
+        backgroundScope.launch {
+            val toRetry =
+                pendingPlaybackMutex.withLock {
+                    val nowMs = Clock.System.now().toEpochMilliseconds()
+                    val valid = pendingPlaybackPings.filter { nowMs - it.createdAtMs <= PENDING_PLAYBACK_PING_TTL_MS }
+                    pendingPlaybackPings.clear()
+                    valid
+                }
+            if (toRetry.isEmpty()) return@launch
+            for ((index, ping) in toRetry.withIndex()) {
+                if (!NetworkCoordinator.isOnline) {
+                    requeueRemainingPings(toRetry.drop(index))
+                    return@launch
+                }
+                youTube
+                    .initPlayback(ping.playback, ping.atr, ping.watchTime, ping.cpn, ping.playlistId)
+                    .onSuccess {
+                        Logger.d("InitPlayback", "Resent queued playback ping for cpn=${ping.cpn}")
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (NetworkCoordinator.isTransientNetworkError(err)) {
+                            Logger.w("InitPlayback", "Queued playback ping still failing (${err.message}); keeping pending")
+                            requeueRemainingPings(toRetry.drop(index))
+                            return@launch
+                        }
+                    }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
+    private suspend fun requeueRemainingPings(remaining: List<PendingPlaybackPing>) {
+        if (remaining.isEmpty()) return
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        pendingPlaybackMutex.withLock {
+            for (item in remaining) {
+                if (nowMs - item.createdAtMs <= PENDING_PLAYBACK_PING_TTL_MS &&
+                    pendingPlaybackPings.none { it.cpn == item.cpn }
+                ) {
+                    if (pendingPlaybackPings.size >= PENDING_PLAYBACK_PING_MAX) {
+                        pendingPlaybackPings.removeFirst()
+                    }
+                    pendingPlaybackPings.addLast(item)
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
     override fun initPlayback(
         playback: String,
         atr: String,
@@ -908,13 +1044,42 @@ internal class StreamRepositoryImpl(
         playlistId: String?,
     ): Flow<Pair<Int, Float>> =
         flow {
+            if (!NetworkCoordinator.isOnline) {
+                enqueuePendingPlaybackPing(
+                    PendingPlaybackPing(
+                        playback = playback,
+                        atr = atr,
+                        watchTime = watchTime,
+                        cpn = cpn,
+                        playlistId = playlistId,
+                        createdAtMs = Clock.System.now().toEpochMilliseconds(),
+                    ),
+                )
+                Logger.d("InitPlayback", "Queued playback ping while offline (cpn=$cpn)")
+                emit(Pair(0, 0f))
+                return@flow
+            }
             youTube
                 .initPlayback(playback, atr, watchTime, cpn, playlistId)
                 .onSuccess { response ->
                     emit(response)
                 }.onFailure {
                     if (it is CancellationException) throw it
-                    Logger.e("InitPlayback", "Error: ${it.message}")
+                    if (NetworkCoordinator.isTransientNetworkError(it)) {
+                        enqueuePendingPlaybackPing(
+                            PendingPlaybackPing(
+                                playback = playback,
+                                atr = atr,
+                                watchTime = watchTime,
+                                cpn = cpn,
+                                playlistId = playlistId,
+                                createdAtMs = Clock.System.now().toEpochMilliseconds(),
+                            ),
+                        )
+                        Logger.w("InitPlayback", "Transient failure (${it.message}); queued retry for cpn=$cpn")
+                    } else {
+                        Logger.e("InitPlayback", "Error: ${it.message}")
+                    }
                     emit(Pair(0, 0f))
                 }
         }.flowOn(Dispatchers.IO)
@@ -931,9 +1096,12 @@ internal class StreamRepositoryImpl(
                     .onSuccess { response ->
                         emit(response)
                     }.onFailure {
-                        it.printStackTrace()
+                        if (it is CancellationException) throw it
+                        Logger.d("WatchTime", "updateWatchTimeFull failed: ${it.message}")
                         emit(0)
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 
@@ -954,9 +1122,12 @@ internal class StreamRepositoryImpl(
                     ).onSuccess { response ->
                         emit(response)
                     }.onFailure {
-                        it.printStackTrace()
+                        if (it is CancellationException) throw it
+                        Logger.d("WatchTime", "updateWatchTime failed: ${it.message}")
                         emit(0)
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 
@@ -967,19 +1138,25 @@ internal class StreamRepositoryImpl(
                 .onSuccess { data ->
                     emit(Resource.Success(data.map { it.toSponsorSkipSegments() }))
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     emit(Resource.Error(it.message ?: "Unknown error"))
                 }
         }.flowOn(Dispatchers.IO)
 
     override fun getFullMetadata(videoId: String): Flow<Resource<Track>> =
         flow {
-            Logger.w("getFullMetadata", "videoId: $videoId")
+            Logger.d("getFullMetadata", "videoId: $videoId")
             youTube
                 .getFullMetadata(videoId)
                 .onSuccess {
                     emit(Resource.Success(it.toTrack()))
                 }.onFailure {
-                    Logger.e("getFullMetadata", "Error: ${it.message}")
+                    if (it is CancellationException) throw it
+                    if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(it)) {
+                        Logger.d("getFullMetadata", "Offline/deferred for $videoId: ${it.message}")
+                    } else {
+                        Logger.w("getFullMetadata", "Error: ${it.message}")
+                    }
                     emit(Resource.Error(it.message ?: "Unknown error"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -1078,8 +1255,8 @@ internal class StreamRepositoryImpl(
 
     /**
      * The Tidal BPM/key lookup for AutoMix, run in the background after a resolve:
-     * searches Tidal and patches the stored format row once the answer arrives. A miss
-     * or a failure just leaves the fields empty, exactly like a failed inline search did.
+     * searches Tidal and patches the stored format row once the answer arrives. Currently
+     * disabled via [TIDAL_DISABLED] while preserving the implementation and persisted schema.
      */
     @OptIn(ExperimentalTime::class)
     private fun fetchTidalMetadataAsync(
@@ -1088,6 +1265,7 @@ internal class StreamRepositoryImpl(
         author: String,
         durationSecond: Int,
     ) {
+        if (TIDAL_DISABLED) return
         backgroundScope.launch {
             tidalMutex.withLock {
                 ensureTidalCooldownHydrated()
@@ -1174,8 +1352,11 @@ internal class StreamRepositoryImpl(
     }
 
     private companion object {
+        const val TIDAL_DISABLED = true
         const val TIDAL_COOLDOWN_SECONDS = 120
         const val TIDAL_429_STATE_KEY = "tidal_429_state"
+        const val PENDING_PLAYBACK_PING_MAX = 3
+        const val PENDING_PLAYBACK_PING_TTL_MS = 10 * 60 * 1000L
     }
 }
 

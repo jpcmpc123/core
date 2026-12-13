@@ -4,6 +4,7 @@ import com.maxrave.domain.data.model.update.UpdateData
 import com.maxrave.domain.repository.UpdateRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -27,6 +28,7 @@ internal class UpdateRepositoryImpl(
                         ),
                     )
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     emit(Resource.Error<UpdateData>(it.localizedMessage ?: "Unknown error"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -51,6 +53,7 @@ internal class UpdateRepositoryImpl(
                         ),
                     )
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     emit(Resource.Error<UpdateData>(it.localizedMessage ?: "Unknown error"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -60,6 +63,9 @@ internal class UpdateRepositoryImpl(
             youTube
                 .getFdroidSigningKeys()
                 .onSuccess { emit(Resource.Success(it)) }
-                .onFailure { emit(Resource.Error<List<String>>(it.localizedMessage ?: "Unknown error")) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    emit(Resource.Error<List<String>>(it.localizedMessage ?: "Unknown error"))
+                }
         }.flowOn(Dispatchers.IO)
 }

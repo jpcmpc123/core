@@ -176,6 +176,7 @@ internal class PlaylistRepositoryImpl(
                                         Logger.w("Radio", "data: ${data.size}")
                                         count++
                                     }.onFailure {
+                                        if (it is CancellationException) throw it
                                         count = 3
                                     }
                             }
@@ -209,9 +210,12 @@ internal class PlaylistRepositoryImpl(
                             Logger.w("Repository", "playlistBrowse: $playlistBrowse")
                             emit(Resource.Success<Pair<PlaylistBrowse, String?>>(Pair(playlistBrowse, continuation)))
                         }.onFailure { exception ->
+                            if (exception is CancellationException) throw exception
                             exception.printStackTrace()
                             emit(Resource.Error<Pair<PlaylistBrowse, String?>>(exception.message.toString()))
                         }
+                }.onFailure {
+                    if (it is CancellationException) throw it
                 }
             }.flowOn(Dispatchers.IO)
         }
@@ -309,9 +313,12 @@ internal class PlaylistRepositoryImpl(
                             emit(Resource.Error("Continue param is null"))
                         }
                     }.onFailure { e ->
+                        if (e is CancellationException) throw e
                         Logger.e("Playlist Data", e.message ?: "Error")
                         emit(Resource.Error(e.message.toString()))
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 
@@ -421,6 +428,7 @@ internal class PlaylistRepositoryImpl(
                                         values.getPlaylistContinuation()
                                     count++
                                 }.onFailure {
+                                    if (it is CancellationException) throw it
                                     Logger.e("getPlaylistData", "Error: ${it.message}")
                                     continueParam = null
                                     count++
@@ -441,9 +449,12 @@ internal class PlaylistRepositoryImpl(
                             )
                         } ?: emit(Resource.Error<PlaylistBrowse>("Error"))
                     }.onFailure { e ->
+                        if (e is CancellationException) throw e
                         Logger.e("getPlaylistData", e.message ?: "Error")
                         emit(Resource.Error<PlaylistBrowse>(e.message.toString()))
                     }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
         }.flowOn(Dispatchers.IO)
 
@@ -766,6 +777,7 @@ internal class PlaylistRepositoryImpl(
                                     parseNextLibraryPlaylist(nextInput),
                                 )
                             }.onFailure { exception ->
+                                if (exception is CancellationException) throw exception
                                 exception.printStackTrace()
                                 Logger.e("Mixed For You", "Error: ${exception.message}")
                                 continuation = null
@@ -840,6 +852,7 @@ internal class PlaylistRepositoryImpl(
                         }
                     emit(Resource.Success(result))
                 }.onFailure { exception ->
+                    if (exception is CancellationException) throw exception
                     exception.printStackTrace()
                     emit(Resource.Error<List<ChartItem>>(exception.message ?: "Unknown error"))
                 }

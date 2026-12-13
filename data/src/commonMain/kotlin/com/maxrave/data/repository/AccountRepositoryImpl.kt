@@ -7,6 +7,7 @@ import com.maxrave.domain.data.model.account.AccountInfo
 import com.maxrave.domain.repository.AccountRepository
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.logger.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +32,7 @@ internal class AccountRepositoryImpl(
                 .onSuccess {
                     emit(it.map { account -> account.toDomainAccountInfo() })
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     Logger.e(TAG, "getAccountInfo: ${it.message}", it)
                     emit(emptyList())
                 }

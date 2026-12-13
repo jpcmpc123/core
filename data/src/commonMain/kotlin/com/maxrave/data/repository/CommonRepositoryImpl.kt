@@ -1,5 +1,6 @@
 package com.maxrave.data.repository
 
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.data.db.MusicDatabase
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.io.fileSystem
@@ -15,6 +16,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.YouTubeLocale
 import com.maxrave.logger.Logger
 import com.maxrave.spotify.Spotify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -44,6 +46,9 @@ internal class CommonRepositoryImpl(
     private val spotify: Spotify,
     private val aiClient: AiClient,
 ) : CommonRepository {
+    @kotlin.concurrent.Volatile
+    private var remoteConfigFetched = false
+
     @OptIn(ExperimentalTime::class)
     override fun init(
         cookiePath: String,
@@ -172,50 +177,47 @@ internal class CommonRepositoryImpl(
                         }
                     }
                 }
-            // Observe job: push cached TIDAL credentials from DataStore into YouTube.
-            // Only override when non-blank — credentials are not hard-coded, so an empty cache
-            // just leaves TIDAL disabled until the remote config is fetched.
-            val tidalCredentialJob =
-                launch {
-                    combine(
-                        dataStoreManager.tidalClientId,
-                        dataStoreManager.tidalClientSecret,
-                    ) { id, secret -> id to secret }
-                        .distinctUntilChanged()
-                        .collectLatest { (id, secret) ->
-                            if (id.isNotBlank()) youTube.tidalClientId = id
-                            if (secret.isNotBlank()) youTube.tidalClientSecret = secret
-                        }
+            // TIDAL metadata integration is intentionally kept disabled without removing its config keys.
+            youTube.tidalClientId = ""
+            youTube.tidalClientSecret = ""
+            suspend fun fetchRemoteConfigOnce() {
+                if (remoteConfigFetched) return
+                if (!NetworkCoordinator.isOnline) {
+                    Logger.d("RemoteConfig", "Skipped remote config fetch while offline")
+                    return
                 }
-            // Fetch job: pull the latest TIDAL credentials from GitHub raw on each launch
-            // (async, non-blocking). On success we persist into DataStore; the observe job
-            // above then propagates the new values into YouTube reactively.
+                youTube
+                    .getTidalRemoteConfig(dev = isDevBuild)
+                    .onSuccess { config ->
+                        remoteConfigFetched = true
+                        // Home decides the banner from whatever block is saved when its turn
+                        // comes: a fetch that lands first serves this launch, a slower one the
+                        // next. No block means no campaign, so "[]" clears it; an unchanged block
+                        // costs nothing, DataStore skips equal writes.
+                        dataStoreManager.putString(
+                            Promo.cacheKey(isDevBuild),
+                            config.promos?.toString() ?: "[]",
+                        )
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(it)) {
+                            Logger.d("RemoteConfig", "Remote config fetch deferred while offline: ${it.message}")
+                        } else {
+                            Logger.w("RemoteConfig", "Remote config fetch failed: ${it.message}")
+                        }
+                    }
+            }
+            // Fetch job: pull remote promos on launch (and retry once when connectivity returns if started offline).
             val tidalRemoteConfigJob =
                 launch {
-                    youTube
-                        .getTidalRemoteConfig(dev = isDevBuild)
-                        .onSuccess { config ->
-                            // Persist only non-blank fields so a malformed/partial file never
-                            // wipes a previously cached value. No need to diff against the current
-                            // value — the observe job's distinctUntilChanged already prevents
-                            // redundant pushes into YouTube.
-                            config.tidalClientId
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { dataStoreManager.setTidalClientId(it) }
-                            config.tidalClientSecret
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { dataStoreManager.setTidalClientSecret(it) }
-                            // Home decides the banner from whatever block is saved when its turn
-                            // comes: a fetch that lands first serves this launch, a slower one the
-                            // next. No block means no campaign, so "[]" clears it; an unchanged block
-                            // costs nothing, DataStore skips equal writes.
-                            dataStoreManager.putString(
-                                Promo.cacheKey(isDevBuild),
-                                config.promos?.toString() ?: "[]",
-                            )
-                        }.onFailure {
-                            Logger.e("RemoteConfig", "TIDAL remote config fetch failed: ${it.message}")
+                    fetchRemoteConfigOnce()
+                    if (!remoteConfigFetched) {
+                        NetworkCoordinator.registerNetworkListener { online, _ ->
+                            if (online && !remoteConfigFetched) {
+                                coroutineScope.launch { fetchRemoteConfigOnce() }
+                            }
                         }
+                    }
                 }
             val aiClientProviderJob =
                 launch {

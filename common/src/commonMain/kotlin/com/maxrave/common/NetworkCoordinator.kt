@@ -1,0 +1,152 @@
+package com.maxrave.common
+
+import kotlin.concurrent.Volatile
+
+internal expect class CoordinatorLock() {
+    fun <T> withLock(block: () -> T): T
+}
+
+/**
+ * Process-wide connection pool and connectivity coordinator shared across scraper, repository,
+ * and Media3 layers without introducing cross-module dependencies.
+ */
+object NetworkCoordinator {
+    private val lock = CoordinatorLock()
+    private val evictHandlers = mutableListOf<() -> Unit>()
+    private val networkListeners = mutableListOf<(online: Boolean, switched: Boolean) -> Unit>()
+
+    @Volatile
+    var isOnline: Boolean = true
+
+    @Volatile
+    var activeMediaId: String? = null
+
+    @Volatile
+    private var lastTransportFailureMs: Long = 0L
+
+    fun registerEvictHandler(handler: () -> Unit) {
+        lock.withLock {
+            if (handler !in evictHandlers) {
+                evictHandlers.add(handler)
+            }
+        }
+    }
+
+    fun registerNetworkListener(listener: (online: Boolean, switched: Boolean) -> Unit) {
+        lock.withLock {
+            if (listener !in networkListeners) {
+                networkListeners.add(listener)
+            }
+        }
+    }
+
+    fun evictAllPools() {
+        val snapshot = lock.withLock { evictHandlers.toList() }
+        for (handler in snapshot) {
+            runCatching { handler() }
+        }
+    }
+
+    fun onNetworkChanged(
+        online: Boolean,
+        switched: Boolean,
+        evictPools: Boolean = true,
+    ) {
+        isOnline = online
+        if (online || switched) {
+            lastTransportFailureMs = 0L
+        }
+        if (evictPools) {
+            evictAllPools()
+        }
+        val snapshot = lock.withLock { networkListeners.toList() }
+        for (listener in snapshot) {
+            runCatching { listener(online, switched) }
+        }
+    }
+
+    fun recordTransportFailure(nowMs: Long) {
+        lastTransportFailureMs = nowMs
+    }
+
+    fun clearTransportFailure() {
+        lastTransportFailureMs = 0L
+    }
+
+    fun isRecentTransportFailure(
+        nowMs: Long,
+        windowMs: Long = 15_000L,
+    ): Boolean {
+        val last = lastTransportFailureMs
+        return last > 0L && nowMs >= last && (nowMs - last) < windowMs
+    }
+
+    fun isOfflineNetworkError(error: Throwable?): Boolean {
+        var current = error
+        var depth = 0
+        while (current != null && depth < 8) {
+            val className = current::class.simpleName.orEmpty()
+            if (className == "UnknownHostException" ||
+                className == "UnresolvedAddressException" ||
+                className == "NoRouteToHostException"
+            ) {
+                return true
+            }
+            val msg = current.message.orEmpty()
+            if (msg.contains("Unable to resolve host", ignoreCase = true) ||
+                msg.contains("No address associated with hostname", ignoreCase = true) ||
+                msg.contains("Network is unreachable", ignoreCase = true) ||
+                msg.contains("ENETUNREACH", ignoreCase = true)
+            ) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    fun isTransientNetworkError(error: Throwable?): Boolean {
+        if (error == null) return false
+        if (isOfflineNetworkError(error)) return true
+        var current = error
+        var depth = 0
+        while (current != null && depth < 8) {
+            val className = current::class.simpleName.orEmpty()
+            if (className == "SocketTimeoutException" ||
+                className == "ConnectException" ||
+                className == "SocketException" ||
+                className == "InterruptedIOException" ||
+                className == "SSLException" ||
+                className == "EOFException" ||
+                className == "HttpRequestTimeoutException" ||
+                className == "ConnectTimeoutException"
+            ) {
+                return true
+            }
+            val msg = current.message.orEmpty()
+            if (msg.contains("timeout", ignoreCase = true) ||
+                msg.contains("timed out", ignoreCase = true) ||
+                msg.contains("failed to connect", ignoreCase = true) ||
+                msg.contains("connection reset", ignoreCase = true) ||
+                msg.contains("broken pipe", ignoreCase = true) ||
+                msg.contains("software caused connection abort", ignoreCase = true)
+            ) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    fun resetForTest() {
+        lock.withLock {
+            evictHandlers.clear()
+            networkListeners.clear()
+        }
+        isOnline = true
+        activeMediaId = null
+        lastTransportFailureMs = 0L
+    }
+}
