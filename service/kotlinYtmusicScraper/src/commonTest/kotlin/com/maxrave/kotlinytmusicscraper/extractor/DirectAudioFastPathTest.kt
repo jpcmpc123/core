@@ -620,6 +620,61 @@ class DirectAudioFastPathTest {
         assertFalse(StreamHealthRegistry.isBotCheckActive(nowMs = start + 95_000L))
         StreamHealthRegistry.clear()
     }
+
+    @Test
+    fun rejectionCooldownBacksOffAndIsCapped() {
+        val min = 60_000L
+        val state = DirectAudioFastPathState()
+        var now = 0L
+        state.markFailedOrRejected(now)
+        assertFalse(state.isAvailable(now + 15 * min - 1))
+        assertTrue(state.isAvailable(now + 15 * min))
+        now += 15 * min
+        state.markFailedOrRejected(now)
+        assertFalse(state.isAvailable(now + 30 * min - 1))
+        assertTrue(state.isAvailable(now + 30 * min))
+        now += 30 * min
+        state.markFailedOrRejected(now)
+        assertFalse(state.isAvailable(now + 60 * min - 1))
+        assertTrue(state.isAvailable(now + 60 * min))
+        now += 60 * min
+        state.markFailedOrRejected(now) // capped at 60m
+        assertFalse(state.isAvailable(now + 60 * min - 1))
+        assertTrue(state.isAvailable(now + 60 * min))
+    }
+
+    @Test
+    fun successfulHeadResetsRejectionBackoff() {
+        val min = 60_000L
+        val state = DirectAudioFastPathState()
+        state.markFailedOrRejected(0L)
+        state.markFailedOrRejected(15 * min) // 2nd: 30m
+        val at = 45 * min
+        state.markTrusted(at)
+        state.markFailedOrRejected(at + 1)
+        assertTrue(state.isAvailable(at + 1 + 15 * min)) // back to 15m
+    }
+
+    @Test
+    fun clearResetsRejectionBackoff() {
+        val min = 60_000L
+        val state = DirectAudioFastPathState()
+        state.markFailedOrRejected(0L)
+        state.markFailedOrRejected(15 * min)
+        state.clear() // network switch / sign-in change
+        state.markFailedOrRejected(100 * min)
+        assertTrue(state.isAvailable(115 * min))
+    }
+
+    @Test
+    fun streamRejectionOfServedTrackBacksOff() {
+        val min = 60_000L
+        val state = DirectAudioFastPathState()
+        state.recordServed("a")
+        assertTrue(state.onStreamRejected("a", 0L))
+        state.recordServed("b")
+        assertTrue(state.onStreamRejected("b", 15 * min))
+        assertFalse(state.isAvailable(15 * min + 30 * min - 1))
+        assertTrue(state.isAvailable(15 * min + 30 * min))
+    }
 }
-
-

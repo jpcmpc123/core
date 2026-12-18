@@ -29,11 +29,15 @@ import kotlinx.serialization.json.longOrNull
  * - On any rejection (`onStreamRejected` for a `VISIONOS`-served video) or failure/HEAD error,
  *   trust is revoked immediately and `VISIONOS` enters a [cooldownMs] (default 15 minutes)
  *   cooldown so the player falls straight back to `BravePipe` at `t = 0 ms`.
+ * - Consecutive rejections back the cooldown off progressively (`15m → 30m → 60m`, capped at
+ *   [maxCooldownMs]). A successful HEAD probe ([markTrusted]) or [clear] (network switch / sign-in
+ *   change) resets the streak.
  */
 internal class DirectAudioFastPathState(
     private val trustWindowMs: Long = DEFAULT_TRUST_WINDOW_MS,
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
     private val transportCooldownMs: Long = DEFAULT_TRANSPORT_COOLDOWN_MS,
+    private val maxCooldownMs: Long = DEFAULT_MAX_COOLDOWN_MS,
     private val maxServedTracks: Int = MAX_SERVED_TRACKS,
 ) {
     private data class Snapshot(
@@ -41,6 +45,7 @@ internal class DirectAudioFastPathState(
         val cooldownUntilMs: Long = 0L,
         val botCheckUntilMs: Long = 0L,
         val consecutiveTransportFailures: Int = 0,
+        val consecutiveRejections: Int = 0,
         val servedVideoIds: List<String> = emptyList(),
     )
 
@@ -80,6 +85,7 @@ internal class DirectAudioFastPathState(
                 current.copy(
                     trustedUntilMs = nowMs + trustWindowMs,
                     consecutiveTransportFailures = 0,
+                    consecutiveRejections = 0,
                 )
             }
         }
@@ -105,13 +111,19 @@ internal class DirectAudioFastPathState(
 
     fun markFailedOrRejected(nowMs: Long) {
         state.update { current ->
+            val rejections = (current.consecutiveRejections + 1).coerceAtMost(MAX_REJECTION_STREAK)
             current.copy(
                 trustedUntilMs = 0L,
-                cooldownUntilMs = nowMs + cooldownMs,
+                cooldownUntilMs = nowMs + backoffCooldownMs(rejections),
                 consecutiveTransportFailures = 0,
+                consecutiveRejections = rejections,
             )
         }
     }
+
+    /** `cooldownMs`, doubled per consecutive rejection, capped at [maxCooldownMs]. */
+    internal fun backoffCooldownMs(rejections: Int): Long =
+        (cooldownMs * (1L shl (rejections - 1).coerceIn(0, MAX_REJECTION_STREAK))).coerceAtMost(maxCooldownMs)
 
     /**
      * Records a transient transport/network failure (e.g. mobile 4G timeout). Enters a short
@@ -154,10 +166,12 @@ internal class DirectAudioFastPathState(
                 current
             } else {
                 matched = true
+                val rejections = (current.consecutiveRejections + 1).coerceAtMost(MAX_REJECTION_STREAK)
                 current.copy(
                     trustedUntilMs = 0L,
-                    cooldownUntilMs = nowMs + cooldownMs,
+                    cooldownUntilMs = nowMs + backoffCooldownMs(rejections),
                     consecutiveTransportFailures = 0,
+                    consecutiveRejections = rejections,
                     servedVideoIds = current.servedVideoIds.filterNot { it == videoId },
                 )
             }
@@ -172,6 +186,8 @@ internal class DirectAudioFastPathState(
     companion object {
         const val DEFAULT_TRUST_WINDOW_MS = 5 * 60 * 1000L
         const val DEFAULT_COOLDOWN_MS = 15 * 60 * 1000L
+        const val DEFAULT_MAX_COOLDOWN_MS = 60 * 60 * 1000L
+        private const val MAX_REJECTION_STREAK = 8
         const val DEFAULT_TRANSPORT_COOLDOWN_MS = 3 * 60 * 1000L
         const val DEFAULT_BOT_CHECK_COOLDOWN_MS = 90 * 1000L
         const val DEFAULT_TRANSPORT_FAILURE_THRESHOLD = 3

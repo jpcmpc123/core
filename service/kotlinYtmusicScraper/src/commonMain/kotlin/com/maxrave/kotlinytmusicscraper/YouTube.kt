@@ -2237,7 +2237,7 @@ class YouTube {
         }
         val parsed = DirectAudioFastPathParser.parsePlayerJson(rawBody)
         if (parsed == null) {
-            Logger.w(TAG, "VISIONOS response parse failed for $videoId; cooling down for 15m")
+            Logger.w(TAG, "VISIONOS response parse failed for $videoId; cooling down (backoff 15m→30m→60m)")
             invalidateVisionOsVisitorData()
             directAudioFastPath.markFailedOrRejected(Clock.System.now().toEpochMilliseconds())
             return DirectAudioOutcome.Failure("parse_err", elapsed)
@@ -2276,7 +2276,7 @@ class YouTube {
                     is StreamProbeResult.Rejected -> {
                         Logger.w(
                             TAG,
-                            "VISIONOS direct URL rejected (HTTP ${probe.httpCode}) for $videoId; cooling down for 15m",
+                            "VISIONOS direct URL rejected (HTTP ${probe.httpCode}) for $videoId; cooling down (backoff 15m→30m→60m)",
                         )
                         invalidateVisionOsVisitorData()
                         directAudioFastPath.markFailedOrRejected(Clock.System.now().toEpochMilliseconds())
@@ -3890,7 +3890,7 @@ class YouTube {
             }
         if (directAudioFastPath.onStreamRejected(videoId, Clock.System.now().toEpochMilliseconds())) {
             invalidateVisionOsVisitorData()
-            Logger.w(TAG, "VISIONOS stream rejected for $videoId; revoking trust and cooling down for 15m")
+            Logger.w(TAG, "VISIONOS stream rejected for $videoId; revoking trust and cooling down (backoff 15m→30m→60m)")
         }
         ytMusic.onStreamRejected(videoId)
     }

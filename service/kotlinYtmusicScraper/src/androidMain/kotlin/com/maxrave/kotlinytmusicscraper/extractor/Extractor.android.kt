@@ -62,7 +62,10 @@ actual class Extractor {
     private val trustLock = Any()
     private var localTierTrustedUntilMs: Long = 0L
     private var remoteTierTrustedUntilMs: Long = 0L
-    private var braveTierTrustedUntilMs: Long = 0L
+
+    // BravePipe URLs are per track, so one good HEAD proves little for the next track: its trust is
+    // governed by HeadTrustPolicy (HEAD streak + escalating cooldown after a rejection).
+    private val braveHeadTrust = HeadTrustPolicy(nowMs = { SystemClock.elapsedRealtime() })
     private val unverifiedExtracts = LinkedHashMap<String, String>()
 
     // Set when the local tier's stream URLs are rejected (see pipePipeStreams): until this
@@ -104,7 +107,6 @@ actual class Extractor {
             when (tier) {
                 LOCAL_TIER -> now < localTierTrustedUntilMs
                 REMOTE_TIER -> now < remoteTierTrustedUntilMs
-                BRAVE_TIER -> now < braveTierTrustedUntilMs
                 else -> false
             }
         }
@@ -121,7 +123,6 @@ actual class Extractor {
                     remoteTierTrustedUntilMs = until
                     remoteConsecutiveFailures = 0
                 }
-                BRAVE_TIER -> braveTierTrustedUntilMs = until
             }
         }
     }
@@ -131,7 +132,6 @@ actual class Extractor {
             when (tier) {
                 LOCAL_TIER -> localTierTrustedUntilMs = 0L
                 REMOTE_TIER -> remoteTierTrustedUntilMs = 0L
-                BRAVE_TIER -> braveTierTrustedUntilMs = 0L
             }
         }
     }
@@ -193,9 +193,9 @@ actual class Extractor {
         synchronized(trustLock) {
             localTierTrustedUntilMs = 0L
             remoteTierTrustedUntilMs = 0L
-            braveTierTrustedUntilMs = 0L
             unverifiedExtracts.clear()
         }
+        braveHeadTrust.reset()
         localTierBrokenUntilMs = 0L
         remoteTierBrokenUntilMs = 0L
         localConsecutiveFailures = 0
@@ -205,11 +205,16 @@ actual class Extractor {
     actual fun onStreamRejected(videoId: String) {
         val rejectedTier =
             synchronized(trustLock) {
-                val tier = unverifiedExtracts.remove(videoId) ?: return
+                val tier = unverifiedExtracts.remove(videoId)
+                if (tier == null) {
+                    // Not delivered with head=skip, but a retry of it must still be HEAD-verified.
+                    braveHeadTrust.noteRejected(videoId)
+                    return
+                }
                 when (tier) {
                     LOCAL_TIER -> localTierTrustedUntilMs = 0L
                     REMOTE_TIER -> remoteTierTrustedUntilMs = 0L
-                    BRAVE_TIER -> braveTierTrustedUntilMs = 0L
+                    BRAVE_TIER -> braveHeadTrust.onSkippedStreamRejected(videoId)
                 }
                 tier
             }
@@ -654,7 +659,7 @@ actual class Extractor {
             }
             val headDetail: String
             val unverifiedTier: String?
-            if (isTierTrusted(BRAVE_TIER)) {
+            if (braveHeadTrust.canSkipHead(videoId)) {
                 headDetail = "head=skip"
                 unverifiedTier = BRAVE_TIER
             } else {
@@ -667,12 +672,12 @@ actual class Extractor {
                 }
                 when (probeResult) {
                     StreamProbeResult.Reachable -> {
-                        markTierTrusted(BRAVE_TIER)
+                        braveHeadTrust.onHeadOk()
                         headDetail = "head=${headMs}ms"
                         unverifiedTier = null
                     }
                     is StreamProbeResult.Rejected -> {
-                        clearTierTrust(BRAVE_TIER)
+                        braveHeadTrust.onHeadFailed()
                         attempts.add("$BRAVE_TIER:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms")
                         Logger.d(TAG, "BravePipe stream URL rejected (HTTP ${probeResult.httpCode}) for $videoId")
                         return@runCatching null
@@ -684,6 +689,7 @@ actual class Extractor {
                             onOffline()
                             return@runCatching null
                         }
+                        braveHeadTrust.onHeadFailed()
                         headDetail = "head=timeout_pass(${headMs}ms)"
                         unverifiedTier = BRAVE_TIER
                         Logger.d(
