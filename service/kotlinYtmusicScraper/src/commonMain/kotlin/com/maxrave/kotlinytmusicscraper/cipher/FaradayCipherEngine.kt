@@ -69,6 +69,7 @@ class FaradayCipherEngine(
     private var cachedPlayerId: String? = null
     private var cachedPlayerIdAtMs: Long = 0L
     private var cachedSolver: CachedSolver? = null
+    private val buildFailureUntilMs = mutableMapOf<String, Long>()
 
     private class CachedSolver(
         val playerId: String,
@@ -254,6 +255,14 @@ class FaradayCipherEngine(
                 ?.let { return it.solver }
         }
 
+        val failureKey = "$playerId:$epoch"
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        val blockedUntil = mutex.withLock { buildFailureUntilMs[failureKey] }
+        if (blockedUntil != null && nowMs < blockedUntil) {
+            logger.d(TAG, "solver build skipped (cooldown)", details = mapOf("player" to playerId))
+            return null
+        }
+
         return try {
             val cachedCode = cacheStore?.readPlayerScript(playerId)
             val created =
@@ -284,10 +293,19 @@ class FaradayCipherEngine(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
+            mutex.withLock {
+                buildFailureUntilMs[failureKey] =
+                    Clock.System.now().toEpochMilliseconds() + SOLVER_BUILD_FAILURE_COOLDOWN_MS
+            }
             logger.w(
                 TAG,
                 "solver build failed",
-                details = mapOf("player" to playerId, "exceptionType" to error.logType()),
+                details =
+                    mapOf(
+                        "player" to playerId,
+                        "exceptionType" to error.logType(),
+                        "message" to (error.message?.take(120) ?: ""),
+                    ),
             )
             null
         }
@@ -343,6 +361,7 @@ class FaradayCipherEngine(
         private const val MAX_IFRAME_BYTES = 512 * 1024
         private const val MAX_PLAYER_SCRIPT_BYTES = 8 * 1024 * 1024
         private const val PLAYER_ID_TTL_MS = 30 * 60 * 1000L
+        private const val SOLVER_BUILD_FAILURE_COOLDOWN_MS = 5 * 60 * 1000L
 
         private val PLAYER_HASH_REGEX = Regex("""player\\?/([a-z0-9]{8})\\?/""")
         private val PLAYER_ID_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")

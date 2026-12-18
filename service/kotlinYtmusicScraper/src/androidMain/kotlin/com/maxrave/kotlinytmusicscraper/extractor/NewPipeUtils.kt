@@ -154,9 +154,9 @@ internal object ExtractorCallRegistry {
 private val extractorBaseClient: OkHttpClient by lazy {
     com.maxrave.ktorext.SharedOkHttp.baseClient
         .newBuilder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .build()
 }
 

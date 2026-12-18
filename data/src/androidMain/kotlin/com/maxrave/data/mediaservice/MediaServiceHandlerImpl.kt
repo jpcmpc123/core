@@ -79,6 +79,7 @@ import com.maxrave.domain.mediaservice.handler.RepeatState
 import com.maxrave.domain.mediaservice.handler.SimpleMediaState
 import com.maxrave.domain.mediaservice.handler.SleepTimerState
 import com.maxrave.domain.mediaservice.handler.ToastType
+import com.maxrave.domain.mediaservice.handler.UnrecoverableSkipPolicy
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
@@ -216,6 +217,8 @@ internal class MediaServiceHandlerImpl(
     private var recoveryArmedMediaId: String? = null
 
     private var restoreQueueJob: Job? = null
+    private val unrecoverableSkipPolicy = UnrecoverableSkipPolicy()
+    private var unrecoverableSkipJob: Job? = null
 
     private val equalizerLivePreview = MutableStateFlow<EqualizerConfig?>(null)
 
@@ -1574,21 +1577,33 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.Next -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 resetCrossfade()
                 player.seekToNext()
             }
 
             PlayerEvent.Previous -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 resetCrossfade()
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 resetCrossfade()
                 player.seekToPreviousMediaItem()
             }
 
             PlayerEvent.Stop -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 streamRecoveryJob?.cancel()
                 streamRecoveryJob = null
                 resumeWhenNetworkReturns = false
@@ -2926,6 +2941,9 @@ internal class MediaServiceHandlerImpl(
         userLoadedExplicitly = true
         restoreQueueJob?.cancel()
         loadJob?.cancel()
+        unrecoverableSkipJob?.cancel()
+        unrecoverableSkipJob = null
+        unrecoverableSkipPolicy.reset()
         streamRecoveryJob?.cancel()
         streamRecoveryJob = null
         streamRecoveryAttempts = 0
@@ -3378,6 +3396,7 @@ internal class MediaServiceHandlerImpl(
                 recoveryArmedPositionMs = -1L
                 streamRecoveryJob?.cancel()
                 streamRecoveryJob = null
+                unrecoverableSkipPolicy.reset()
             }
             resumeWhenNetworkReturns = false
             hardwareRecoveryMediaId = null
@@ -3656,7 +3675,27 @@ internal class MediaServiceHandlerImpl(
         } else {
             Logger.w("Player Error", "App is not in foreground, skipping toast")
         }
-        player.pause()
+        if (!error.recoverable &&
+            unrecoverableSkipPolicy.shouldSkip(
+                error = error,
+                hasNext = player.hasNextMediaItem(),
+                repeatMode = player.repeatMode,
+            )
+        ) {
+            Logger.w(
+                "Player Error",
+                "Auto-skipping unrecoverable track ${player.currentMediaItem?.mediaId} " +
+                    "(consecutive=${unrecoverableSkipPolicy.consecutiveSkips})",
+            )
+            unrecoverableSkipJob?.cancel()
+            unrecoverableSkipJob =
+                coroutineScope.launch {
+                    delay(150L)
+                    player.seekToNext()
+                }
+        } else {
+            player.pause()
+        }
     }
 
     private fun isRecoverableStreamError(errorCode: Int): Boolean =

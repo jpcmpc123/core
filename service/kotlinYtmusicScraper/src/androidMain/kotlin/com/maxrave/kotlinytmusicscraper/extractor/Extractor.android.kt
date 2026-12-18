@@ -44,6 +44,7 @@ private const val MAX_UNVERIFIED_TRACKS = 32
 // Delay before hedging PipePipe when BravePipe is slow to answer.
 private const val HEDGE_PIPE_FALLBACK_MS = 3_500L
 private const val PIPE_LOCK_POLL_MS = 50L
+private const val PIPE_LOCK_TIMEOUT_MS = 6_000L
 
 actual class Extractor {
     private class TierExtract(
@@ -253,10 +254,14 @@ actual class Extractor {
                 }
             }
             val attempts = Collections.synchronizedList(mutableListOf<String>())
+            val offlineDetected = AtomicBoolean(!com.maxrave.common.NetworkCoordinator.isOnline)
             var winner: TierExtract? = null
 
             try {
-                if (isCancelled()) return@runWithToken emptyList()
+                if (isCancelled() || offlineDetected.get()) {
+                    if (offlineDetected.get()) attempts.add("offline:skipped")
+                    return@runWithToken emptyList()
+                }
 
                 val localSkipped = localTierSkipped()
                 val remoteSkipped = remoteTierSkipped()
@@ -271,7 +276,7 @@ actual class Extractor {
                 }
 
                 if (localSkipped && remoteSkipped) {
-                    braveStreams(videoId, attempts, isCancelled, bravePerTrackContentRefusal)?.let {
+                    braveStreams(videoId, attempts, { offlineDetected.get() || isCancelled() }, bravePerTrackContentRefusal, offlineDetected)?.let {
                         winner = it
                         ExtractSource.record(videoId, it.sourceLabel)
                         return@runWithToken it.streams
@@ -280,8 +285,14 @@ actual class Extractor {
                     val pipeToken = ExtractorCallRegistry.newChildToken()
                     val braveToken = ExtractorCallRegistry.newChildToken()
                     val raceWon = AtomicBoolean(false)
-                    val isPipeCancelled = { raceWon.get() || isCancelled() }
-                    val isBraveCancelled = { raceWon.get() || isCancelled() }
+                    val isPipeCancelled = { raceWon.get() || offlineDetected.get() || isCancelled() }
+                    val isBraveCancelled = { raceWon.get() || offlineDetected.get() || isCancelled() }
+                    val onOfflineAbort: () -> Unit = {
+                        if (offlineDetected.compareAndSet(false, true)) {
+                            ExtractorCallRegistry.cancel(braveToken)
+                            ExtractorCallRegistry.cancel(pipeToken)
+                        }
+                    }
 
                     ExtractorCallRegistry.registerChild(extractionId, pipeToken)
                     ExtractorCallRegistry.registerChild(extractionId, braveToken)
@@ -291,10 +302,17 @@ actual class Extractor {
                                 racePrimaryWithHedgedFallback(
                                     scope = backgroundScope,
                                     hedgeDelayMs = HEDGE_PIPE_FALLBACK_MS,
-                                    isCancelled = isCancelled,
+                                    isCancelled = { offlineDetected.get() || isCancelled() },
                                     runPrimary = {
                                         ExtractorCallRegistry.runWithToken(braveToken, isBraveCancelled) {
-                                            braveStreams(videoId, attempts, isBraveCancelled, bravePerTrackContentRefusal)
+                                            braveStreams(
+                                                videoId = videoId,
+                                                attempts = attempts,
+                                                isCancelled = isBraveCancelled,
+                                                perTrackContentRefusal = bravePerTrackContentRefusal,
+                                                offlineDetected = offlineDetected,
+                                                onOffline = onOfflineAbort,
+                                            )
                                         }
                                     },
                                     runFallback = {
@@ -310,6 +328,7 @@ actual class Extractor {
                                                         attempts = attempts,
                                                         isCancelled = isPipeCancelled,
                                                         onAudioOnlyResult = collectAudioOnly,
+                                                        onOffline = onOfflineAbort,
                                                     )
                                             }
                                             if (fallbackExtract == null && !localSkipped && !isPipeCancelled()) {
@@ -322,6 +341,7 @@ actual class Extractor {
                                                         attempts = attempts,
                                                         isCancelled = isPipeCancelled,
                                                         onAudioOnlyResult = collectAudioOnly,
+                                                        onOffline = onOfflineAbort,
                                                     )
                                             }
                                             fallbackExtract
@@ -349,17 +369,35 @@ actual class Extractor {
                     }
                 }
 
-                if (!bravePerTrackContentRefusal.get()) {
+                if (!bravePerTrackContentRefusal.get() && !offlineDetected.get()) {
                     if (remoteSkipped && !isCancelled()) {
-                        pipePipeStreams(videoId, REMOTE_TIER, useLocalDecoder = false, requireVideo, attempts, isCancelled, collectAudioOnly)?.let {
+                        pipePipeStreams(
+                            videoId = videoId,
+                            tier = REMOTE_TIER,
+                            useLocalDecoder = false,
+                            requireVideo = requireVideo,
+                            attempts = attempts,
+                            isCancelled = { offlineDetected.get() || isCancelled() },
+                            onAudioOnlyResult = collectAudioOnly,
+                            onOffline = { offlineDetected.set(true) },
+                        )?.let {
                             remoteTierBrokenUntilMs = 0L
                             winner = it
                             ExtractSource.record(videoId, it.sourceLabel)
                             return@runWithToken it.streams
                         }
                     }
-                    if (localSkipped && !isCancelled()) {
-                        pipePipeStreams(videoId, LOCAL_TIER, useLocalDecoder = true, requireVideo, attempts, isCancelled, collectAudioOnly)?.let {
+                    if (localSkipped && !offlineDetected.get() && !isCancelled()) {
+                        pipePipeStreams(
+                            videoId = videoId,
+                            tier = LOCAL_TIER,
+                            useLocalDecoder = true,
+                            requireVideo = requireVideo,
+                            attempts = attempts,
+                            isCancelled = { offlineDetected.get() || isCancelled() },
+                            onAudioOnlyResult = collectAudioOnly,
+                            onOffline = { offlineDetected.set(true) },
+                        )?.let {
                             localTierBrokenUntilMs = 0L
                             winner = it
                             ExtractSource.record(videoId, it.sourceLabel)
@@ -390,6 +428,7 @@ actual class Extractor {
         }
 
     actual fun liveHlsUrl(videoId: String): String? {
+        if (!com.maxrave.common.NetworkCoordinator.isOnline) return null
         // The same three tiers as newPipePlayer, in the same order and for the same reasons.
         if (!localTierSkipped()) {
             pipePipeLiveHlsUrl(videoId, LOCAL_TIER, useLocalDecoder = true)?.let { return it }
@@ -402,7 +441,8 @@ actual class Extractor {
         isCancelled: () -> Boolean,
         block: () -> T,
     ): T? {
-        while (!isCancelled()) {
+        val lockDeadline = SystemClock.elapsedRealtime() + PIPE_LOCK_TIMEOUT_MS
+        while (!isCancelled() && SystemClock.elapsedRealtime() < lockDeadline) {
             if (pipePipeLock.tryLock(PIPE_LOCK_POLL_MS, TimeUnit.MILLISECONDS)) {
                 return try {
                     block()
@@ -457,6 +497,7 @@ actual class Extractor {
         attempts: MutableList<String>,
         isCancelled: () -> Boolean = { false },
         onAudioOnlyResult: (TierExtract) -> Unit = {},
+        onOffline: () -> Unit = {},
     ): TierExtract? {
         val startedAtMs = SystemClock.elapsedRealtime()
         try {
@@ -527,6 +568,11 @@ actual class Extractor {
                         return null
                     }
                     is StreamProbeResult.TransportError -> {
+                        if (probeResult.isOffline) {
+                            attempts.add("$tier:offline/${extractMs}ms")
+                            onOffline()
+                            return null
+                        }
                         headDetail = "head=timeout_pass(${headMs}ms)"
                         unverifiedTier = tier
                         Logger.d(
@@ -551,6 +597,15 @@ actual class Extractor {
             return TierExtract(pipeResult, unverifiedTier, "PipePipe · $label")
         } catch (e: Throwable) {
             val extractMs = SystemClock.elapsedRealtime() - startedAtMs
+            val isOffline =
+                !com.maxrave.common.NetworkCoordinator.isOnline ||
+                    DirectAudioFastPathState.isOfflineNetworkError(e)
+            if (isOffline) {
+                attempts.add("$tier:offline/${extractMs}ms")
+                onOffline()
+                Logger.d(TAG, "PipePipe[$tier] aborted while offline for $videoId: ${e.message}")
+                return null
+            }
             if (isCancelled()) {
                 attempts.add("$tier:cancelled/${extractMs}ms")
                 return null
@@ -575,6 +630,8 @@ actual class Extractor {
         attempts: MutableList<String>,
         isCancelled: () -> Boolean = { false },
         perTrackContentRefusal: AtomicBoolean? = null,
+        offlineDetected: AtomicBoolean? = null,
+        onOffline: () -> Unit = {},
     ): TierExtract? {
         if (isCancelled()) return null
         val startedAtMs = SystemClock.elapsedRealtime()
@@ -621,6 +678,12 @@ actual class Extractor {
                         return@runCatching null
                     }
                     is StreamProbeResult.TransportError -> {
+                        if (probeResult.isOffline) {
+                            attempts.add("$BRAVE_TIER:offline/${extractMs}ms")
+                            offlineDetected?.set(true)
+                            onOffline()
+                            return@runCatching null
+                        }
                         headDetail = "head=timeout_pass(${headMs}ms)"
                         unverifiedTier = BRAVE_TIER
                         Logger.d(
@@ -636,7 +699,15 @@ actual class Extractor {
             TierExtract(braveResult, unverifiedTier, "BravePipe")
         }.onFailure {
             val extractMs = SystemClock.elapsedRealtime() - startedAtMs
-            if (isCancelled()) {
+            val isOffline =
+                !com.maxrave.common.NetworkCoordinator.isOnline ||
+                    DirectAudioFastPathState.isOfflineNetworkError(it)
+            if (isOffline) {
+                offlineDetected?.set(true)
+                onOffline()
+                attempts.add("$BRAVE_TIER:offline/${extractMs}ms")
+                Logger.d(TAG, "BravePipe aborted while offline for $videoId: ${it.message}")
+            } else if (isCancelled()) {
                 attempts.add("$BRAVE_TIER:cancelled/${extractMs}ms")
             } else {
                 if (DirectAudioFastPathState.isPerTrackContentError(it)) {

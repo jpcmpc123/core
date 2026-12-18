@@ -80,9 +80,9 @@ class SimpMusicLyrics {
                 )
             }
             install(ContentEncoding) {
-                brotli(1.0F)
-                gzip(0.9F)
-                deflate(0.8F)
+                gzip(1.0F)
+                deflate(0.9F)
+                brotli(0.7F)
             }
             install(HttpTimeout) {
                 connectTimeoutMillis = 15_000

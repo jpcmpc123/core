@@ -46,7 +46,9 @@ internal class DirectAudioFastPathState(
 
     private val state = MutableStateFlow(Snapshot())
 
-    fun isAvailable(nowMs: Long): Boolean = nowMs >= state.value.cooldownUntilMs
+    fun isAvailable(nowMs: Long): Boolean =
+        nowMs >= state.value.cooldownUntilMs &&
+            nowMs >= state.value.botCheckUntilMs
 
     fun isBotCheckActive(nowMs: Long): Boolean = nowMs < state.value.botCheckUntilMs
 

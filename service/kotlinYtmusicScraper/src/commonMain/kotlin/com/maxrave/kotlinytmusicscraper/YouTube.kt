@@ -194,6 +194,9 @@ private const val DEFINITIVE_WEB_REMIX_WAIT_MS = 1_500L
 /** Total wall-clock budget for serial direct client fallback requests under poor connectivity. */
 private const val DIRECT_FALLBACK_BUDGET_MS = 12_000L
 
+/** Overall cap on BravePipe/PipePipe fallback extraction so slow networks never stall for minutes. */
+private const val EXTRACTOR_OVERALL_TIMEOUT_MS = 10_000L
+
 /** Reuse anonymous VISIONOS visitorData (fetched without session cookies) for up to 30 minutes. */
 private const val VISIONOS_VISITOR_DATA_TTL_MS = 30 * 60 * 1000L
 
@@ -2308,26 +2311,36 @@ class YouTube {
         videoId: String,
         extractionId: Long,
         requireVideo: Boolean,
+        timeoutMs: Long = EXTRACTOR_OVERALL_TIMEOUT_MS,
     ): List<Pair<Int, String>> {
-        val callerContext = coroutineContext
-        val cancelHook =
-            callerContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) ytMusic.cancelExtraction(extractionId)
-            }
         return try {
-            ytMusic.getNewPipePlayer(
-                videoId = videoId,
-                extractionId = extractionId,
-                isCancelled = { !callerContext.isActive },
-                requireVideo = requireVideo,
-            )
+            withTimeoutOrNull(timeoutMs) {
+                val innerContext = coroutineContext
+                val cancelHook =
+                    innerContext[Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) ytMusic.cancelExtraction(extractionId)
+                    }
+                try {
+                    ytMusic.getNewPipePlayer(
+                        videoId = videoId,
+                        extractionId = extractionId,
+                        isCancelled = { !innerContext.isActive },
+                        requireVideo = requireVideo,
+                    )
+                } finally {
+                    cancelHook?.dispose()
+                }
+            } ?: run {
+                ytMusic.cancelExtraction(extractionId)
+                Logger.w(TAG, "Extractor timed out after ${timeoutMs}ms for $videoId; cancelled")
+                emptyList()
+            }
         } catch (e: CancellationException) {
+            ytMusic.cancelExtraction(extractionId)
             throw e
         } catch (e: Exception) {
             Logger.w(TAG, "Extractor failed for $videoId (${e.message}); resolving without it")
             emptyList()
-        } finally {
-            cancelHook?.dispose()
         }
     }
 
@@ -2458,7 +2471,12 @@ class YouTube {
             var streams: List<Pair<Int, String>> = emptyList()
             var response: PlayerResponse? = null
             var vrTierOverride: String? = null
-            var vrFailurePrefix: String? = if (fastPathCooldown) "visionos:cooldown" else null
+            var vrFailurePrefix: String? =
+                when {
+                    !fastPathCooldown -> null
+                    directAudioFastPath.isBotCheckActive(resolveStartMs) -> "visionos:bot_cooldown"
+                    else -> "visionos:cooldown"
+                }
             var immediateFallbackOutcome: DirectAudioOutcome? = null
 
             if (immediateDirectActive && directDeferred != null) {
@@ -2558,9 +2576,14 @@ class YouTube {
                     throw e
                 } catch (e: Exception) {
                     webRemixStatusDeferred.complete(null)
-                    if (DirectAudioFastPathState.isTransientNetworkError(e) &&
-                        !DirectAudioFastPathState.isOfflineNetworkError(e)
-                    ) {
+                    if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                        Logger.d(TAG, "WEB_REMIX player request offline for $videoId (${e.message}); skipping ANDROID fallback")
+                        directDeferred?.cancel()
+                        bgWebRemixDeferred?.cancel()
+                        streamsDeferred.cancel()
+                        throw playerRequestFailure(videoId, e)
+                    }
+                    if (DirectAudioFastPathState.isTransientNetworkError(e)) {
                         NetworkCoordinator.recordTransportFailure(Clock.System.now().toEpochMilliseconds())
                         NetworkCoordinator.evictAllPools()
                     }

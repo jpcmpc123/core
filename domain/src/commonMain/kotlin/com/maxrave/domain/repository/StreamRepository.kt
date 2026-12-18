@@ -76,6 +76,12 @@ interface StreamRepository {
      */
     fun consumeLastUnrecoverableError(videoId: String): String? = null
 
+    /**
+     * Returns true and clears the offline/DNS failure flag recorded for [videoId] during the last
+     * resolution attempt, so callers can defer immediately instead of burning secondary retries.
+     */
+    fun consumeLastOfflineError(videoId: String): Boolean = false
+
     /** Notifies the extractor that a resolved stream for [videoId] failed playback, revoking HEAD trust. */
     fun onStreamRejected(videoId: String) {}
 

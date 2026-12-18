@@ -65,6 +65,7 @@ import com.maxrave.domain.mediaservice.handler.RepeatState
 import com.maxrave.domain.mediaservice.handler.SimpleMediaState
 import com.maxrave.domain.mediaservice.handler.SleepTimerState
 import com.maxrave.domain.mediaservice.handler.ToastType
+import com.maxrave.domain.mediaservice.handler.UnrecoverableSkipPolicy
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
@@ -151,6 +152,8 @@ class JvmMediaPlayerHandlerImpl(
 ) : MediaPlayerHandler,
     MediaPlayerListener {
     private val backgroundScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val unrecoverableSkipPolicy = UnrecoverableSkipPolicy()
+    private var unrecoverableSkipJob: Job? = null
 
     // Smoothing state for the position this handler PUBLISHES. Measured on 2026-09-12: mpv moves
     // `time-pos` only three to four times a second, in steps of 250-500 ms, so the raw number is a
@@ -1215,21 +1218,33 @@ class JvmMediaPlayerHandlerImpl(
             }
 
             PlayerEvent.Next -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 resetCrossfade()
                 player.seekToNext()
             }
 
             PlayerEvent.Previous -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 resetCrossfade()
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 resetCrossfade()
                 player.seekToPreviousMediaItem()
             }
 
             PlayerEvent.Stop -> {
+                unrecoverableSkipJob?.cancel()
+                unrecoverableSkipJob = null
+                unrecoverableSkipPolicy.reset()
                 stopProgressUpdate()
                 player.stop()
                 _nowPlayingState.value = NowPlayingTrackState.initial()
@@ -2574,6 +2589,9 @@ class JvmMediaPlayerHandlerImpl(
             showToast(ToastType.ExplicitContent)
             return
         }
+        unrecoverableSkipJob?.cancel()
+        unrecoverableSkipJob = null
+        unrecoverableSkipPolicy.reset()
         songRepository.insertSong(track.toSongEntity()).singleOrNull()?.let {
             Logger.d(TAG, "Inserted song: ${track.title}")
         }
@@ -2934,6 +2952,7 @@ class JvmMediaPlayerHandlerImpl(
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
+            unrecoverableSkipPolicy.reset()
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
@@ -3092,7 +3111,27 @@ class JvmMediaPlayerHandlerImpl(
 //                } else {
 //                    Logger.w("Player Error", "App is not in foreground, skipping toast")
 //                }
-                player.pause()
+                if (!error.recoverable &&
+                    unrecoverableSkipPolicy.shouldSkip(
+                        error = error,
+                        hasNext = player.hasNextMediaItem(),
+                        repeatMode = player.repeatMode,
+                    )
+                ) {
+                    Logger.w(
+                        "Player Error",
+                        "Auto-skipping unrecoverable track ${player.currentMediaItem?.mediaId} " +
+                            "(consecutive=${unrecoverableSkipPolicy.consecutiveSkips})",
+                    )
+                    unrecoverableSkipJob?.cancel()
+                    unrecoverableSkipJob =
+                        coroutineScope.launch {
+                            delay(150L)
+                            player.seekToNext()
+                        }
+                } else {
+                    player.pause()
+                }
             }
         }
     }

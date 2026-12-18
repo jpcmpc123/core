@@ -161,6 +161,9 @@ class MpvPlayerAdapter(
     private var internalState = InternalState.IDLE
 
     @Volatile
+    private var pendingPlayerError: Pair<String?, Boolean>? = null
+
+    @Volatile
     private var internalPlayWhenReady = true
 
     @Volatile
@@ -1533,6 +1536,8 @@ class MpvPlayerAdapter(
             }
 
             InternalState.ERROR -> {
+                val errorInfo = pendingPlayerError
+                pendingPlayerError = null
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
                 listeners.forEach {
@@ -1540,7 +1545,8 @@ class MpvPlayerAdapter(
                         PlayerError(
                             errorCode = 403,
                             errorCodeName = "ERROR_UNKNOWN",
-                            message = "Can not extract playable URL or playback error",
+                            message = errorInfo?.first ?: "Can not extract playable URL or playback error",
+                            recoverable = errorInfo?.second ?: true,
                         ),
                     )
                 }
@@ -1583,6 +1589,7 @@ class MpvPlayerAdapter(
         currentLoadJob =
             coroutineScope.launch {
                 try {
+                    pendingPlayerError = null
                     transitionToState(InternalState.PREPARING)
 
                     // Notify media item transition (fire-and-forget to avoid
@@ -1609,16 +1616,37 @@ class MpvPlayerAdapter(
                             cachedPrecache.player
                         } else {
                             var source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem) }
-                            if (source == null || source.url.isEmpty()) {
+                            var unrecoverableReason =
+                                if (source == null || source.url.isEmpty()) {
+                                    streamRepository.consumeLastUnrecoverableError(videoId)
+                                } else {
+                                    null
+                                }
+                            val offlineFailure =
+                                if (source == null || source.url.isEmpty()) {
+                                    streamRepository.consumeLastOfflineError(videoId)
+                                } else {
+                                    false
+                                }
+                            if ((source == null || source.url.isEmpty()) && !offlineFailure && unrecoverableReason == null) {
                                 Logger.w(TAG, "First extract failed for $videoId, invalidating and retrying...")
                                 withContext(Dispatchers.IO) {
                                     streamRepository.invalidateFormat(videoId)
                                     streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
                                 }
                                 source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem) }
+                                if (source == null || source.url.isEmpty()) {
+                                    unrecoverableReason = streamRepository.consumeLastUnrecoverableError(videoId)
+                                    streamRepository.consumeLastOfflineError(videoId)
+                                }
                             }
                             if (source == null || source.url.isEmpty()) {
-                                Logger.e(TAG, "Failed to extract playable URL for $videoId after retry")
+                                Logger.e(
+                                    TAG,
+                                    "Failed to extract playable URL for $videoId" +
+                                        (unrecoverableReason?.let { " ($it)" } ?: if (offlineFailure) " (offline)" else " after retry"),
+                                )
+                                pendingPlayerError = unrecoverableReason to (unrecoverableReason == null)
                                 transitionToState(InternalState.ERROR)
                                 return@launch
                             }

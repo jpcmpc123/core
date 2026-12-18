@@ -36,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.math.abs
@@ -63,6 +65,7 @@ internal class StreamRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
     private val cacheRepository: CacheRepository,
+    private val dataStoreManager: DataStoreManager? = null,
 ) : StreamRepository {
     // For work a resolve starts but playback must not wait for (Tidal metadata).
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -87,6 +90,9 @@ internal class StreamRepositoryImpl(
     private val pendingPlaybackPings = ArrayDeque<PendingPlaybackPing>()
 
     private val lastUnrecoverableErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val lastOfflineErrors = MutableStateFlow<Set<String>>(emptySet())
+    private val updateFormatMutex = Mutex()
+    private val inFlightUpdateFormats = mutableSetOf<String>()
 
     // In-memory snapshot of recently resolved formats so getNewFormat() answers instantaneously
     // without waiting for the async Room insert/fsync on the critical first-play path.
@@ -104,6 +110,10 @@ internal class StreamRepositoryImpl(
     private var activeBackgroundTrackingJob: Job? = null
 
     init {
+        dataStoreManager?.let {
+            activeDataStoreManager = it
+            ensurePrefCollectors(it)
+        }
         NetworkCoordinator.registerNetworkListener { online, _ ->
             if (online) {
                 flushPendingPlaybackPingsAsync()
@@ -159,26 +169,15 @@ internal class StreamRepositoryImpl(
     }
 
     private fun hydrateOmvMappingsFromJson(raw: String) {
-        if (raw.isBlank()) return
-        val parsed =
-            runCatching {
-                omvMappingJson.decodeFromString<Map<String, String>>(raw)
-            }.getOrNull() ?: return
-        omvAudioTargetResolver.seedPositiveMappings(parsed)
+        omvAudioTargetResolver.hydratePositiveEntriesJson(raw, omvMappingJson)
     }
 
     private fun persistOmvMappingsAsync(dataStoreManager: DataStoreManager?) {
         val manager = dataStoreManager ?: activeDataStoreManager ?: return
-        val snapshot = omvAudioTargetResolver.snapshotPositiveMappings()
+        val encoded = omvAudioTargetResolver.encodePositiveEntriesJson(omvMappingJson)
         backgroundScope.launch {
             omvMappingPersistMutex.withLock {
                 runCatching {
-                    val encoded =
-                        if (snapshot.isEmpty()) {
-                            ""
-                        } else {
-                            omvMappingJson.encodeToString(snapshot)
-                        }
                     manager.setOmvToAtvMappingJson(encoded)
                 }
             }
@@ -340,31 +339,50 @@ internal class StreamRepositoryImpl(
     override suspend fun prepareAudioStreamForTrack(videoId: String) {
         if (videoId.isBlank() || videoId.startsWith(MERGING_DATA_TYPE.VIDEO)) return
         if (videoId in verifiedAudioIds.value) return
-        if (cachedWatchVideo == DataStoreManager.Values.TRUE) return
+        val manager = activeDataStoreManager ?: dataStoreManager
+        if (manager != null) {
+            ensurePrefCollectors(manager)
+        }
+        val watchVideo = cachedWatchVideo ?: manager?.let { runCatching { it.watchVideoInsteadOfPlayingAudio.first() }.getOrNull() }
+        if (watchVideo == DataStoreManager.Values.TRUE) return
         withContext(Dispatchers.IO) {
+            if (manager != null) {
+                ensureOmvMappingsHydrated(manager)
+            }
             val song = localDataSource.getSong(videoId) ?: return@withContext
             val storedFormat = formatCache.value[videoId]?.second ?: localDataSource.getNewFormat(videoId)
-            val durationMismatch =
-                song.durationSeconds > 0 &&
-                    storedFormat?.lengthSeconds != null &&
-                    abs(storedFormat.lengthSeconds!! - song.durationSeconds) >= 2
-            val omvNeedsUpgrade =
-                song.videoType == MUSIC_VIDEO_TYPE_OMV &&
-                    (storedFormat == null || durationMismatch)
-            if (omvNeedsUpgrade || durationMismatch) {
-                if (storedFormat != null) {
+            val mappedAtv = omvAudioTargetResolver.mappedAtvEntryOf(videoId)
+            if (storedFormat == null) {
+                if (song.videoType == MUSIC_VIDEO_TYPE_OMV && mappedAtv == null) {
+                    cacheRepository.removeCachedSong(videoId)
+                }
+                return@withContext
+            }
+            val decision =
+                evaluateCachedAudioFormatEviction(
+                    songVideoType = song.videoType,
+                    songDurationSec = song.durationSeconds,
+                    formatLengthSec = storedFormat.lengthSeconds,
+                    formatAudioUrl = storedFormat.audioUrl,
+                    mappedAtvEntry = mappedAtv,
+                )
+            when (decision) {
+                CachedAudioFormatDecision.KEEP_VERIFIED -> {
+                    verifiedAudioIds.update { it + videoId }
+                }
+
+                CachedAudioFormatDecision.EVICT_OMV_UPGRADE,
+                CachedAudioFormatDecision.EVICT_DURATION_MISMATCH,
+                -> {
                     Logger.i(
                         "Stream",
                         "Evicting mismatched OMV/duration cache for $videoId " +
-                            "(songType=${song.videoType}, songDur=${song.durationSeconds}s, formatDur=${storedFormat.lengthSeconds}s)",
+                            "(decision=$decision, songType=${song.videoType}, songDur=${song.durationSeconds}s, " +
+                            "formatDur=${storedFormat.lengthSeconds}s, mappedAtv=${mappedAtv?.atvId})",
                     )
                     cacheRepository.removeCachedSong(videoId)
                     invalidateFormat(videoId)
-                } else {
-                    cacheRepository.removeCachedSong(videoId)
                 }
-            } else if (storedFormat != null) {
-                verifiedAudioIds.update { it + videoId }
             }
         }
     }
@@ -383,128 +401,187 @@ internal class StreamRepositoryImpl(
 
     override fun getExtractSource(videoId: String): String? = youTube.getExtractSource(videoId)
 
+    @OptIn(ExperimentalTime::class)
     override suspend fun updateFormat(videoId: String) {
         withContext(Dispatchers.IO) {
-            if (!NetworkCoordinator.isOnline) {
-                Logger.d("UpdateFormat", "Skipping updateFormat for $videoId while offline")
+            val nowMs = Clock.System.now().toEpochMilliseconds()
+            if (!NetworkCoordinator.isOnline || NetworkCoordinator.isRecentTransportFailure(nowMs)) {
+                Logger.d("UpdateFormat", "Skipping updateFormat for $videoId while offline/recent failure")
                 return@withContext
             }
-            val existing = formatCache.value[videoId]?.second ?: localDataSource.getNewFormat(videoId)
-            existing?.let { oldFormat ->
-                Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")
-                Logger.d("Stream", "now: ${now()}")
-                Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(now())}")
-                if (oldFormat.expiredTime.isBefore(now())) {
-                    youTube
-                        .player(
-                            videoId = videoId,
-                            preferredAudioLanguage = cachedPreferredAudioLanguage,
-                            isVideo = false,
-                            expectedDurationSec = oldFormat.lengthSeconds,
-                        )
-                        .onSuccess { triple ->
-                            val response = triple.second
-                            val isLive = response.videoDetails?.isLive == true
-                            LiveStreamRegistry.recordLiveStatus(videoId, isLive)
-                            localDataSource.updateSongLiveStatus(videoId, isLive)
-                            if (isLive) {
-                                localDataSource.updateNewFormat(
-                                    oldFormat.copy(
-                                        expiredTime = now().plusSeconds(-1),
-                                        audioUrl = null,
-                                        videoUrl = null,
-                                    ),
-                                )
-                                return@onSuccess
-                            }
-                            // The renewal must carry the fresh URLs too. It used to extend
-                            // expiredTime and swap the tracking data but keep the old
-                            // audioUrl/videoUrl — URLs that had already expired — so the
-                            // row claimed to be valid for hours more while holding dead
-                            // links, and the next play from it met a phantom 403.
-                            val formatList = mutableListOf<PlayerResponse.StreamingData.Format>()
-                            formatList.addAll(
-                                response.streamingData?.formats?.filter { it.url.isNullOrEmpty().not() } ?: emptyList(),
-                            )
-                            formatList.addAll(
-                                response.streamingData?.adaptiveFormats?.filter { it.url.isNullOrEmpty().not() }
-                                    ?: emptyList(),
-                            )
-                            val expectedDur = response.videoDetails?.lengthSeconds?.toIntOrNull() ?: oldFormat.lengthSeconds
-                            val freshAudio =
-                                selectBestAudioFormat(
-                                    formats = formatList,
-                                    requestedItag = oldFormat.itag,
-                                    preferredLanguage = cachedPreferredAudioLanguage,
-                                    expectedDurationSec = expectedDur,
-                                )
-                            val freshVideo =
-                                formatList.find { it.itag == ITAG.VIDEO_720P }
-                                    ?: formatList.find { it.itag == ITAG.VIDEO_360P }
-                                    ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
-                            val hlsManifestUrl = response.streamingData?.hlsManifestUrl
-                            val wasMuxed = oldFormat.audioUrl?.let { youTube.isManifestUrl(it) } == true
-                            val newAudioUrl = if (wasMuxed) hlsManifestUrl else freshAudio?.url
-                            val newVideoUrl = if (wasMuxed) hlsManifestUrl else freshVideo?.url
-                            val expiresIn = response.streamingData?.expiresInSeconds?.toLong() ?: 0L
-                            val newExpiredTime =
-                                if (newAudioUrl != null && expiresIn > 0L) {
-                                    now().plusSeconds(expiresIn)
-                                } else {
-                                    now().plusSeconds(-1)
-                                }
-                            val updatedFormat =
-                                oldFormat.copy(
-                                    expiredTime = newExpiredTime,
-                                    audioUrl = newAudioUrl,
-                                    videoUrl = newVideoUrl,
-                                    contentLength = freshAudio?.contentLength ?: oldFormat.contentLength,
-                                    lengthSeconds = expectedDur ?: oldFormat.lengthSeconds,
-                                    playbackTrackingVideostatsPlaybackUrl =
-                                        response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    playbackTrackingAtrUrl =
-                                        response.playbackTracking?.atrUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    playbackTrackingVideostatsWatchtimeUrl =
-                                        response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    cpn = triple.first,
-                                )
-                            evictIfEncodeChanged(oldFormat, updatedFormat)
-                            val (seq, _) = recordFormatInMemory(updatedFormat)
-                            formatDbMutex.withLock {
-                                if (formatCache.value[videoId]?.first == seq) {
-                                    localDataSource.updateNewFormat(updatedFormat)
-                                }
-                            }
-                            Logger.d("UpdateFormat", "Updated format for $videoId")
-                        }.onFailure { throwable ->
-                            if (throwable is CancellationException) throw throwable
-                            val isOfflineOrBot =
-                                !NetworkCoordinator.isOnline ||
-                                    NetworkCoordinator.isOfflineNetworkError(throwable) ||
-                                    (
-                                        throwable is StreamResolutionException &&
-                                            (
-                                                throwable.reason == StreamResolutionException.Reason.NO_NETWORK ||
-                                                    throwable.reason == StreamResolutionException.Reason.BOT_CHECK
-                                            )
-                                    )
-                            if (isOfflineOrBot) {
-                                Logger.d("UpdateFormat", "Skipped/deferred for $videoId: ${throwable.message}")
-                            } else if (NetworkCoordinator.isTransientNetworkError(throwable)) {
-                                Logger.w("UpdateFormat", "Transient error for $videoId: ${throwable.message}")
+            val acquired =
+                updateFormatMutex.withLock {
+                    if (videoId in inFlightUpdateFormats) {
+                        false
+                    } else {
+                        inFlightUpdateFormats.add(videoId)
+                        true
+                    }
+                }
+            if (!acquired) {
+                Logger.d("UpdateFormat", "Deduplicated concurrent updateFormat for $videoId")
+                return@withContext
+            }
+            try {
+                val manager = activeDataStoreManager ?: dataStoreManager
+                if (manager != null) {
+                    ensurePrefCollectors(manager)
+                    ensureOmvMappingsHydrated(manager)
+                }
+                val existing = formatCache.value[videoId]?.second ?: localDataSource.getNewFormat(videoId)
+                existing?.let { oldFormat ->
+                    Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")
+                    Logger.d("Stream", "now: ${now()}")
+                    Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(now())}")
+                    if (oldFormat.expiredTime.isBefore(now())) {
+                        val mappedAtv = omvAudioTargetResolver.mappedAtvEntryOf(videoId)
+                        val resolveId = mappedAtv?.atvId ?: videoId
+                        val targetExpectedDuration =
+                            if (mappedAtv != null) {
+                                mappedAtv.atvDurationSec ?: oldFormat.lengthSeconds
                             } else {
-                                Logger.e("UpdateFormat", "Error: ${throwable.message}")
+                                oldFormat.lengthSeconds
                             }
+                        val knownType = if (mappedAtv != null) "MUSIC_VIDEO_TYPE_ATV" else null
+                        val playerResult =
+                            withTimeoutOrNull(UPDATE_FORMAT_TIMEOUT_MS) {
+                                youTube.player(
+                                    videoId = resolveId,
+                                    preferredAudioLanguage = cachedPreferredAudioLanguage,
+                                    isVideo = false,
+                                    preferImmediateDirect =
+                                        shouldPreferImmediateDirect(
+                                            isVideo = false,
+                                            muxed = false,
+                                            isLoggedIn = !youTube.cookie.isNullOrBlank(),
+                                            requestedItag = oldFormat.itag,
+                                        ),
+                                    expectedDurationSec = targetExpectedDuration,
+                                    knownMusicVideoType = knownType,
+                                )
+                            }
+                        if (playerResult == null) {
+                            Logger.w(
+                                "UpdateFormat",
+                                "Timed out updating format for $videoId (target=$resolveId) after ${UPDATE_FORMAT_TIMEOUT_MS}ms",
+                            )
+                            return@let
                         }
+                        playerResult
+                            .onSuccess { triple ->
+                                val response = triple.second
+                                val isLive = response.videoDetails?.isLive == true
+                                LiveStreamRegistry.recordLiveStatus(videoId, isLive)
+                                localDataSource.updateSongLiveStatus(videoId, isLive)
+                                if (isLive) {
+                                    localDataSource.updateNewFormat(
+                                        oldFormat.copy(
+                                            expiredTime = now().plusSeconds(-1),
+                                            audioUrl = null,
+                                            videoUrl = null,
+                                        ),
+                                    )
+                                    return@onSuccess
+                                }
+                                // The renewal must carry the fresh URLs too. It used to extend
+                                // expiredTime and swap the tracking data but keep the old
+                                // audioUrl/videoUrl — URLs that had already expired — so the
+                                // row claimed to be valid for hours more while holding dead
+                                // links, and the next play from it met a phantom 403.
+                                val formatList = mutableListOf<PlayerResponse.StreamingData.Format>()
+                                formatList.addAll(
+                                    response.streamingData?.formats?.filter { it.url.isNullOrEmpty().not() } ?: emptyList(),
+                                )
+                                formatList.addAll(
+                                    response.streamingData?.adaptiveFormats?.filter { it.url.isNullOrEmpty().not() }
+                                        ?: emptyList(),
+                                )
+                                val expectedDur = response.videoDetails?.lengthSeconds?.toIntOrNull() ?: oldFormat.lengthSeconds
+                                if (mappedAtv != null && expectedDur != null && expectedDur > 0 && mappedAtv.atvDurationSec != expectedDur) {
+                                    omvAudioTargetResolver.recordPositive(videoId, resolveId, expectedDur)
+                                    persistOmvMappingsAsync(manager)
+                                }
+                                val freshAudio =
+                                    selectBestAudioFormat(
+                                        formats = formatList,
+                                        requestedItag = oldFormat.itag,
+                                        preferredLanguage = cachedPreferredAudioLanguage,
+                                        expectedDurationSec = expectedDur,
+                                    )
+                                val freshVideo =
+                                    formatList.find { it.itag == ITAG.VIDEO_720P }
+                                        ?: formatList.find { it.itag == ITAG.VIDEO_360P }
+                                        ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
+                                val hlsManifestUrl = response.streamingData?.hlsManifestUrl
+                                val wasMuxed = oldFormat.audioUrl?.let { youTube.isManifestUrl(it) } == true
+                                val newAudioUrl = if (wasMuxed) hlsManifestUrl else freshAudio?.url
+                                val newVideoUrl = if (wasMuxed) hlsManifestUrl else freshVideo?.url
+                                val expiresIn = response.streamingData?.expiresInSeconds?.toLong() ?: 0L
+                                val newExpiredTime =
+                                    if (newAudioUrl != null && expiresIn > 0L) {
+                                        now().plusSeconds(expiresIn)
+                                    } else {
+                                        now().plusSeconds(-1)
+                                    }
+                                val updatedFormat =
+                                    oldFormat.copy(
+                                        expiredTime = newExpiredTime,
+                                        audioUrl = newAudioUrl,
+                                        videoUrl = newVideoUrl,
+                                        contentLength = freshAudio?.contentLength ?: oldFormat.contentLength,
+                                        lengthSeconds = expectedDur ?: oldFormat.lengthSeconds,
+                                        playbackTrackingVideostatsPlaybackUrl =
+                                            response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
+                                                "https://s.youtube.com",
+                                                "https://music.youtube.com",
+                                            ),
+                                        playbackTrackingAtrUrl =
+                                            response.playbackTracking?.atrUrl?.baseUrl?.replace(
+                                                "https://s.youtube.com",
+                                                "https://music.youtube.com",
+                                            ),
+                                        playbackTrackingVideostatsWatchtimeUrl =
+                                            response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
+                                                "https://s.youtube.com",
+                                                "https://music.youtube.com",
+                                            ),
+                                        cpn = triple.first,
+                                    )
+                                evictIfEncodeChanged(oldFormat, updatedFormat)
+                                val (seq, _) = recordFormatInMemory(updatedFormat)
+                                formatDbMutex.withLock {
+                                    if (formatCache.value[videoId]?.first == seq) {
+                                        localDataSource.updateNewFormat(updatedFormat)
+                                    }
+                                }
+                                Logger.d("UpdateFormat", "Updated format for $videoId")
+                            }.onFailure { throwable ->
+                                if (throwable is CancellationException) throw throwable
+                                val isOfflineOrBot =
+                                    !NetworkCoordinator.isOnline ||
+                                        NetworkCoordinator.isOfflineNetworkError(throwable) ||
+                                        (
+                                            throwable is StreamResolutionException &&
+                                                (
+                                                    throwable.reason == StreamResolutionException.Reason.NO_NETWORK ||
+                                                        throwable.reason == StreamResolutionException.Reason.BOT_CHECK
+                                                )
+                                        )
+                                if (isOfflineOrBot) {
+                                    Logger.d("UpdateFormat", "Skipped/deferred for $videoId: ${throwable.message}")
+                                } else if (NetworkCoordinator.isTransientNetworkError(throwable)) {
+                                    Logger.w("UpdateFormat", "Transient error for $videoId: ${throwable.message}")
+                                } else {
+                                    Logger.e("UpdateFormat", "Error: ${throwable.message}")
+                                }
+                            }
+                    }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    updateFormatMutex.withLock {
+                        inFlightUpdateFormats.remove(videoId)
+                    }
                 }
             }
         }
@@ -521,6 +598,9 @@ internal class StreamRepositoryImpl(
         flow {
             ensurePrefCollectors(dataStoreManager)
             lastUnrecoverableErrors.update { current ->
+                if (videoId in current) current - videoId else current
+            }
+            lastOfflineErrors.update { current ->
                 if (videoId in current) current - videoId else current
             }
             if (StreamHealthRegistry.isDefinitiveUnavailable(videoId)) {
@@ -613,6 +693,18 @@ internal class StreamRepositoryImpl(
                     persistOmvMappingsAsync(dataStoreManager)
                 }
                 val expectedSongDuration = localSong?.durationSeconds?.takeIf { it > 0 }
+                val primaryExpectedDuration =
+                    if (initialResolveId != videoId) {
+                        initialResolution.mappedAtvDurationSec
+                    } else {
+                        expectedSongDuration
+                    }
+                val primaryMusicVideoType =
+                    if (initialResolveId != videoId) {
+                        "MUSIC_VIDEO_TYPE_ATV"
+                    } else {
+                        localSong?.videoType
+                    }
                 val primaryPlayerResult =
                     youTube.player(
                         initialResolveId,
@@ -620,8 +712,8 @@ internal class StreamRepositoryImpl(
                         preferredAudioLanguage = preferredAudioLanguage,
                         isVideo = isVideo || muxed,
                         preferImmediateDirect = preferImmediate,
-                        expectedDurationSec = expectedSongDuration,
-                        knownMusicVideoType = localSong?.videoType,
+                        expectedDurationSec = primaryExpectedDuration,
+                        knownMusicVideoType = primaryMusicVideoType,
                         sendPlaybackTracking = sendTracking && !isDownloading,
                         backgroundScope = backgroundScope,
                         registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
@@ -631,26 +723,46 @@ internal class StreamRepositoryImpl(
                     if (primaryPlayerResult.isFailure && initialResolveId != videoId) {
                         val failure = primaryPlayerResult.exceptionOrNull()
                         if (failure is CancellationException) throw failure
-                        Logger.w(
-                            "Stream",
-                            "Pre-resolved ATV $initialResolveId failed for $videoId (${failure?.message}); falling back to original ID",
-                        )
-                        omvAudioTargetResolver.evictMapping(videoId)
-                        persistOmvMappingsAsync(dataStoreManager)
-                        initialResolveId = videoId
-                        youTube.player(
-                            videoId,
-                            noLogIn = muxed,
-                            preferredAudioLanguage = preferredAudioLanguage,
-                            isVideo = isVideo || muxed,
-                            preferImmediateDirect = preferImmediate,
-                            expectedDurationSec = expectedSongDuration,
-                            knownMusicVideoType = localSong?.videoType,
-                            sendPlaybackTracking = sendTracking && !isDownloading,
-                            backgroundScope = backgroundScope,
-                            registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
-                            onBackgroundTrackingUpdate = onBgTrackingUpdate,
-                        )
+                        val isNonTargetFailure =
+                            !NetworkCoordinator.isOnline ||
+                                (
+                                    failure != null &&
+                                        (
+                                            NetworkCoordinator.isOfflineNetworkError(failure) ||
+                                                NetworkCoordinator.isTransientNetworkError(failure) ||
+                                                (
+                                                    failure is StreamResolutionException &&
+                                                        (
+                                                            failure.reason == StreamResolutionException.Reason.NO_NETWORK ||
+                                                                failure.reason == StreamResolutionException.Reason.BOT_CHECK
+                                                        )
+                                                )
+                                        )
+                                )
+                        if (isNonTargetFailure) {
+                            primaryPlayerResult
+                        } else {
+                            Logger.w(
+                                "Stream",
+                                "Pre-resolved ATV $initialResolveId failed for $videoId (${failure?.message}); falling back to original ID",
+                            )
+                            omvAudioTargetResolver.evictMapping(videoId)
+                            persistOmvMappingsAsync(dataStoreManager)
+                            initialResolveId = videoId
+                            youTube.player(
+                                videoId,
+                                noLogIn = muxed,
+                                preferredAudioLanguage = preferredAudioLanguage,
+                                isVideo = isVideo || muxed,
+                                preferImmediateDirect = preferImmediate,
+                                expectedDurationSec = expectedSongDuration,
+                                knownMusicVideoType = localSong?.videoType,
+                                sendPlaybackTracking = sendTracking && !isDownloading,
+                                backgroundScope = backgroundScope,
+                                registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
+                                onBackgroundTrackingUpdate = onBgTrackingUpdate,
+                            )
+                        }
                     } else {
                         primaryPlayerResult
                     }
@@ -661,8 +773,17 @@ internal class StreamRepositoryImpl(
                         var response = data.second
                         var isLive = response.videoDetails?.isLive == true
                         val initialDur = response.videoDetails?.lengthSeconds?.toIntOrNull()
+                        if (resolvedSourceId != videoId &&
+                            initialDur != null &&
+                            initialDur > 0 &&
+                            initialResolution.mappedAtvDurationSec != initialDur
+                        ) {
+                            omvAudioTargetResolver.recordPositive(videoId, resolvedSourceId, initialDur)
+                            persistOmvMappingsAsync(dataStoreManager)
+                        }
                         val hasDurationMismatch =
-                            localSong != null &&
+                            resolvedSourceId == videoId &&
+                                localSong != null &&
                                 localSong.durationSeconds > 0 &&
                                 initialDur != null &&
                                 abs(initialDur - localSong.durationSeconds) >= 2
@@ -706,7 +827,7 @@ internal class StreamRepositoryImpl(
                                                     preferredAudioLanguage = preferredAudioLanguage,
                                                     isVideo = false,
                                                     preferImmediateDirect = preferImmediate,
-                                                    expectedDurationSec = expectedSongDuration,
+                                                    expectedDurationSec = null,
                                                     knownMusicVideoType = "MUSIC_VIDEO_TYPE_ATV",
                                                     sendPlaybackTracking = sendTracking && !isDownloading,
                                                     backgroundScope = backgroundScope,
@@ -719,7 +840,7 @@ internal class StreamRepositoryImpl(
                                                         "Upgraded OMV stream $videoId (${initialDur}s) -> ATV $atvId (${atvDur}s)",
                                                     )
                                                     cacheRepository.removeCachedSong(videoId)
-                                                    omvAudioTargetResolver.recordPositive(videoId, atvId)
+                                                    omvAudioTargetResolver.recordPositive(videoId, atvId, atvDur)
                                                     persistOmvMappingsAsync(dataStoreManager)
                                                     resolvedSourceId = atvId
                                                     data = atvData
@@ -941,6 +1062,9 @@ internal class StreamRepositoryImpl(
                             !NetworkCoordinator.isOnline ||
                                 NetworkCoordinator.isOfflineNetworkError(it) ||
                                 (it is StreamResolutionException && it.reason == StreamResolutionException.Reason.NO_NETWORK)
+                        if (isNoNetwork) {
+                            lastOfflineErrors.update { current -> current + videoId }
+                        }
                         if (it is StreamResolutionException &&
                             it.reason != StreamResolutionException.Reason.NO_NETWORK &&
                             it.reason != StreamResolutionException.Reason.BOT_CHECK
@@ -1227,6 +1351,15 @@ internal class StreamRepositoryImpl(
         return message
     }
 
+    override fun consumeLastOfflineError(videoId: String): Boolean {
+        var wasOffline = false
+        lastOfflineErrors.update { current ->
+            wasOffline = videoId in current
+            if (wasOffline) current - videoId else current
+        }
+        return wasOffline
+    }
+
     override fun onStreamRejected(videoId: String) {
         val cleanId = videoId.removePrefix(MERGING_DATA_TYPE.VIDEO)
         youTube.onStreamRejected(cleanId)
@@ -1357,7 +1490,71 @@ internal class StreamRepositoryImpl(
         const val TIDAL_429_STATE_KEY = "tidal_429_state"
         const val PENDING_PLAYBACK_PING_MAX = 3
         const val PENDING_PLAYBACK_PING_TTL_MS = 10 * 60 * 1000L
+        const val UPDATE_FORMAT_TIMEOUT_MS = 12_000L
     }
+}
+
+internal enum class CachedAudioFormatDecision {
+    KEEP_VERIFIED,
+    EVICT_OMV_UPGRADE,
+    EVICT_DURATION_MISMATCH,
+}
+
+internal fun evaluateCachedAudioFormatEviction(
+    songVideoType: String?,
+    songDurationSec: Int,
+    formatLengthSec: Int?,
+    formatAudioUrl: String?,
+    mappedAtvEntry: OmvAudioTargetResolver.PositiveMapping?,
+): CachedAudioFormatDecision {
+    val urlDocId = formatAudioUrl?.let { extractUrlQueryParam(it, "docid") }
+    if (mappedAtvEntry != null) {
+        if (urlDocId != null && urlDocId != mappedAtvEntry.atvId) {
+            return CachedAudioFormatDecision.EVICT_OMV_UPGRADE
+        }
+        val mappedAtvDur = mappedAtvEntry.atvDurationSec
+        val matchesMappedDur =
+            mappedAtvDur != null &&
+                mappedAtvDur > 0 &&
+                formatLengthSec != null &&
+                abs(formatLengthSec - mappedAtvDur) < 2
+        val matchesDocIdAndFormatDur =
+            urlDocId == mappedAtvEntry.atvId &&
+                (mappedAtvDur == null || formatLengthSec == null || abs(formatLengthSec - mappedAtvDur) < 2) &&
+                (formatAudioUrl == null || formatLengthSec == null || isUrlDurationCompatible(formatAudioUrl, formatLengthSec))
+        val matchesLegacyEntry =
+            urlDocId == null &&
+                mappedAtvDur == null &&
+                formatLengthSec != null &&
+                (formatAudioUrl == null || isUrlDurationCompatible(formatAudioUrl, formatLengthSec))
+        if (matchesMappedDur || matchesDocIdAndFormatDur || matchesLegacyEntry) {
+            return CachedAudioFormatDecision.KEEP_VERIFIED
+        }
+    }
+    val durationMismatch =
+        songDurationSec > 0 &&
+            formatLengthSec != null &&
+            abs(formatLengthSec - songDurationSec) >= 2
+    if (durationMismatch) {
+        return CachedAudioFormatDecision.EVICT_DURATION_MISMATCH
+    }
+    return CachedAudioFormatDecision.KEEP_VERIFIED
+}
+
+private fun extractUrlQueryParam(
+    url: String,
+    name: String,
+): String? {
+    val queryStart = url.indexOf('?')
+    if (queryStart < 0 || queryStart + 1 >= url.length) return null
+    val query = url.substring(queryStart + 1).substringBefore('#')
+    for (part in query.split('&')) {
+        val eqIdx = part.indexOf('=')
+        if (eqIdx > 0 && part.substring(0, eqIdx) == name) {
+            return part.substring(eqIdx + 1).takeIf { it.isNotBlank() }
+        }
+    }
+    return null
 }
 
 internal fun parseTidal429State(

@@ -305,9 +305,9 @@ private val mediaServiceModule =
 private const val STORED_URL_EXPIRY_MARGIN_SECONDS = 600L
 
 /** Longest a single stream resolution may take before the load fails into the retry path. */
-private const val STREAM_RESOLVE_TIMEOUT_MS = 25_000L
-private const val PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS = 14_000L
-private const val SECONDARY_RESOLVE_ATTEMPT_TIMEOUT_MS = 10_000L
+private const val STREAM_RESOLVE_TIMEOUT_MS = 15_000L
+private const val PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS = 10_000L
+private const val SECONDARY_RESOLVE_ATTEMPT_TIMEOUT_MS = 4_500L
 
 private val transportRecoveryMutex = Mutex()
 
@@ -387,6 +387,7 @@ private fun provideResolvingDataSourceFactory(
         var dataSpecReturn: DataSpec = dataSpec
         var resolved = false
         var unrecoverableRefusal: String? = null
+        var offlineDetected = false
         val resolveStartedAtNs = System.nanoTime()
         runCancellableStreamResolve(streamResolveCoordinator, videoId, mediaId) {
             withTimeoutOrNull(STREAM_RESOLVE_TIMEOUT_MS) {
@@ -427,6 +428,7 @@ private fun provideResolvingDataSourceFactory(
                 }
 
                 if (!NetworkCoordinator.isOnline) {
+                    offlineDetected = true
                     Logger.w("Stream", "Offline while resolving $mediaId; skipping network resolve")
                     return@withTimeoutOrNull
                 }
@@ -442,6 +444,7 @@ private fun provideResolvingDataSourceFactory(
                             ).lastOrNull()
                     }
 
+                streamRepository.consumeLastOfflineError(videoId)
                 val isBackgroundPreResolve =
                     NetworkCoordinator.activeMediaId != null &&
                         videoId != NetworkCoordinator.activeMediaId &&
@@ -451,9 +454,14 @@ private fun provideResolvingDataSourceFactory(
                     if (isBackgroundPreResolve) {
                         transportRecoveryMutex.withLock {
                             if (!NetworkCoordinator.isOnline) {
+                                offlineDetected = true
                                 null
                             } else {
-                                attemptStreamResolve(PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS)
+                                attemptStreamResolve(PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS).also { url ->
+                                    if (url == null && streamRepository.consumeLastOfflineError(videoId)) {
+                                        offlineDetected = true
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -465,17 +473,23 @@ private fun provideResolvingDataSourceFactory(
                             if (refusal != null) {
                                 unrecoverableRefusal = refusal
                                 null
-                            } else if (NetworkCoordinator.isOnline) {
+                            } else if (streamRepository.consumeLastOfflineError(videoId) || !NetworkCoordinator.isOnline) {
+                                offlineDetected = true
+                                null
+                            } else {
                                 Logger.w("Stream", "Primary stream resolve failed for $mediaId; evicting pools for second chance")
                                 NetworkCoordinator.evictAllPools()
                                 delay(350L)
                                 if (NetworkCoordinator.isOnline) {
-                                    attemptStreamResolve(SECONDARY_RESOLVE_ATTEMPT_TIMEOUT_MS)
+                                    attemptStreamResolve(SECONDARY_RESOLVE_ATTEMPT_TIMEOUT_MS).also { url ->
+                                        if (url == null && (streamRepository.consumeLastOfflineError(videoId) || !NetworkCoordinator.isOnline)) {
+                                            offlineDetected = true
+                                        }
+                                    }
                                 } else {
+                                    offlineDetected = true
                                     null
                                 }
-                            } else {
-                                null
                             }
                         }
                     }
@@ -498,13 +512,14 @@ private fun provideResolvingDataSourceFactory(
                 throw com.maxrave.media3.service.mediasourcefactory.UnrecoverableStreamException(refusal)
             }
             val elapsedMs = (System.nanoTime() - resolveStartedAtNs) / 1_000_000
+            val offline = offlineDetected || !NetworkCoordinator.isOnline
             val reason =
                 when {
-                    !NetworkCoordinator.isOnline -> "offline"
+                    offline -> "offline"
                     elapsedMs >= STREAM_RESOLVE_TIMEOUT_MS -> "timeout"
                     else -> "no URL returned"
                 }
-            if (!NetworkCoordinator.isOnline) {
+            if (offline) {
                 Logger.w("Stream", "Deferred stream URL resolve for $mediaId ($reason after ${elapsedMs}ms)")
             } else {
                 Logger.e("Stream", "Failed to resolve stream URL for $mediaId ($reason after ${elapsedMs}ms)")

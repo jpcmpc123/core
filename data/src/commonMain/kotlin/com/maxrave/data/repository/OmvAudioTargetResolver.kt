@@ -4,6 +4,14 @@ import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointM
 import com.maxrave.kotlinytmusicscraper.AudioVariantResolution
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 
@@ -12,7 +20,7 @@ import kotlin.time.ExperimentalTime
  * extraction so known music videos do not pay a wasted extraction on the OMV ID first.
  *
  * - Positive mappings are bounded LRU ([maxPositiveEntries]) and can be seeded/snapshotted for
- *   lightweight persistence across app restarts.
+ *   lightweight persistence across app restarts, preserving optional ATV duration metadata.
  * - Negative entries carry a short TTL ([negativeTtlMs]) and are ONLY recorded for confirmed
  *   [AudioVariantResolution.NotFound] results — never for transient network/timeout failures.
  */
@@ -23,14 +31,20 @@ internal class OmvAudioTargetResolver(
     private val negativeTtlMs: Long = DEFAULT_NEGATIVE_TTL_MS,
     private val clockMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
+    data class PositiveMapping(
+        val atvId: String,
+        val atvDurationSec: Int? = null,
+    )
+
     data class InitialResolution(
         val targetId: String,
         val preResolvedAtvAttempted: Boolean,
         val upgradedBeforePlayer: Boolean,
         val preResolveTransientFailure: Boolean = false,
+        val mappedAtvDurationSec: Int? = null,
     )
 
-    private val omvToAtvCache = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val omvToAtvCache = MutableStateFlow<Map<String, PositiveMapping>>(emptyMap())
     private val omvNoAtvExpiryMs = MutableStateFlow<Map<String, Long>>(emptyMap())
 
     inline fun resolveInitialTarget(
@@ -46,11 +60,12 @@ internal class OmvAudioTargetResolver(
                 upgradedBeforePlayer = false,
             )
         }
-        mappedAtvOf(videoId)?.let { cachedAtv ->
+        mappedAtvEntryOf(videoId)?.let { cachedEntry ->
             return InitialResolution(
-                targetId = cachedAtv,
+                targetId = cachedEntry.atvId,
                 preResolvedAtvAttempted = true,
                 upgradedBeforePlayer = true,
+                mappedAtvDurationSec = cachedEntry.atvDurationSec,
             )
         }
         if (localVideoType == MUSIC_VIDEO_TYPE_OMV && !hasNegativeEntry(videoId)) {
@@ -121,10 +136,13 @@ internal class OmvAudioTargetResolver(
     fun recordPositive(
         videoId: String,
         atvId: String,
+        atvDurationSec: Int? = null,
     ) {
         if (videoId.isBlank() || atvId.isBlank() || atvId == videoId) return
         omvNoAtvExpiryMs.update { if (videoId in it) it - videoId else it }
         omvToAtvCache.update { current ->
+            val existingDuration = current[videoId]?.takeIf { it.atvId == atvId }?.atvDurationSec
+            val effectiveDuration = atvDurationSec?.takeIf { it > 0 } ?: existingDuration
             val withoutKey = if (videoId in current) current - videoId else current
             val trimmed =
                 if (withoutKey.size >= maxPositiveEntries) {
@@ -132,24 +150,33 @@ internal class OmvAudioTargetResolver(
                 } else {
                     withoutKey
                 }
-            trimmed + (videoId to atvId)
+            trimmed + (videoId to PositiveMapping(atvId = atvId, atvDurationSec = effectiveDuration))
         }
     }
 
     fun seedPositiveMappings(entries: Map<String, String>) {
         if (entries.isEmpty()) return
+        seedPositiveEntries(entries.mapValues { (_, atvId) -> PositiveMapping(atvId = atvId) })
+    }
+
+    fun seedPositiveEntries(entries: Map<String, PositiveMapping>) {
+        if (entries.isEmpty()) return
         omvToAtvCache.update { current ->
-            val merged = LinkedHashMap<String, String>(entries.size + current.size)
-            for ((omv, atv) in entries) {
-                if (omv.isNotBlank() && atv.isNotBlank() && omv != atv) {
-                    merged[omv] = atv
+            val merged = LinkedHashMap<String, PositiveMapping>(entries.size + current.size)
+            for ((omv, mapping) in entries) {
+                if (omv.isNotBlank() && mapping.atvId.isNotBlank() && omv != mapping.atvId) {
+                    merged[omv] = mapping.copy(atvDurationSec = mapping.atvDurationSec?.takeIf { it > 0 })
                 }
             }
-            // In-memory entries from the current session win over older persisted entries.
-            for ((omv, atv) in current) {
-                if (omv.isNotBlank() && atv.isNotBlank() && omv != atv) {
-                    merged.remove(omv)
-                    merged[omv] = atv
+            // In-memory entries from the current session win over older persisted entries,
+            // keeping persisted duration when the in-memory entry has none yet.
+            for ((omv, mapping) in current) {
+                if (omv.isNotBlank() && mapping.atvId.isNotBlank() && omv != mapping.atvId) {
+                    val persisted = merged.remove(omv)?.takeIf { it.atvId == mapping.atvId }
+                    merged[omv] =
+                        mapping.copy(
+                            atvDurationSec = mapping.atvDurationSec ?: persisted?.atvDurationSec,
+                        )
                 }
             }
             while (merged.size > maxPositiveEntries) {
@@ -160,7 +187,59 @@ internal class OmvAudioTargetResolver(
         }
     }
 
-    fun snapshotPositiveMappings(): Map<String, String> = omvToAtvCache.value
+    fun snapshotPositiveMappings(): Map<String, String> =
+        omvToAtvCache.value.mapValues { (_, mapping) -> mapping.atvId }
+
+    fun snapshotPositiveEntries(): Map<String, PositiveMapping> = omvToAtvCache.value
+
+    fun encodePositiveEntriesJson(json: Json = DEFAULT_JSON): String {
+        val snapshot = snapshotPositiveEntries()
+        if (snapshot.isEmpty()) return ""
+        val root =
+            buildJsonObject {
+                for ((omvId, mapping) in snapshot) {
+                    val dur = mapping.atvDurationSec?.takeIf { it > 0 }
+                    if (dur != null) {
+                        put(
+                            omvId,
+                            buildJsonObject {
+                                put("atvId", mapping.atvId)
+                                put("atvDurationSec", dur)
+                            },
+                        )
+                    } else {
+                        put(omvId, mapping.atvId)
+                    }
+                }
+            }
+        return json.encodeToString(JsonObject.serializer(), root)
+    }
+
+    fun hydratePositiveEntriesJson(
+        raw: String,
+        json: Json = DEFAULT_JSON,
+    ) {
+        if (raw.isBlank()) return
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return
+        val parsed = LinkedHashMap<String, PositiveMapping>(obj.size)
+        for ((omvId, value) in obj) {
+            when (value) {
+                is JsonPrimitive -> {
+                    val atvId = value.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+                    parsed[omvId] = PositiveMapping(atvId = atvId)
+                }
+
+                is JsonObject -> {
+                    val atvId = value["atvId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+                    val atvDur = value["atvDurationSec"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 }
+                    parsed[omvId] = PositiveMapping(atvId = atvId, atvDurationSec = atvDur)
+                }
+
+                else -> Unit
+            }
+        }
+        seedPositiveEntries(parsed)
+    }
 
     fun recordNegative(videoId: String) {
         if (videoId.isBlank()) return
@@ -184,7 +263,9 @@ internal class OmvAudioTargetResolver(
         }
     }
 
-    fun mappedAtvOf(videoId: String): String? = omvToAtvCache.value[videoId]
+    fun mappedAtvOf(videoId: String): String? = omvToAtvCache.value[videoId]?.atvId
+
+    fun mappedAtvEntryOf(videoId: String): PositiveMapping? = omvToAtvCache.value[videoId]
 
     fun hasNegativeEntry(videoId: String): Boolean {
         val expiry = omvNoAtvExpiryMs.value[videoId] ?: return false
@@ -195,5 +276,6 @@ internal class OmvAudioTargetResolver(
         const val MAX_POSITIVE_ENTRIES = 256
         const val MAX_NEGATIVE_ENTRIES = 256
         const val DEFAULT_NEGATIVE_TTL_MS = 10 * 60 * 1000L
+        private val DEFAULT_JSON = Json { ignoreUnknownKeys = true }
     }
 }
