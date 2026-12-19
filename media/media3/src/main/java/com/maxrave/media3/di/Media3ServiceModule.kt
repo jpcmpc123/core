@@ -64,11 +64,13 @@ import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.repository.CacheRepository
 import com.maxrave.domain.repository.HomeRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
+import com.maxrave.domain.repository.OfflineArtworkStore
 import com.maxrave.domain.repository.PlaylistRepository
 import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
+import com.maxrave.media3.cache.AndroidOfflineArtworkStore
 import com.maxrave.media3.cast.CastHandoffManager
 import com.maxrave.media3.waveform.WaveformReader
 import com.maxrave.media3.cache.TrackCachePreloader
@@ -153,6 +155,13 @@ private val mediaServiceModule =
                 databaseProvider = get<DatabaseProvider>(),
             )
         }
+        // Persistent artwork store for downloaded and cached tracks (lazy, outside DatabaseModule).
+        single<OfflineArtworkStore> {
+            AndroidOfflineArtworkStore(
+                directory = java.io.File(androidContext().filesDir, "offline_artwork"),
+                httpClient = sharedMediaOkHttpClient,
+            )
+        }
         // DownloadUtils
         single<DownloadHandler> {
             DownloadUtils(
@@ -164,6 +173,7 @@ private val mediaServiceModule =
                 streamRepository = get(),
                 songRepository = get(),
                 proxy = provideProxy(get()),
+                offlineArtworkStore = get(),
             )
         }
 
@@ -246,6 +256,8 @@ private val mediaServiceModule =
                 streamRepository = get(),
                 dataStoreManager = get(),
                 coroutineScope = get(named(SERVICE_SCOPE)),
+                songRepository = get(),
+                offlineArtworkStore = get(),
             )
         }
 

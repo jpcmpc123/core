@@ -11,6 +11,8 @@ import androidx.media3.datasource.cache.SimpleCache
 import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.repository.OfflineArtworkStore
+import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
 import com.maxrave.media3.extension.isFullyCached
@@ -50,6 +52,8 @@ internal class TrackCachePreloader(
     private val streamRepository: StreamRepository,
     private val dataStoreManager: DataStoreManager,
     private val coroutineScope: CoroutineScope,
+    private val songRepository: SongRepository? = null,
+    private val offlineArtworkStore: OfflineArtworkStore? = null,
 ) {
     private var watchdogJob: Job? = null
     private var activeMediaId: String? = null
@@ -139,6 +143,7 @@ internal class TrackCachePreloader(
             when (outcome) {
                 PassOutcome.COMPLETE -> {
                     Logger.d(TAG, "Track fully cached: $mediaId")
+                    persistArtworkAsync(mediaId)
                     return
                 }
                 // Retrying cannot fix a missing content length or locked span: stop instead of
@@ -159,6 +164,19 @@ internal class TrackCachePreloader(
             }
         }
         Logger.w(TAG, "Full-track cache gave up on $mediaId after $MAX_ATTEMPTS attempts")
+    }
+
+    private fun persistArtworkAsync(mediaId: String) {
+        val store = offlineArtworkStore ?: return
+        val repo = songRepository ?: return
+        coroutineScope.launch(Dispatchers.IO) {
+            val thumb =
+                runCatching { repo.getSongById(mediaId).firstOrNull()?.thumbnails }
+                    .getOrNull()
+            if (!thumb.isNullOrBlank()) {
+                runCatching { store.ensureCached(thumb) }
+            }
+        }
     }
 
     private fun hasUnrecoverableFailure(error: Throwable): Boolean {

@@ -588,7 +588,7 @@ fun MediaMetadata.toGenericMediaMetadata(): GenericMediaMetadata =
         title = title?.toString(),
         artist = artist?.toString(),
         albumTitle = albumTitle?.toString(),
-        artworkUri = artworkUri.toString(),
+        artworkUri = artworkUri?.toString(),
         description = description?.toString(),
     )
 

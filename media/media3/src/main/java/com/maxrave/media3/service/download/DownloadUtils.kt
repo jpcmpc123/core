@@ -30,6 +30,7 @@ import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
+import com.maxrave.domain.repository.OfflineArtworkStore
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
@@ -39,12 +40,15 @@ import com.maxrave.media3.extension.isFullyCached
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -57,6 +61,7 @@ import java.util.concurrent.TimeUnit
 
 private const val DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS = 600L
 private const val DOWNLOAD_RESOLVE_TIMEOUT_MS = 25_000L
+private const val ORPHAN_PRUNE_DELAY_MS = 2_000L
 private val DEAD_DOWNLOAD_HTTP_STATUS_CODES = setOf(403, 404, 410)
 
 /**
@@ -145,8 +150,10 @@ internal class DownloadUtils(
     private val songRepository: SongRepository,
     databaseProvider: DatabaseProvider,
     proxy: Proxy? = null,
+    private val offlineArtworkStore: OfflineArtworkStore? = null,
 ) : DownloadHandler {
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var pruneArtworkJob: Job? = null
 
     private val _permanentFailures = MutableStateFlow<Map<String, String>>(emptyMap())
     override val permanentFailures: StateFlow<Map<String, String>> = _permanentFailures.asStateFlow()
@@ -347,6 +354,7 @@ internal class DownloadUtils(
             return
         }
         if (isFullyDownloaded(videoId)) {
+            persistArtworkAsync(thumbnail)
             songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADED)
             _downloadTask.update { it + (videoId to DownloadState.STATE_DOWNLOADED) }
             return
@@ -383,6 +391,7 @@ internal class DownloadUtils(
             songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
             return
         }
+        persistArtworkAsync(thumbnail)
         if (isVideo) {
             val id = MERGING_DATA_TYPE.VIDEO + videoId
             val downloadRequestVideo =
@@ -393,6 +402,53 @@ internal class DownloadUtils(
                     .build()
             sendAddDownload(downloadRequestVideo)
         }
+    }
+
+    private fun persistArtworkAsync(thumbnail: String) {
+        val store = offlineArtworkStore ?: return
+        if (thumbnail.isBlank()) return
+        coroutineScope.launch {
+            runCatching { store.ensureCached(thumbnail) }
+        }
+    }
+
+    private fun scheduleOrphanArtworkPrune(removedVideoId: String? = null) {
+        val store = offlineArtworkStore ?: return
+        pruneArtworkJob?.cancel()
+        pruneArtworkJob =
+            coroutineScope.launch {
+                // Allow Media3/DB state updates to settle and coalesce batch removals.
+                delay(ORPHAN_PRUNE_DELAY_MS)
+                runCatching {
+                    val activeUrls = LinkedHashSet<String>()
+                    songRepository
+                        .getDownloadedSongs()
+                        .firstOrNull()
+                        .orEmpty()
+                        .forEach { song ->
+                            if (song.videoId != removedVideoId) {
+                                song.thumbnails?.takeIf { it.isNotBlank() }?.let(activeUrls::add)
+                            }
+                        }
+                    val cachedIds =
+                        playerCache.keys.filter { key ->
+                            !key.startsWith(MERGING_DATA_TYPE.VIDEO) && playerCache.isFullyCached(key, 0L)
+                        }
+                    if (cachedIds.isNotEmpty()) {
+                        songRepository
+                            .getSongsByListVideoId(cachedIds)
+                            .firstOrNull()
+                            .orEmpty()
+                            .forEach { song ->
+                                song.thumbnails?.takeIf { it.isNotBlank() }?.let(activeUrls::add)
+                            }
+                    }
+                    val removed = store.pruneOrphans(activeUrls)
+                    if (removed > 0) {
+                        Logger.d("Download", "Pruned $removed orphan offline artwork file(s)")
+                    }
+                }
+            }
     }
 
     /**
@@ -436,6 +492,7 @@ internal class DownloadUtils(
             downloadManager.removeDownload(videoId)
             downloadManager.removeDownload(MERGING_DATA_TYPE.VIDEO + videoId)
         }
+        scheduleOrphanArtworkPrune(removedVideoId = videoId)
     }
 
     override fun removeAllDownloads() {
@@ -444,6 +501,7 @@ internal class DownloadUtils(
         _downloadTask.value = emptyMap()
         downloadingVideoIds.value = mutableSetOf()
         downloadManager.removeAllDownloads()
+        scheduleOrphanArtworkPrune()
     }
 
     init {

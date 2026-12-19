@@ -801,7 +801,7 @@ class JvmMediaPlayerHandlerImpl(
                                 Regex("=w\\d+-h\\d+").replace(
                                     track?.thumbnails?.lastOrNull()?.url
                                         ?: songEntity.thumbnails
-                                        ?: "http://i.ytimg.com/vi/${songEntity.videoId}/maxresdefault.jpg",
+                                        ?: "https://i.ytimg.com/vi/${songEntity.videoId}/maxresdefault.jpg",
                                     "=w544-h544",
                                 )
                             if (songEntity.thumbnails != thumbUrl) {
@@ -830,7 +830,7 @@ class JvmMediaPlayerHandlerImpl(
                             val thumbUrl =
                                 Regex("=w\\d+-h\\d+").replace(
                                     track?.thumbnails?.lastOrNull()?.url
-                                        ?: "http://i.ytimg.com/vi/${track?.videoId}/maxresdefault.jpg",
+                                        ?: "https://i.ytimg.com/vi/${track?.videoId}/maxresdefault.jpg",
                                     "=w544-h544",
                                 )
                             val newSong =
@@ -2099,7 +2099,7 @@ class JvmMediaPlayerHandlerImpl(
             val track = listTrack[i]
             var thumbUrl =
                 track.thumbnails?.lastOrNull()?.url
-                    ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
+                    ?: "https://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
             if (thumbUrl.contains("w120")) {
                 thumbUrl = Regex("([wh])120").replace(thumbUrl, "$1544")
             }
@@ -2245,7 +2245,7 @@ class JvmMediaPlayerHandlerImpl(
                 if (track == current) continue
                 var thumbUrl =
                     track.thumbnails?.lastOrNull()?.url
-                        ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
+                        ?: "https://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
                 if (thumbUrl.contains("w120")) {
                     thumbUrl = Regex("([wh])120").replace(thumbUrl, "$1544")
                 }
@@ -2463,7 +2463,7 @@ class JvmMediaPlayerHandlerImpl(
         var inserted: Pair<Int, Track>? = null
         var thumbUrl =
             track.thumbnails?.lastOrNull()?.url
-                ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
+                ?: "https://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
         thumbUrl = Regex("=w\\d+-h\\d+").replace(thumbUrl, "=w544-h544")
         val artistName: String = track.artists.toListName().connectArtists()
         val isSong =
