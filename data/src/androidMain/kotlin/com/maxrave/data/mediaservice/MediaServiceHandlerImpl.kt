@@ -1053,6 +1053,7 @@ internal class MediaServiceHandlerImpl(
         val track =
             queueData.value.data.listTracks
                 .find { it.videoId == videoId }
+                ?: queueData.value.data.firstPlayedTrack?.takeIf { it.videoId == videoId }
         // The previous track's Room collector must stop BEFORE the state moves on: left running
         // until the async lookup below finishes, it could re-publish the OLD songEntity next to
         // the NEW mediaItem (lyrics/canvas were then fetched for the wrong song).
@@ -2596,15 +2597,9 @@ internal class MediaServiceHandlerImpl(
         val tempQueue: ArrayList<Track> = arrayListOf()
         tempQueue.addAll(queueData.value.data.listTracks)
         val chunkedList = tempQueue.chunked(100)
-        // Reset queue
-        _queueData.update {
-            it.copy(
-                data =
-                    it.data.copy(
-                        listTracks = arrayListOf(),
-                    ),
-            )
-        }
+        // Keep _queueData.data.listTracks intact while ExoPlayer loads the catalog so Now Playing
+        // and ArtworkPager never observe an empty queue or missing current track mid-load.
+        val resolvedTracks = ArrayList<Track>(tempQueue.size)
         val current = if (index != null) tempQueue.getOrNull(index) else null
         chunkedList.forEachIndexed { chunkIdx, list ->
             val catalogMetadata: ArrayList<Track> = arrayListOf()
@@ -2791,15 +2786,18 @@ internal class MediaServiceHandlerImpl(
                     Logger.d("MusicSource", "updateCatalog: ${track.title}")
                 }
             }
-            _queueData.update {
-                it.addTrackList(catalogMetadata)
+            resolvedTracks.addAll(catalogMetadata)
+            if (chunkIdx < chunkedList.lastIndex) {
+                delay(30)
             }
-            delay(200)
         }
         if (current != null && index != null) {
-            _queueData.update {
-                it.addToIndex(current, index)
-            }
+            resolvedTracks.add(index.coerceIn(0, resolvedTracks.size), current)
+        }
+        _queueData.update {
+            it.copy(
+                data = it.data.copy(listTracks = resolvedTracks),
+            )
         }
         Logger.d("SimpleMediaServiceHandler", "current queue: ${player.mediaItemCount}")
         return true
@@ -3915,6 +3913,7 @@ internal class MediaServiceHandlerImpl(
     }
 
     private fun reorderShuffledQueue(list: List<GenericMediaItem>) {
+        if (_queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         val listTrack = queueData.value.data.listTracks
         if (list.isEmpty()) {
             Logger.d(TAG, "Reordering shuffled queue: empty list")
