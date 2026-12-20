@@ -974,9 +974,9 @@ class Ytmusic {
         suspend fun executeBrowse(): HttpResponse =
             httpClient.post("browse") {
                 timeout {
-                    connectTimeoutMillis = 8_000L
-                    requestTimeoutMillis = 15_000L
-                    socketTimeoutMillis = 15_000L
+                    connectTimeoutMillis = 6_000L
+                    requestTimeoutMillis = 12_000L
+                    socketTimeoutMillis = 12_000L
                 }
                 val sendLogin = !noLogin && (setLogin || !cookie.isNullOrEmpty())
                 ytClient(client, sendLogin, isUsingReferer = false)
@@ -1064,11 +1064,15 @@ class Ytmusic {
         client: YouTubeClient,
         continuation: String,
     ) = httpClient.post("browse") {
+        timeout {
+            connectTimeoutMillis = 6_000L
+            requestTimeoutMillis = 10_000L
+            socketTimeoutMillis = 10_000L
+        }
         ytClient(client, setLogin = true)
         parameter("ctoken", continuation)
         parameter("continuation", continuation)
         parameter("type", "next")
-        parameter("prettyPrint", false)
         setBody(
             BrowseBody(
                 context = client.toContext(locale, visitorData),

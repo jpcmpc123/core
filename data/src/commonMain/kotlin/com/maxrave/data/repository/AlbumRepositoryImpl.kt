@@ -1,5 +1,6 @@
 package com.maxrave.data.repository
 
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.mapping.toAlbumsResult
@@ -111,6 +112,11 @@ internal class AlbumRepositoryImpl(
 
     override fun getAlbumData(browseId: String): Flow<Resource<AlbumBrowse>> =
         flow {
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d(TAG, "getAlbumData -> offline skip for $browseId")
+                emit(Resource.Error("Offline"))
+                return@flow
+            }
             runCatching {
                 youTube
                     .album(browseId, withSongs = true)

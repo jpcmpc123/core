@@ -1,6 +1,8 @@
 package com.maxrave.data.repository
 
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.data.db.datasource.LocalDataSource
+import kotlinx.coroutines.flow.FlowCollector
 import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.mapping.toListTrack
 import com.maxrave.data.mapping.toTrack
@@ -129,6 +131,18 @@ internal class PlaylistRepositoryImpl(
         localDataSource.updatePlaylistDownloadState(
             downloadState,
             playlistId,
+        )
+    }
+
+    override suspend fun updatePlaylistTracks(
+        playlistId: String,
+        tracks: List<String>?,
+        trackCount: Int,
+    ) = withContext(Dispatchers.IO) {
+        localDataSource.updatePlaylistTracks(
+            tracks = tracks,
+            trackCount = trackCount,
+            playlistId = playlistId,
         )
     }
 
@@ -468,6 +482,11 @@ internal class PlaylistRepositoryImpl(
         viewString: String,
     ): Flow<Resource<Pair<PlaylistBrowse, String?>>> =
         flow {
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d("getPlaylistData", "Offline: skipping remote fetch for $playlistId")
+                emit(Resource.Error("Offline"))
+                return@flow
+            }
             runCatching {
                 var id = ""
                 id +=
@@ -586,7 +605,7 @@ internal class PlaylistRepositoryImpl(
                             )
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
-                            e.printStackTrace()
+                            Logger.w("getPlaylistData", "Parse error for $playlistId: ${e.message}")
                             emit(
                                 Resource.Error<
                                     Pair<PlaylistBrowse, String?>,
@@ -595,7 +614,13 @@ internal class PlaylistRepositoryImpl(
                         }
                     }.onFailure { e ->
                         if (e is CancellationException) throw e
-                        Logger.e("getPlaylistData", e.message ?: "Error")
+                        if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(e)) {
+                            Logger.d("getPlaylistData", "Offline/DNS error for $playlistId: ${e.message}")
+                        } else if (NetworkCoordinator.isTransientNetworkError(e)) {
+                            Logger.w("getPlaylistData", "Transient error for $playlistId: ${e.message}")
+                        } else {
+                            Logger.e("getPlaylistData", e.message ?: "Error")
+                        }
                         emit(
                             Resource.Error<
                                 Pair<PlaylistBrowse, String?>,
@@ -605,8 +630,53 @@ internal class PlaylistRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
+    private suspend fun FlowCollector<List<PlaylistsResult>?>.emitCachedLibraryPlaylists() {
+        val account = localDataSource.getUsedGoogleAccount()
+        val isNeeded =
+            dataStoreManager.keepYouTubePlaylistOffline.first() == DataStoreManager.TRUE &&
+                dataStoreManager.loggedIn.first() == DataStoreManager.TRUE && account != null
+        if (isNeeded) {
+            val list =
+                getYourYouTubePlaylistList("${account.email}_${account.pageId ?: ""}")
+                    .lastOrNull()
+            if (list != null) {
+                emit(
+                    list.listBrowseIds.mapNotNull { id ->
+                        getPlaylist(id).lastOrNull()?.let {
+                            PlaylistsResult(
+                                author = it.author ?: "",
+                                browseId = it.id,
+                                category = "",
+                                itemCount = "${ it.trackCount }",
+                                resultType = "",
+                                thumbnails =
+                                    listOf(
+                                        Thumbnail(
+                                            width = 544,
+                                            url = it.thumbnails,
+                                            height = 544,
+                                        ),
+                                    ),
+                                title = it.title,
+                            )
+                        }
+                    },
+                )
+            } else {
+                emit(null)
+            }
+        } else {
+            emit(null)
+        }
+    }
+
     override fun getLibraryPlaylist(): Flow<List<PlaylistsResult>?> =
         flow {
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d("Library", "Offline: returning cached library playlists")
+                emitCachedLibraryPlaylists()
+                return@flow
+            }
             ensureYouTubeAuthReady(dataStoreManager, youTube)
             youTube
                 .getLibraryPlaylists()
@@ -650,6 +720,11 @@ internal class PlaylistRepositoryImpl(
                             ?.nextContinuationData
                             ?.continuation
                     while (continuation != null) {
+                        if (!NetworkCoordinator.isOnline) {
+                            Logger.d("Library", "Offline during continuation: stopping pagination")
+                            continuation = null
+                            break
+                        }
                         youTube
                             .nextYouTubePlaylists(continuation)
                             .onSuccess { nextData ->
@@ -661,8 +736,13 @@ internal class PlaylistRepositoryImpl(
                                 )
                             }.onFailure { exception ->
                                 if (exception is CancellationException) throw exception
-                                exception.printStackTrace()
-                                Logger.e("Library", "Error: ${exception.message}")
+                                if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(exception)) {
+                                    Logger.d("Library", "Continuation offline/DNS error: ${exception.message}")
+                                } else if (NetworkCoordinator.isTransientNetworkError(exception)) {
+                                    Logger.w("Library", "Continuation transient error: ${exception.message}")
+                                } else {
+                                    Logger.e("Library", "Error: ${exception.message}")
+                                }
                                 continuation = null
                             }
                     }
@@ -685,45 +765,14 @@ internal class PlaylistRepositoryImpl(
                     }
                 }.onFailure { e ->
                     if (e is CancellationException) throw e
-                    Logger.e("Library", "Error: ${e.message}")
-                    e.printStackTrace()
-                    val account = localDataSource.getUsedGoogleAccount()
-                    val isNeeded =
-                        dataStoreManager.keepYouTubePlaylistOffline.first() == DataStoreManager.TRUE &&
-                            dataStoreManager.loggedIn.first() == DataStoreManager.TRUE && account != null
-                    if (isNeeded) {
-                        val list =
-                            getYourYouTubePlaylistList("${account.email}_${account.pageId ?: ""}")
-                                .lastOrNull()
-                        if (list != null) {
-                            emit(
-                                list.listBrowseIds.mapNotNull { id ->
-                                    getPlaylist(id).lastOrNull()?.let {
-                                        PlaylistsResult(
-                                            author = it.author ?: "",
-                                            browseId = it.id,
-                                            category = "",
-                                            itemCount = "${ it.trackCount }",
-                                            resultType = "",
-                                            thumbnails =
-                                                listOf(
-                                                    Thumbnail(
-                                                        width = 544,
-                                                        url = it.thumbnails,
-                                                        height = 544,
-                                                    ),
-                                                ),
-                                            title = it.title,
-                                        )
-                                    }
-                                },
-                            )
-                        } else {
-                            emit(null)
-                        }
+                    if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(e)) {
+                        Logger.d("Library", "Offline/DNS error: ${e.message}")
+                    } else if (NetworkCoordinator.isTransientNetworkError(e)) {
+                        Logger.w("Library", "Transient error: ${e.message}")
                     } else {
-                        emit(null)
+                        Logger.e("Library", "Error: ${e.message}")
                     }
+                    emitCachedLibraryPlaylists()
                 }
         }.flowOn(Dispatchers.IO)
 

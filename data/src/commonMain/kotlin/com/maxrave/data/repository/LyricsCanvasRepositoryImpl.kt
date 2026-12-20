@@ -120,6 +120,7 @@ internal class LyricsCanvasRepositoryImpl(
                 }
             },
             fetchSource = { source, request -> fetchLyricsOutcome(source, request) },
+            isOnline = { com.maxrave.common.NetworkCoordinator.isOnline },
         )
 
     override fun resolveLyrics(request: LyricsLookupRequest): Flow<LyricsResolutionEvent> =
@@ -159,6 +160,11 @@ internal class LyricsCanvasRepositoryImpl(
         videoId: String,
     ): Flow<Resource<Pair<Lyrics, Lyrics?>>> =
         flow {
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d("Lyrics", "Skipping YouTube caption for $videoId while offline")
+                emit(Resource.Error<Pair<Lyrics, Lyrics?>>("Offline"))
+                return@flow
+            }
             try {
                 youTube
                     .getYouTubeCaption(videoId, preferLang)
@@ -192,6 +198,11 @@ internal class LyricsCanvasRepositoryImpl(
         duration: Int,
     ): Flow<Resource<CanvasResult>> =
         flow {
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d("Canvas", "Skipping Spotify canvas for $videoId while offline")
+                emit(Resource.Error<CanvasResult>("Offline"))
+                return@flow
+            }
             try {
                 val song = localDataSource.getSong(videoId)
                 if (song == null) {
@@ -331,6 +342,11 @@ internal class LyricsCanvasRepositoryImpl(
                 emit(Resource.Error<CanvasResult>("Offline"))
                 return@flow
             }
+            if (com.maxrave.common.NetworkCoordinator.isRecentTransportFailure(Clock.System.now().toEpochMilliseconds())) {
+                Logger.d(AM_ARTWORK_TAG, "Skipping $videoId: recent transport failure")
+                emit(Resource.Error<CanvasResult>("Offline"))
+                return@flow
+            }
             if (isAmArtworkCircuitOpen()) {
                 Logger.d(AM_ARTWORK_TAG, "Skipping $videoId: AMArtwork circuit breaker open")
                 emit(Resource.Error<CanvasResult>("AMArtwork temporarily paused"))
@@ -466,10 +482,12 @@ internal class LyricsCanvasRepositoryImpl(
         }
 
     private suspend fun recordAmArtworkTransportFailure() {
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        com.maxrave.common.NetworkCoordinator.recordTransportFailure(nowMs)
         amArtworkLock.withLock {
             amArtworkConsecutiveTransportFailures++
             if (amArtworkConsecutiveTransportFailures >= 2) {
-                amArtworkCircuitUntilMs = Clock.System.now().toEpochMilliseconds() + 10 * 60 * 1000L
+                amArtworkCircuitUntilMs = nowMs + 10 * 60 * 1000L
                 Logger.w(AM_ARTWORK_TAG, "AMArtwork circuit breaker opened for 10m after $amArtworkConsecutiveTransportFailures transport failures")
             }
         }
@@ -815,6 +833,11 @@ internal class LyricsCanvasRepositoryImpl(
         targetLanguage: String,
     ): Flow<Resource<com.maxrave.domain.lyrics.LyricsTranslationResult>> =
         flow {
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d("Free Translation", "Skipped while offline")
+                emit(Resource.Error("Offline"))
+                return@flow
+            }
             try {
                 val input =
                     if (lyrics.syncType == "RICH_SYNCED") {
@@ -846,6 +869,11 @@ internal class LyricsCanvasRepositoryImpl(
         targetLanguage: String,
     ): Flow<Resource<com.maxrave.domain.lyrics.LyricsTranslationResult.Translated?>> =
         flow<Resource<com.maxrave.domain.lyrics.LyricsTranslationResult.Translated?>> {
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d("Letras Translation", "Skipped while offline")
+                emit(Resource.Success(null))
+                return@flow
+            }
             try {
                 val input =
                     if (lyrics.syncType == "RICH_SYNCED") {
@@ -877,6 +905,11 @@ internal class LyricsCanvasRepositoryImpl(
         targetLanguage: String,
     ): Flow<Resource<com.maxrave.domain.lyrics.LyricsTranslationResult.Translated?>> =
         flow<Resource<com.maxrave.domain.lyrics.LyricsTranslationResult.Translated?>> {
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d("Vagalume Translation", "Skipped while offline")
+                emit(Resource.Success(null))
+                return@flow
+            }
             try {
                 val input =
                     if (lyrics.syncType == "RICH_SYNCED") {
@@ -910,15 +943,21 @@ internal class LyricsCanvasRepositoryImpl(
         error: Throwable,
     ) {
         val message = "$what: ${error.message}"
-        if ((error as? SimpMusicLyricsApiException)?.code == 404) {
-            Logger.d(simpMusicLyricsTag, message)
-        } else {
-            Logger.e(simpMusicLyricsTag, message)
+        when {
+            (error as? SimpMusicLyricsApiException)?.code == 404 -> Logger.d(simpMusicLyricsTag, message)
+            !com.maxrave.common.NetworkCoordinator.isOnline || com.maxrave.common.NetworkCoordinator.isOfflineNetworkError(error) -> Logger.d(simpMusicLyricsTag, message)
+            com.maxrave.common.NetworkCoordinator.isTransientNetworkError(error) -> Logger.w(simpMusicLyricsTag, message)
+            else -> Logger.e(simpMusicLyricsTag, message)
         }
     }
 
     override fun getSimpMusicLyrics(videoId: String): Flow<Resource<Lyrics>> =
         flow {
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d(simpMusicLyricsTag, "Skipping getSimpMusicLyrics for $videoId while offline")
+                emit(Resource.Error<Lyrics>("Offline"))
+                return@flow
+            }
             try {
                 simpMusicLyrics
                     .getLyrics(videoId)
@@ -966,6 +1005,11 @@ internal class LyricsCanvasRepositoryImpl(
         language: String,
     ): Flow<Resource<Lyrics>> =
         flow {
+            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                Logger.d(simpMusicLyricsTag, "Skipping getSimpMusicTranslatedLyrics for $videoId while offline")
+                emit(Resource.Error<Lyrics>("Offline"))
+                return@flow
+            }
             try {
                 simpMusicLyrics
                     .getTranslatedLyrics(videoId, language)

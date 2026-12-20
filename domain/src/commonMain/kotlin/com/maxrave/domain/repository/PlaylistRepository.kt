@@ -42,6 +42,12 @@ interface PlaylistRepository {
         downloadState: Int,
     )
 
+    suspend fun updatePlaylistTracks(
+        playlistId: String,
+        tracks: List<String>?,
+        trackCount: Int,
+    ) {}
+
     fun getAllDownloadedPlaylist(): Flow<List<PlaylistType>>
 
     fun getAllDownloadingPlaylist(): Flow<List<PlaylistType>>

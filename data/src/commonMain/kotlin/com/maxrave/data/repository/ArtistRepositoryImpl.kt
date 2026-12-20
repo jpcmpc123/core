@@ -1,5 +1,6 @@
 package com.maxrave.data.repository
 
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.parser.parseArtistData
@@ -154,10 +155,16 @@ internal class ArtistRepositoryImpl(
 
     override fun getArtistData(channelId: String): Flow<Resource<ArtistBrowse>> =
         flow {
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d("Artist", "getArtistData($channelId) skipped while offline")
+                emit(Resource.Error<ArtistBrowse>("Offline"))
+                return@flow
+            }
             runCatching {
                 var lastError: Throwable? = null
                 for (attempt in 0..1) {
                     var succeeded = false
+                    var abortRetry = false
                     youTube
                         .artist(channelId)
                         .onSuccess { result ->
@@ -166,9 +173,15 @@ internal class ArtistRepositoryImpl(
                         }.onFailure { e ->
                             if (e is CancellationException) throw e
                             lastError = e
-                            Logger.w("Artist", "getArtistData($channelId) failed (attempt ${attempt + 1}/2): ${e.message}")
+                            if (shouldAbortArtistRetry(NetworkCoordinator.isOnline, e)) {
+                                abortRetry = true
+                                Logger.d("Artist", "getArtistData($channelId) offline/DNS error: ${e.message}")
+                            } else {
+                                Logger.w("Artist", "getArtistData($channelId) failed (attempt ${attempt + 1}/2): ${e.message}")
+                            }
                         }
                     if (succeeded) return@runCatching
+                    if (abortRetry) break
                     if (attempt == 0) {
                         delay(400)
                     }
@@ -181,3 +194,8 @@ internal class ArtistRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 }
+
+internal fun shouldAbortArtistRetry(
+    isOnline: Boolean,
+    error: Throwable?,
+): Boolean = !isOnline || NetworkCoordinator.isOfflineNetworkError(error)

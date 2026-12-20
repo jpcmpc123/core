@@ -302,6 +302,13 @@ interface DatabaseDao {
                         albumId = song.albumId,
                     )
                 }
+                val albumId = song.albumId
+                if (!albumId.isNullOrBlank()) {
+                    fillMissingAlbumId(
+                        videoId = song.videoId,
+                        albumId = albumId,
+                    )
+                }
                 val artistName = song.artistName
                 if (!artistName.isNullOrEmpty()) {
                     refreshArtists(
@@ -334,6 +341,15 @@ interface DatabaseDao {
         videoId: String,
         albumName: String,
         albumId: String?,
+    )
+
+    @Query(
+        "UPDATE song SET albumId = :albumId " +
+            "WHERE videoId = :videoId AND (albumId IS NULL OR albumId = '')",
+    )
+    suspend fun fillMissingAlbumId(
+        videoId: String,
+        albumId: String,
     )
 
     /**
@@ -460,6 +476,12 @@ interface DatabaseDao {
 
     @Query("SELECT * FROM song WHERE videoId IN (:primaryKeyList)")
     suspend fun getSongByListVideoIdFull(primaryKeyList: List<String>): List<SongEntity>
+
+    @Query("SELECT * FROM song WHERE videoId IN (:primaryKeyList)")
+    fun getSongByListVideoIdAsFlow(primaryKeyList: List<String>): Flow<List<SongEntity>>
+
+    @Query("SELECT * FROM song WHERE albumId = :albumId")
+    suspend fun getSongsByAlbumId(albumId: String): List<SongEntity>
 
     @Query("SELECT * FROM song WHERE videoId IN (:primaryKeyList) LIMIT 50 OFFSET :offset")
     suspend fun getSongByListVideoId(
@@ -623,6 +645,13 @@ interface DatabaseDao {
         downloadState: Int,
         playlistId: String,
         downloadedAt: LocalDateTime? = if (downloadState == 3) now() else null,
+    )
+
+    @Query("UPDATE playlist SET tracks = :tracks, trackCount = :trackCount WHERE id = :playlistId")
+    suspend fun updatePlaylistTracks(
+        tracks: List<String>?,
+        trackCount: Int,
+        playlistId: String,
     )
 
     @Query("SELECT * FROM playlist WHERE downloadState = 3 ORDER BY downloadedAt DESC LIMIT :limit OFFSET :offset")

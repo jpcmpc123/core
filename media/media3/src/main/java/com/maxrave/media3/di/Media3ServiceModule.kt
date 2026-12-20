@@ -348,26 +348,15 @@ private fun provideResolvingDataSourceFactory(
             }
         }
         if (downloadCache.isFullyCached(mediaId, dataSpec.position)) {
-            // Only on the first chunk: the subrange below makes the resolver run once per
-            // chunk, and updateFormat is a fire-and-forget youTube.player() call with no
-            // in-flight dedup, so leaving it ungated would fan out one request per 5 MiB.
-            if (dataSpec.position == 0L) {
-                coroutineScope.launch(Dispatchers.IO) {
-                    streamRepository.updateFormat(
-                        if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                            mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                        } else {
-                            mediaId
-                        },
-                    )
-                }
-            }
             Logger.d("Stream", "Downloaded $mediaId")
             return@Factory dataSpec.subrange(dataSpec.uriPositionOffset, chunkLength)
         }
         if (playerCache.isFullyCached(mediaId, dataSpec.position)) {
-            // See the note above: once per track, not once per chunk.
-            if (dataSpec.position == 0L) {
+            // Once per track, not once per chunk, and never while offline or immediately after a transport failure.
+            if (dataSpec.position == 0L &&
+                NetworkCoordinator.isOnline &&
+                !NetworkCoordinator.isRecentTransportFailure(System.currentTimeMillis())
+            ) {
                 coroutineScope.launch(Dispatchers.IO) {
                     streamRepository.updateFormat(
                         if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {

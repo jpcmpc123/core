@@ -32,6 +32,9 @@ import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.isLive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.datetime.LocalDateTime
 
 /** SQLite caps bind parameters per statement; stay well under it when deleting in bulk. */
@@ -85,6 +88,22 @@ internal class LocalDataSource(
         queryInSqlChunks(primaryKeyList) { chunk ->
             databaseDao.getSongByListVideoIdFull(chunk)
         }
+
+    fun getSongByListVideoIdAsFlow(primaryKeyList: List<String>): Flow<List<SongEntity>> {
+        val distinctIds = primaryKeyList.distinct()
+        if (distinctIds.isEmpty()) return flowOf(emptyList())
+        val chunks = distinctIds.chunked(500)
+        return if (chunks.size == 1) {
+            databaseDao.getSongByListVideoIdAsFlow(chunks[0])
+        } else {
+            combine(chunks.map { databaseDao.getSongByListVideoIdAsFlow(it) }) { arrays ->
+                arrays.flatMap { it }
+            }
+        }
+    }
+
+    suspend fun getSongsByAlbumId(albumId: String): List<SongEntity> =
+        databaseDao.getSongsByAlbumId(albumId)
 
     suspend fun getDownloadedSongs(
         limit: Int,
@@ -212,6 +231,13 @@ internal class LocalDataSource(
                     videoId = song.videoId,
                     albumName = albumName,
                     albumId = song.albumId,
+                )
+            }
+            val albumId = song.albumId
+            if (!albumId.isNullOrBlank()) {
+                databaseDao.fillMissingAlbumId(
+                    videoId = song.videoId,
+                    albumId = albumId,
                 )
             }
             val artistName = song.artistName
@@ -424,6 +450,12 @@ internal class LocalDataSource(
         downloadState: Int,
         playlistId: String,
     ) = databaseDao.updatePlaylistDownloadState(downloadState, playlistId)
+
+    suspend fun updatePlaylistTracks(
+        tracks: List<String>?,
+        trackCount: Int,
+        playlistId: String,
+    ) = databaseDao.updatePlaylistTracks(tracks, trackCount, playlistId)
 
     suspend fun getAllLocalPlaylists(
         limit: Int,

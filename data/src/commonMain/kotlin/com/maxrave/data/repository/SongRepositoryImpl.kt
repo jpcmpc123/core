@@ -1,7 +1,9 @@
 package com.maxrave.data.repository
 
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.common.QUALITY
+import kotlinx.coroutines.flow.map
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.mapping.toListTrack
@@ -84,6 +86,19 @@ internal class SongRepositoryImpl(
             val songs = localDataSource.getSongByListVideoIdFull(listVideoId)
             val byId = songs.associateBy { it.videoId }
             emit(listVideoId.mapNotNull { byId[it] })
+        }.flowOn(Dispatchers.IO)
+
+    override fun getSongsByListVideoIdAsFlow(listVideoId: List<String>): Flow<List<SongEntity>> =
+        localDataSource
+            .getSongByListVideoIdAsFlow(listVideoId)
+            .map { songs ->
+                val byId = songs.associateBy { it.videoId }
+                listVideoId.mapNotNull { byId[it] }
+            }.flowOn(Dispatchers.IO)
+
+    override fun getSongsByAlbumId(albumId: String): Flow<List<SongEntity>> =
+        flow {
+            emit(localDataSource.getSongsByAlbumId(albumId))
         }.flowOn(Dispatchers.IO)
 
     override fun getDownloadedSongs(): Flow<List<SongEntity>?> =
@@ -513,6 +528,13 @@ internal class SongRepositoryImpl(
             if (cached != null) {
                 emit(cached)
             }
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d(TAG, "getSongInfo skipped for $id while offline")
+                if (cached == null) {
+                    emit(null)
+                }
+                return@flow
+            }
             runCatching {
                 youTube
                     .getSongInfo(id)
@@ -534,7 +556,11 @@ internal class SongRepositoryImpl(
                         insertSongInfo(song)
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
-                        Logger.w(TAG, "getSongInfo failed for $id: ${error.message}")
+                        if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(error)) {
+                            Logger.d(TAG, "getSongInfo offline/DNS error for $id: ${error.message}")
+                        } else {
+                            Logger.w(TAG, "getSongInfo failed for $id: ${error.message}")
+                        }
                         if (cached == null) {
                             emit(getSongInfoEntity(videoId).lastOrNull())
                         }
@@ -546,6 +572,11 @@ internal class SongRepositoryImpl(
 
     override suspend fun getLikeStatus(videoId: String): Flow<YouTubeLikeStatus> =
         flow {
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d(TAG, "getLikeStatus skipped for $videoId while offline")
+                emit(YouTubeLikeStatus.INDIFFERENT)
+                return@flow
+            }
             runCatching {
                 youTube
                     .getLikedInfo(videoId)
@@ -559,7 +590,11 @@ internal class SongRepositoryImpl(
                         )
                     }.onFailure {
                         if (it is CancellationException) throw it
-                        it.printStackTrace()
+                        if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(it)) {
+                            Logger.d(TAG, "getLikeStatus offline/DNS error for $videoId: ${it.message}")
+                        } else {
+                            Logger.w(TAG, "getLikeStatus failed for $videoId: ${it.message}")
+                        }
                         emit(YouTubeLikeStatus.INDIFFERENT)
                     }
             }.onFailure {

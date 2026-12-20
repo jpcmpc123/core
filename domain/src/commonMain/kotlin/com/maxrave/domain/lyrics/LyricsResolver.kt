@@ -28,6 +28,7 @@ class LyricsResolver(
     private val providerTimeoutMs: Long = DEFAULT_PROVIDER_TIMEOUT_MS,
     private val hedgeDelayMs: Long = DEFAULT_HEDGE_DELAY_MS,
     private val earlyFallbackReleaseMs: Long = DEFAULT_EARLY_FALLBACK_RELEASE_MS,
+    private val isOnline: () -> Boolean = { true },
 ) {
     fun resolve(request: LyricsLookupRequest): Flow<LyricsResolutionEvent> =
         channelFlow {
@@ -112,6 +113,12 @@ class LyricsResolver(
                         confirmedInstrumental = true,
                     ),
                 )
+                return@channelFlow
+            }
+            if (!isOnline()) {
+                if (currentBestLyrics == null) {
+                    send(LyricsResolutionEvent.Exhausted(request.videoId, definitiveNotFound = false))
+                }
                 return@channelFlow
             }
 

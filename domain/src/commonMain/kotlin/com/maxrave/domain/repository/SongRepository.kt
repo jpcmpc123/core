@@ -23,6 +23,12 @@ interface SongRepository {
 
     fun getSongsByListVideoId(listVideoId: List<String>): Flow<List<SongEntity>>
 
+    fun getSongsByListVideoIdAsFlow(listVideoId: List<String>): Flow<List<SongEntity>> =
+        getSongsByListVideoId(listVideoId)
+
+    fun getSongsByAlbumId(albumId: String): Flow<List<SongEntity>> =
+        kotlinx.coroutines.flow.flowOf(emptyList())
+
     fun getDownloadedSongs(): Flow<List<SongEntity>?>
 
     fun getDownloadingSongs(): Flow<List<SongEntity>?>

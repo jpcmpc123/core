@@ -1,5 +1,6 @@
 package org.simpmusic.lyrics.translation
 
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.model.metadata.Line
 import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.extension.decodeHtmlEntities
@@ -43,6 +44,8 @@ internal sealed interface LetrasPageFetchResult {
     ) : LetrasPageFetchResult
 
     data object NotFound : LetrasPageFetchResult
+
+    data object OfflineError : LetrasPageFetchResult
 
     data object TransientError : LetrasPageFetchResult
 
@@ -133,6 +136,7 @@ internal class LetrasTranslationFetcher {
                     }
 
                     LetrasPageFetchResult.NotFound -> Unit
+                    LetrasPageFetchResult.OfflineError -> return null
                     LetrasPageFetchResult.TransientError -> {
                         if (++transientErrors >= MAX_TRANSIENT_ERRORS) {
                             Logger.i(LOG_TAG, "[letras] aborted after $transientErrors transient timeouts for '$songTitle'")
@@ -180,6 +184,7 @@ internal class LetrasTranslationFetcher {
                             }
 
                             LetrasPageFetchResult.NotFound -> Unit
+                            LetrasPageFetchResult.OfflineError -> return null
                             LetrasPageFetchResult.TransientError -> {
                                 if (++transientErrors >= MAX_TRANSIENT_ERRORS) {
                                     Logger.i(LOG_TAG, "[letras] catalog lookup aborted after timeouts for '$songTitle'")
@@ -196,6 +201,7 @@ internal class LetrasTranslationFetcher {
                 }
 
                 LetrasPageFetchResult.NotFound -> Unit
+                LetrasPageFetchResult.OfflineError -> return null
                 LetrasPageFetchResult.TransientError -> {
                     if (++transientErrors >= MAX_TRANSIENT_ERRORS) {
                         Logger.i(LOG_TAG, "[letras] catalog request timed out for '$songTitle'")
@@ -258,6 +264,7 @@ internal class LetrasTranslationFetcher {
                     }
 
                     LetrasPageFetchResult.NotFound -> Unit
+                    LetrasPageFetchResult.OfflineError -> return null
                     LetrasPageFetchResult.TransientError -> if (++transientErrors >= MAX_TRANSIENT_ERRORS) return null
                     LetrasPageFetchResult.BlockedOrUnavailable -> return null
                 }
@@ -294,6 +301,7 @@ internal class LetrasTranslationFetcher {
                             }
 
                             LetrasPageFetchResult.NotFound -> Unit
+                            LetrasPageFetchResult.OfflineError -> return null
                             LetrasPageFetchResult.TransientError -> if (++transientErrors >= MAX_TRANSIENT_ERRORS) return null
                             LetrasPageFetchResult.BlockedOrUnavailable -> return null
                         }
@@ -301,6 +309,7 @@ internal class LetrasTranslationFetcher {
                 }
 
                 LetrasPageFetchResult.NotFound -> Unit
+                LetrasPageFetchResult.OfflineError -> return null
                 LetrasPageFetchResult.TransientError -> if (++transientErrors >= MAX_TRANSIENT_ERRORS) return null
                 LetrasPageFetchResult.BlockedOrUnavailable -> return null
             }
@@ -389,6 +398,10 @@ internal class LetrasTranslationFetcher {
 
     private fun ktorLetrasTransport(httpClient: HttpClient): LetrasTransport =
         LetrasTransport { url ->
+            if (!NetworkCoordinator.isOnline) {
+                Logger.d(LOG_TAG, "[letras] skipped $url while offline")
+                return@LetrasTransport LetrasPageFetchResult.OfflineError
+            }
             try {
                 val response =
                     httpClient.get(url) {
@@ -437,8 +450,13 @@ internal class LetrasTranslationFetcher {
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                Logger.i(LOG_TAG, "[letras] timeout/network error at $url: ${t.message}")
-                LetrasPageFetchResult.TransientError
+                if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(t)) {
+                    Logger.d(LOG_TAG, "[letras] offline/DNS error at $url: ${t.message}")
+                    LetrasPageFetchResult.OfflineError
+                } else {
+                    Logger.i(LOG_TAG, "[letras] timeout/network error at $url: ${t.message}")
+                    LetrasPageFetchResult.TransientError
+                }
             }
         }
 }

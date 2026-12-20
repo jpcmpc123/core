@@ -93,6 +93,7 @@ internal class StreamRepositoryImpl(
     private val lastOfflineErrors = MutableStateFlow<Set<String>>(emptySet())
     private val updateFormatMutex = Mutex()
     private val inFlightUpdateFormats = mutableSetOf<String>()
+    private val updateFormatFailureCooldownUntilMs = mutableMapOf<String, Long>()
 
     // In-memory snapshot of recently resolved formats so getNewFormat() answers instantaneously
     // without waiting for the async Room insert/fsync on the critical first-play path.
@@ -114,8 +115,11 @@ internal class StreamRepositoryImpl(
             activeDataStoreManager = it
             ensurePrefCollectors(it)
         }
-        NetworkCoordinator.registerNetworkListener { online, _ ->
+        NetworkCoordinator.registerNetworkListener { online, switched ->
             if (online) {
+                if (switched) {
+                    updateFormatFailureCooldownUntilMs.clear()
+                }
                 flushPendingPlaybackPingsAsync()
             }
         }
@@ -411,7 +415,8 @@ internal class StreamRepositoryImpl(
             }
             val acquired =
                 updateFormatMutex.withLock {
-                    if (videoId in inFlightUpdateFormats) {
+                    val cooldownUntil = updateFormatFailureCooldownUntilMs[videoId] ?: 0L
+                    if (nowMs < cooldownUntil || videoId in inFlightUpdateFormats) {
                         false
                     } else {
                         inFlightUpdateFormats.add(videoId)
@@ -419,7 +424,7 @@ internal class StreamRepositoryImpl(
                     }
                 }
             if (!acquired) {
-                Logger.d("UpdateFormat", "Deduplicated concurrent updateFormat for $videoId")
+                Logger.d("UpdateFormat", "Deduplicated/cooled down updateFormat for $videoId")
                 return@withContext
             }
             try {
@@ -461,9 +466,14 @@ internal class StreamRepositoryImpl(
                                 )
                             }
                         if (playerResult == null) {
+                            val failNowMs = Clock.System.now().toEpochMilliseconds()
+                            NetworkCoordinator.recordTransportFailure(failNowMs)
+                            updateFormatMutex.withLock {
+                                updateFormatFailureCooldownUntilMs[videoId] = failNowMs + UPDATE_FORMAT_COOLDOWN_MS
+                            }
                             Logger.w(
                                 "UpdateFormat",
-                                "Timed out updating format for $videoId (target=$resolveId) after ${UPDATE_FORMAT_TIMEOUT_MS}ms",
+                                "Timed out updating format for $videoId (target=$resolveId) after ${UPDATE_FORMAT_TIMEOUT_MS}ms; cooling down ${UPDATE_FORMAT_COOLDOWN_MS / 1000}s",
                             )
                             return@let
                         }
@@ -568,6 +578,13 @@ internal class StreamRepositoryImpl(
                                                 )
                                         )
                                 if (isOfflineOrBot) {
+                                    val failNowMs = Clock.System.now().toEpochMilliseconds()
+                                    if (NetworkCoordinator.isOfflineNetworkError(throwable)) {
+                                        NetworkCoordinator.recordTransportFailure(failNowMs)
+                                    }
+                                    updateFormatMutex.withLock {
+                                        updateFormatFailureCooldownUntilMs[videoId] = failNowMs + UPDATE_FORMAT_COOLDOWN_MS
+                                    }
                                     Logger.d("UpdateFormat", "Skipped/deferred for $videoId: ${throwable.message}")
                                 } else if (NetworkCoordinator.isTransientNetworkError(throwable) ||
                                     (
@@ -575,6 +592,11 @@ internal class StreamRepositoryImpl(
                                             throwable.reason == StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED
                                     )
                                 ) {
+                                    val failNowMs = Clock.System.now().toEpochMilliseconds()
+                                    NetworkCoordinator.recordTransportFailure(failNowMs)
+                                    updateFormatMutex.withLock {
+                                        updateFormatFailureCooldownUntilMs[videoId] = failNowMs + UPDATE_FORMAT_COOLDOWN_MS
+                                    }
                                     Logger.w("UpdateFormat", "Transient error for $videoId: ${throwable.message}")
                                 } else {
                                     Logger.e("UpdateFormat", "Error: ${throwable.message}")
@@ -1499,6 +1521,8 @@ internal class StreamRepositoryImpl(
         const val UPDATE_FORMAT_TIMEOUT_MS = 12_000L
     }
 }
+
+internal const val UPDATE_FORMAT_COOLDOWN_MS = 5 * 60 * 1_000L
 
 internal enum class CachedAudioFormatDecision {
     KEEP_VERIFIED,

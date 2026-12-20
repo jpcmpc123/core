@@ -1071,4 +1071,59 @@ class LyricsResolverTest {
             assertEquals(LyricsSource.YTM_OFFICIAL, events.last().resolution.source)
             assertEquals(20, events.last().resolution.lyrics.lines?.size)
         }
+
+    @Test
+    fun offlineCacheHitReturnsCachedLyricsWithoutCallingProviders() =
+        runBlocking {
+            var fetchCalls = 0
+            val cached = lineSynced("cached line")
+            val resolver =
+                LyricsResolver(
+                    readCache = { cached },
+                    fetchSource = { _, _ ->
+                        fetchCalls++
+                        ProviderFetchOutcome.Success(richSynced("online"))
+                    },
+                    isOnline = { false },
+                )
+
+            val events =
+                withTimeout(1_000L) {
+                    resolver
+                        .resolve(request(allowUpgradeScan = true))
+                        .toList()
+                }
+
+            assertEquals(0, fetchCalls)
+            assertEquals(1, events.size)
+            val found = events.single() as LyricsResolutionEvent.Found
+            assertTrue(found.resolution.fromCache)
+            assertEquals(LyricsSource.OFFLINE, found.resolution.source)
+        }
+
+    @Test
+    fun offlineCacheMissExhaustsNonDefinitivelyWithoutCallingProviders() =
+        runBlocking {
+            var fetchCalls = 0
+            val resolver =
+                LyricsResolver(
+                    readCache = { null },
+                    fetchSource = { _, _ ->
+                        fetchCalls++
+                        ProviderFetchOutcome.DefinitiveNotFound
+                    },
+                    isOnline = { false },
+                )
+
+            val events =
+                withTimeout(1_000L) {
+                    resolver
+                        .resolve(request())
+                        .toList()
+                }
+
+            assertEquals(0, fetchCalls)
+            val exhausted = events.single() as LyricsResolutionEvent.Exhausted
+            assertFalse(exhausted.definitiveNotFound)
+        }
 }
