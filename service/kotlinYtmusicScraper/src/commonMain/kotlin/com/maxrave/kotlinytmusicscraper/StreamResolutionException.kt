@@ -22,5 +22,12 @@ class StreamResolutionException(
 
         /** The track was reached but no playable stream came out of it (gone, not started yet, empty). */
         UNAVAILABLE,
+
+        /**
+         * YouTube answered OK (device is online), but all extractors and direct fallbacks failed
+         * to produce a playable URL (e.g. HTTP 403 on HEAD or transient rate limiting). Recoverable
+         * via pool eviction and retry — not offline and not permanently unrecoverable.
+         */
+        EXTRACTOR_EXHAUSTED,
     }
 }

@@ -264,7 +264,7 @@ actual class Extractor {
 
             try {
                 if (isCancelled() || offlineDetected.get()) {
-                    if (offlineDetected.get()) attempts.add("offline:skipped")
+                    if (offlineDetected.get()) recordAttempt(videoId, attempts, "offline:skipped", isCancelled)
                     return@runWithToken emptyList()
                 }
 
@@ -272,11 +272,11 @@ actual class Extractor {
                 val remoteSkipped = remoteTierSkipped()
                 val bravePerTrackContentRefusal = AtomicBoolean(false)
                 if (localSkipped) {
-                    attempts.add("$LOCAL_TIER:skipped")
+                    recordAttempt(videoId, attempts, "$LOCAL_TIER:skipped", isCancelled)
                     Logger.d(TAG, "PipePipe[$LOCAL_TIER] skipped for $videoId (stream URLs rejected recently)")
                 }
                 if (remoteSkipped) {
-                    attempts.add("$REMOTE_TIER:skipped")
+                    recordAttempt(videoId, attempts, "$REMOTE_TIER:skipped", isCancelled)
                     Logger.d(TAG, "PipePipe[$REMOTE_TIER] skipped for $videoId (stream URLs rejected recently)")
                 }
 
@@ -494,6 +494,29 @@ actual class Extractor {
      * One PipePipe extraction with whatever decoder is requested. Returns null when the
      * attempt produced nothing usable, so the caller moves on to the next tier.
      */
+    private fun publishProgress(
+        videoId: String,
+        attempts: MutableList<String>,
+        isCancelled: () -> Boolean,
+        activeTier: String? = null,
+    ) {
+        if (isCancelled()) return
+        val snapshot = synchronized(attempts) { ExtractTiming.formatProgress(attempts.toList(), activeTier) }
+        if (snapshot.isNotEmpty()) {
+            ExtractTiming.record(videoId, snapshot)
+        }
+    }
+
+    private fun recordAttempt(
+        videoId: String,
+        attempts: MutableList<String>,
+        entry: String,
+        isCancelled: () -> Boolean,
+    ) {
+        attempts.add(entry)
+        publishProgress(videoId, attempts, isCancelled)
+    }
+
     private fun pipePipeStreams(
         videoId: String,
         tier: String,
@@ -507,6 +530,7 @@ actual class Extractor {
         val startedAtMs = SystemClock.elapsedRealtime()
         try {
             if (isCancelled()) return null
+            publishProgress(videoId, attempts, isCancelled, activeTier = tier)
             val streamInfo =
                 withPipePipeLock(isCancelled) {
                     if (isCancelled()) return null
@@ -526,7 +550,7 @@ actual class Extractor {
             val complete = if (requireVideo) pipeResult.hasRequiredItags() else pipeResult.hasAudioItag()
             if (!complete && !pipeResult.hasAudioItag()) {
                 val got = pipeResult.map { it.first }.distinct().joinToString(",")
-                attempts.add("$tier:noItags($got)/${extractMs}ms")
+                recordAttempt(videoId, attempts, "$tier:noItags($got)/${extractMs}ms", isCancelled)
                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
                 if (tier == LOCAL_TIER) {
                     markLocalTierBroken()
@@ -557,7 +581,7 @@ actual class Extractor {
                     }
                     is StreamProbeResult.Rejected -> {
                         clearTierTrust(tier)
-                        attempts.add("$tier:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms")
+                        recordAttempt(videoId, attempts, "$tier:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms", isCancelled)
                         Logger.d(
                             TAG,
                             "PipePipe[$tier] ${if (complete) "stream" else "audio-only"} URL rejected (HTTP ${probeResult.httpCode}) for $videoId",
@@ -574,7 +598,7 @@ actual class Extractor {
                     }
                     is StreamProbeResult.TransportError -> {
                         if (probeResult.isOffline) {
-                            attempts.add("$tier:offline/${extractMs}ms")
+                            recordAttempt(videoId, attempts, "$tier:offline/${extractMs}ms", isCancelled)
                             onOffline()
                             return null
                         }
@@ -590,14 +614,14 @@ actual class Extractor {
             }
             val label = if (tier == LOCAL_TIER) faradayDecoder.lastOutcomeLabel else REMOTE_TIER
             if (!complete) {
-                attempts.add("$tier:audioOnly/${extractMs}ms/$headDetail")
+                recordAttempt(videoId, attempts, "$tier:audioOnly/${extractMs}ms/$headDetail", isCancelled)
                 // Audio with no video at all: playable (the player response's audio formats
                 // pair with these URLs), but a complete result from a later tier is better,
                 // so this goes to the caller as a fallback and the tiers keep going.
                 onAudioOnlyResult(TierExtract(pipeResult, unverifiedTier, "PipePipe · audio-only"))
                 return null
             }
-            attempts.add("$tier($label):ok/${extractMs}ms/$headDetail")
+            recordAttempt(videoId, attempts, "$tier($label):ok/${extractMs}ms/$headDetail", isCancelled)
             Logger.d(TAG, "extract source=PipePipe[$tier] itags=${pipeResult.map { it.first }} for $videoId")
             return TierExtract(pipeResult, unverifiedTier, "PipePipe · $label")
         } catch (e: Throwable) {
@@ -606,7 +630,7 @@ actual class Extractor {
                 !com.maxrave.common.NetworkCoordinator.isOnline ||
                     DirectAudioFastPathState.isOfflineNetworkError(e)
             if (isOffline) {
-                attempts.add("$tier:offline/${extractMs}ms")
+                recordAttempt(videoId, attempts, "$tier:offline/${extractMs}ms", isCancelled)
                 onOffline()
                 Logger.d(TAG, "PipePipe[$tier] aborted while offline for $videoId: ${e.message}")
                 return null
@@ -615,7 +639,7 @@ actual class Extractor {
                 attempts.add("$tier:cancelled/${extractMs}ms")
                 return null
             }
-            attempts.add("$tier:err(${e::class.simpleName})/${extractMs}ms")
+            recordAttempt(videoId, attempts, "$tier:err(${e::class.simpleName})/${extractMs}ms", isCancelled)
             Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
             if (!DirectAudioFastPathState.isTransientNetworkError(e) &&
                 !DirectAudioFastPathState.isPerTrackContentError(e)
@@ -640,6 +664,7 @@ actual class Extractor {
     ): TierExtract? {
         if (isCancelled()) return null
         val startedAtMs = SystemClock.elapsedRealtime()
+        publishProgress(videoId, attempts, isCancelled, activeTier = BRAVE_TIER)
         return runCatching {
             val streamInfo =
                 BraveStreamInfo.getInfo(BraveServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
@@ -654,7 +679,7 @@ actual class Extractor {
                     (it.itagItem?.id ?: return@mapNotNull null) to it.content
                 }
             if (braveResult.isEmpty() || !braveResult.hasAudioItag()) {
-                attempts.add("$BRAVE_TIER:empty/${extractMs}ms")
+                recordAttempt(videoId, attempts, "$BRAVE_TIER:empty/${extractMs}ms", isCancelled)
                 return@runCatching null
             }
             val headDetail: String
@@ -678,13 +703,13 @@ actual class Extractor {
                     }
                     is StreamProbeResult.Rejected -> {
                         braveHeadTrust.onHeadFailed()
-                        attempts.add("$BRAVE_TIER:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms")
+                        recordAttempt(videoId, attempts, "$BRAVE_TIER:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms", isCancelled)
                         Logger.d(TAG, "BravePipe stream URL rejected (HTTP ${probeResult.httpCode}) for $videoId")
                         return@runCatching null
                     }
                     is StreamProbeResult.TransportError -> {
                         if (probeResult.isOffline) {
-                            attempts.add("$BRAVE_TIER:offline/${extractMs}ms")
+                            recordAttempt(videoId, attempts, "$BRAVE_TIER:offline/${extractMs}ms", isCancelled)
                             offlineDetected?.set(true)
                             onOffline()
                             return@runCatching null
@@ -700,7 +725,7 @@ actual class Extractor {
                     StreamProbeResult.Cancelled -> return@runCatching null
                 }
             }
-            attempts.add("$BRAVE_TIER:ok/${extractMs}ms/$headDetail")
+            recordAttempt(videoId, attempts, "$BRAVE_TIER:ok/${extractMs}ms/$headDetail", isCancelled)
             Logger.d(TAG, "extract source=BravePipe itags=${braveResult.map { pair -> pair.first }} for $videoId")
             TierExtract(braveResult, unverifiedTier, "BravePipe")
         }.onFailure {
@@ -711,7 +736,7 @@ actual class Extractor {
             if (isOffline) {
                 offlineDetected?.set(true)
                 onOffline()
-                attempts.add("$BRAVE_TIER:offline/${extractMs}ms")
+                recordAttempt(videoId, attempts, "$BRAVE_TIER:offline/${extractMs}ms", isCancelled)
                 Logger.d(TAG, "BravePipe aborted while offline for $videoId: ${it.message}")
             } else if (isCancelled()) {
                 attempts.add("$BRAVE_TIER:cancelled/${extractMs}ms")
@@ -719,7 +744,7 @@ actual class Extractor {
                 if (DirectAudioFastPathState.isPerTrackContentError(it)) {
                     perTrackContentRefusal?.set(true)
                 }
-                attempts.add("$BRAVE_TIER:err(${it::class.simpleName})/${extractMs}ms")
+                recordAttempt(videoId, attempts, "$BRAVE_TIER:err(${it::class.simpleName})/${extractMs}ms", isCancelled)
                 Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
             }
         }.getOrNull()

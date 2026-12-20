@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.PendingIntent
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Binder
@@ -12,12 +11,8 @@ import android.os.IBinder
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.DefaultMediaNotificationProvider
-import androidx.media3.session.MediaController
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.MoreExecutors
 import com.maxrave.common.MEDIA_NOTIFICATION
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.logger.Logger
@@ -41,7 +36,6 @@ internal class SimpleMediaService :
     private val coilBitmapLoader: CoilBitmapLoader by inject<CoilBitmapLoader>()
 
     private var mediaSession: MediaLibrarySession? = null
-    private var controllerFuture: ListenableFuture<MediaController>? = null
 
     private val simpleMediaSessionCallback: MediaLibrarySession.Callback by inject<MediaLibrarySession.Callback>()
 
@@ -92,12 +86,14 @@ internal class SimpleMediaService :
         )
 
         if (mediaSession == null) {
-            mediaSession =
+            val session =
                 provideMediaLibrarySession(
                     this,
                     player,
                     simpleMediaSessionCallback,
                 )
+            mediaSession = session
+            addSession(session)
         }
 
         simpleMediaServiceHandler.onUpdateNotification = { list ->
@@ -106,17 +102,6 @@ internal class SimpleMediaService :
                 commandButtonList,
             )
         }
-
-        val sessionToken = SessionToken(this, ComponentName(this, SimpleMediaService::class.java))
-        val future = MediaController.Builder(this, sessionToken).buildAsync()
-        controllerFuture = future
-        future.addListener({
-            try {
-                future.get()
-            } catch (e: Exception) {
-                Logger.w("Service", "Warmup MediaController connection failed: ${e.message}")
-            }
-        }, MoreExecutors.directExecutor())
     }
 
     @UnstableApi
@@ -149,22 +134,10 @@ internal class SimpleMediaService :
         }
     }
 
-    private fun releaseControllerFuture() {
-        controllerFuture?.let { future ->
-            try {
-                MediaController.releaseFuture(future)
-            } catch (e: Exception) {
-                Logger.w("Service", "Error releasing warmup MediaController: ${e.message}")
-            }
-        }
-        controllerFuture = null
-    }
-
     @UnstableApi
     fun release() {
         Logger.w("Service", "Starting release process")
         simpleMediaServiceHandler.onUpdateNotification = {}
-        releaseControllerFuture()
         runBlocking {
             try {
                 // Release MediaSession (don't release player - CrossfadeExoPlayerAdapter manages it)
@@ -187,21 +160,16 @@ internal class SimpleMediaService :
 
     @UnstableApi
     override fun onDestroy() {
-        super.onDestroy()
         Logger.w("Service", "Simple Media Service Destroyed")
         simpleMediaServiceHandler.onUpdateNotification = {}
-        releaseControllerFuture()
-        if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved()) {
-            release()
-        } else {
-            try {
-                mediaSession?.release()
-            } catch (e: Exception) {
-                Logger.w("Service", "Error releasing MediaSession in onDestroy: ${e.message}")
-            } finally {
-                mediaSession = null
-            }
+        try {
+            mediaSession?.release()
+        } catch (e: Exception) {
+            Logger.w("Service", "Error releasing MediaSession in onDestroy: ${e.message}")
+        } finally {
+            mediaSession = null
         }
+        super.onDestroy()
     }
 
     override fun onTrimMemory(level: Int) {

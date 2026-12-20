@@ -569,7 +569,12 @@ internal class StreamRepositoryImpl(
                                         )
                                 if (isOfflineOrBot) {
                                     Logger.d("UpdateFormat", "Skipped/deferred for $videoId: ${throwable.message}")
-                                } else if (NetworkCoordinator.isTransientNetworkError(throwable)) {
+                                } else if (NetworkCoordinator.isTransientNetworkError(throwable) ||
+                                    (
+                                        throwable is StreamResolutionException &&
+                                            throwable.reason == StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED
+                                    )
+                                ) {
                                     Logger.w("UpdateFormat", "Transient error for $videoId: ${throwable.message}")
                                 } else {
                                     Logger.e("UpdateFormat", "Error: ${throwable.message}")
@@ -734,7 +739,8 @@ internal class StreamRepositoryImpl(
                                                     failure is StreamResolutionException &&
                                                         (
                                                             failure.reason == StreamResolutionException.Reason.NO_NETWORK ||
-                                                                failure.reason == StreamResolutionException.Reason.BOT_CHECK
+                                                                failure.reason == StreamResolutionException.Reason.BOT_CHECK ||
+                                                                failure.reason == StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED
                                                         )
                                                 )
                                         )
@@ -1057,18 +1063,11 @@ internal class StreamRepositoryImpl(
                         }
                     }.onFailure {
                         if (it is CancellationException) throw it
-                        val isBotCheck = it is StreamResolutionException && it.reason == StreamResolutionException.Reason.BOT_CHECK
-                        val isNoNetwork =
-                            !NetworkCoordinator.isOnline ||
-                                NetworkCoordinator.isOfflineNetworkError(it) ||
-                                (it is StreamResolutionException && it.reason == StreamResolutionException.Reason.NO_NETWORK)
-                        if (isNoNetwork) {
+                        val failureKind = classifyStreamFailure(it, NetworkCoordinator.isOnline)
+                        if (failureKind == StreamFailureKind.NO_NETWORK) {
                             lastOfflineErrors.update { current -> current + videoId }
                         }
-                        if (it is StreamResolutionException &&
-                            it.reason != StreamResolutionException.Reason.NO_NETWORK &&
-                            it.reason != StreamResolutionException.Reason.BOT_CHECK
-                        ) {
+                        if (failureKind == StreamFailureKind.UNRECOVERABLE) {
                             val reason = it.message ?: "YouTube refused $videoId"
                             lastUnrecoverableErrors.update { current ->
                                 val base =
@@ -1080,10 +1079,17 @@ internal class StreamRepositoryImpl(
                                 base + (videoId to reason)
                             }
                         }
-                        when {
-                            isNoNetwork -> Logger.w("Stream", "Offline/no-network resolving $videoId: ${it.message}")
-                            isBotCheck -> Logger.w("Stream", "Temporary bot verification resolving $videoId: ${it.message}")
-                            else -> Logger.e("Stream", "Error resolving $videoId: ${it.message}")
+                        when (failureKind) {
+                            StreamFailureKind.NO_NETWORK ->
+                                Logger.w("Stream", "Offline/no-network resolving $videoId: ${it.message}")
+                            StreamFailureKind.BOT_CHECK ->
+                                Logger.w("Stream", "Temporary bot verification resolving $videoId: ${it.message}")
+                            StreamFailureKind.TRANSIENT_EXTRACTOR ->
+                                Logger.w("Stream", "Transient extractor exhaustion resolving $videoId: ${it.message}")
+                            StreamFailureKind.UNRECOVERABLE,
+                            StreamFailureKind.OTHER,
+                            ->
+                                Logger.e("Stream", "Error resolving $videoId: ${it.message}")
                         }
                         emit(null)
                     }
@@ -1628,3 +1634,37 @@ internal fun shouldPreferImmediateDirect(
     requestedItag: Int,
 ): Boolean = !isVideo && !muxed && !(isLoggedIn && isPremiumOnlyAudioItag(requestedItag))
 
+internal enum class StreamFailureKind {
+    NO_NETWORK,
+    BOT_CHECK,
+    TRANSIENT_EXTRACTOR,
+    UNRECOVERABLE,
+    OTHER,
+}
+
+internal fun classifyStreamFailure(
+    throwable: Throwable,
+    isOnline: Boolean,
+): StreamFailureKind {
+    if (throwable is StreamResolutionException) {
+        return when (throwable.reason) {
+            StreamResolutionException.Reason.NO_NETWORK -> StreamFailureKind.NO_NETWORK
+            StreamResolutionException.Reason.BOT_CHECK -> StreamFailureKind.BOT_CHECK
+            StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED ->
+                if (isOnline) StreamFailureKind.TRANSIENT_EXTRACTOR else StreamFailureKind.NO_NETWORK
+            StreamResolutionException.Reason.REFUSED_BY_YOUTUBE,
+            StreamResolutionException.Reason.UNAVAILABLE,
+            ->
+                if (!isOnline || NetworkCoordinator.isOfflineNetworkError(throwable)) {
+                    StreamFailureKind.NO_NETWORK
+                } else {
+                    StreamFailureKind.UNRECOVERABLE
+                }
+        }
+    }
+    return if (!isOnline || NetworkCoordinator.isOfflineNetworkError(throwable)) {
+        StreamFailureKind.NO_NETWORK
+    } else {
+        StreamFailureKind.OTHER
+    }
+}

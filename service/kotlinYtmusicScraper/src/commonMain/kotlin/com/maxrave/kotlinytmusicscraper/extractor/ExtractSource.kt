@@ -57,6 +57,21 @@ object ExtractTiming {
         }
     }
 
+    fun peek(videoId: String): String? = timings.value[videoId]
+
+    fun formatProgress(
+        completed: List<String>,
+        activeTier: String? = null,
+    ): String {
+        val parts =
+            if (activeTier.isNullOrBlank()) {
+                completed
+            } else {
+                completed + "$activeTier:in_flight"
+            }
+        return parts.joinToString(" -> ")
+    }
+
     fun consume(videoId: String): String? {
         var value: String? = null
         timings.update { current ->

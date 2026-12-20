@@ -8,7 +8,6 @@ import android.content.ServiceConnection
 import android.content.pm.ApplicationInfo
 import android.os.IBinder
 import androidx.annotation.OptIn
-import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -875,21 +874,8 @@ fun startService(
     serviceConnection: ServiceConnection,
 ) {
     val intent = Intent(context, SimpleMediaService::class.java)
-    try {
-        context.startService(intent)
-    } catch (e: IllegalStateException) {
-        // BackgroundServiceStartNotAllowedException (Android 12+)
-        try {
-            ContextCompat.startForegroundService(context, intent)
-        } catch (e2: Exception) {
-            // The fallback can be refused too (Android 12+ background-start limits):
-            // an exception born inside the catch had nobody left to catch it and
-            // crashed the caller.
-            Logger.e("Service", "startForegroundService fallback failed", e2)
-        }
-    }
     context.bindService(intent, serviceConnection, BIND_AUTO_CREATE)
-    Logger.d("Service", "Service started")
+    Logger.d("Service", "Service bound")
 }
 
 @OptIn(UnstableApi::class)

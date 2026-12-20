@@ -126,6 +126,7 @@ import io.ktor.http.parseQueryString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
@@ -2059,44 +2060,14 @@ class YouTube {
         tempRes: PlayerResponse,
         extractorProducedStreams: Boolean = false,
         botCheckDetected: Boolean = false,
-    ): StreamResolutionException {
-        val playability = tempRes.playabilityStatus
-        if (playability.status == "OK") {
-            return if (botCheckDetected) {
-                StreamResolutionException(
-                    StreamResolutionException.Reason.BOT_CHECK,
-                    "YouTube temporarily requested bot verification for $videoId",
-                )
-            } else {
-                StreamResolutionException(
-                    // When YouTube itself returned OK but extractors produced zero streams (timeout,
-                    // transient 429/connection failure, or pool starvation), treat it as recoverable
-                    // instead of bricking playback with UnrecoverableStreamException.
-                    if (extractorProducedStreams) StreamResolutionException.Reason.UNAVAILABLE else StreamResolutionException.Reason.NO_NETWORK,
-                    "No stream URL found for $videoId",
-                )
-            }
-        }
-        val reasonText = playability.reason?.let { ": $it" } ?: ""
-        // A premiere or scheduled live that has not started reports LIVE_STREAM_OFFLINE; that
-        // is "not yet", not a refusal.
-        return if (playability.status == "LIVE_STREAM_OFFLINE") {
-            StreamResolutionException(
-                StreamResolutionException.Reason.UNAVAILABLE,
-                "The stream for $videoId has not started yet$reasonText",
-            )
-        } else if (botCheckDetected || DirectAudioFastPathState.isBotCheck(playability.status, playability.reason)) {
-            StreamResolutionException(
-                StreamResolutionException.Reason.BOT_CHECK,
-                "YouTube refused $videoId (${playability.status})$reasonText",
-            )
-        } else {
-            StreamResolutionException(
-                StreamResolutionException.Reason.REFUSED_BY_YOUTUBE,
-                "YouTube refused $videoId (${playability.status})$reasonText",
-            )
-        }
-    }
+    ): StreamResolutionException =
+        classifyNoStreamFailure(
+            videoId = videoId,
+            tempRes = tempRes,
+            extractorProducedStreams = extractorProducedStreams,
+            botCheckDetected = botCheckDetected,
+            isOnline = NetworkCoordinator.isOnline,
+        )
 
     private sealed interface DirectAudioOutcome {
         data class Success(
@@ -2386,238 +2357,235 @@ class YouTube {
             // against the start of this resolution, so a slow start can be split into its
             // stages and tiers in both debug and release app logs.
             val resolveStartMs = Clock.System.now().toEpochMilliseconds()
+            ExtractTiming.consume(videoId)
             var playerResponseMs = 0L
             var extractorMs = 0L
-            // On audio-only tracks, race the anonymous VISIONOS 1.04 fast path alongside
-            // WEB_REMIX and delay BravePipe by 700ms (or wake BravePipe immediately if VISIONOS
-            // fails earlier). When preferImmediateDirect is enabled, return the standalone
-            // VISIONOS response immediately (~280ms) and let WEB_REMIX enrich tracking/loudness
-            // in the background.
-            val fastPathEligible = !isVideo && videoId !in directTempRejectedIds.value
-            val fastPathCooldown = fastPathEligible && !directAudioFastPath.isAvailable(resolveStartMs)
-            val useDirectFastPath = fastPathEligible && !fastPathCooldown
-            val immediateDirectActive = useDirectFastPath && preferImmediateDirect
-            val directDeferred =
-                if (useDirectFastPath) {
-                    CoroutineScope(coroutineContext).async(Dispatchers.IO) {
-                        fetchVisionOsAudio(videoId, cpn, preferredAudioLanguage)
-                    }
-                } else {
-                    null
-                }
-            val effectiveBgScope = backgroundScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val bgWebRemixDeferred =
-                if (immediateDirectActive && sendPlaybackTracking) {
-                    effectiveBgScope.async {
-                        fetchPlayerResponse(WEB_REMIX, videoId, playlistId, cpn, signatureTimestamp)
-                    }.also { deferred ->
-                        registerBackgroundJob?.invoke(deferred)
-                    }
-                } else {
-                    null
-                }
-            // The extractor's half of a resolution does not depend on the player response —
-            // newPipePlayer only pairs the URLs it produces onto that response — so it starts
-            // now and runs alongside the POST below instead of after it. The merge still
-            // happens in the old order, with the old fallbacks; only the waiting changed. An
-            // extraction that fails degrades to the empty list the serial path would have
-            // ended with anyway. The deferred is a child of the caller's job, so cancelling
-            // the resolution cancels it too.
-            val extractionId = Random.nextLong().let { if (it == 0L) 1L else it }
+            var stage = "init"
+            var playTimingLogged = false
+            var altClientTried = false
+            var vrTierOverride: String? = null
+            var vrFailurePrefix: String? = null
+            var directDeferred: Deferred<DirectAudioOutcome>? = null
+            var bgWebRemixDeferred: Deferred<PlayerResponse>? = null
+            var streamsDeferred: Deferred<List<Pair<Int, String>>>? = null
             val webRemixStatusDeferred = CompletableDeferred<PlayerResponse?>()
-            val streamsDeferred =
-                CoroutineScope(coroutineContext).async(Dispatchers.IO) {
-                    if (directDeferred != null) {
-                        val earlyDirect =
-                            withTimeoutOrNull(VISIONOS_BRAVE_HEDGE_DELAY_MS) {
-                                directDeferred.await()
-                            }
-                        if (earlyDirect is DirectAudioOutcome.Success) {
-                            return@async emptyList()
+            try {
+                // On audio-only tracks, race the anonymous VISIONOS 1.04 fast path alongside
+                // WEB_REMIX and delay BravePipe by 700ms (or wake BravePipe immediately if VISIONOS
+                // fails earlier). When preferImmediateDirect is enabled, return the standalone
+                // VISIONOS response immediately (~280ms) and let WEB_REMIX enrich tracking/loudness
+                // in the background.
+                val fastPathEligible = !isVideo && videoId !in directTempRejectedIds.value
+                val fastPathCooldown = fastPathEligible && !directAudioFastPath.isAvailable(resolveStartMs)
+                val useDirectFastPath = fastPathEligible && !fastPathCooldown
+                val immediateDirectActive = useDirectFastPath && preferImmediateDirect
+                directDeferred =
+                    if (useDirectFastPath) {
+                        CoroutineScope(coroutineContext).async(Dispatchers.IO) {
+                            fetchVisionOsAudio(videoId, cpn, preferredAudioLanguage)
                         }
-                        if (earlyDirect is DirectAudioOutcome.Failure) {
-                            if (DirectAudioFastPathState.isBotCheck("LOGIN_REQUIRED", earlyDirect.message) ||
-                                (earlyDirect.reason == "login_required" && StreamHealthRegistry.isBotCheckActive())
-                            ) {
+                    } else {
+                        null
+                    }
+                val effectiveBgScope = backgroundScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                bgWebRemixDeferred =
+                    if (immediateDirectActive && sendPlaybackTracking) {
+                        effectiveBgScope.async {
+                            fetchPlayerResponse(WEB_REMIX, videoId, playlistId, cpn, signatureTimestamp)
+                        }.also { deferred ->
+                            registerBackgroundJob?.invoke(deferred)
+                        }
+                    } else {
+                        null
+                    }
+                // The extractor's half of a resolution does not depend on the player response —
+                // newPipePlayer only pairs the URLs it produces onto that response — so it starts
+                // now and runs alongside the POST below instead of after it. The merge still
+                // happens in the old order, with the old fallbacks; only the waiting changed. An
+                // extraction that fails degrades to the empty list the serial path would have
+                // ended with anyway. The deferred is a child of the caller's job, so cancelling
+                // the resolution cancels it too.
+                val extractionId = Random.nextLong().let { if (it == 0L) 1L else it }
+                streamsDeferred =
+                    CoroutineScope(coroutineContext).async(Dispatchers.IO) {
+                        if (directDeferred != null) {
+                            val earlyDirect =
+                                withTimeoutOrNull(VISIONOS_BRAVE_HEDGE_DELAY_MS) {
+                                    directDeferred.await()
+                                }
+                            if (earlyDirect is DirectAudioOutcome.Success) {
                                 return@async emptyList()
                             }
-                            if (earlyDirect.reason == "unplayable" &&
-                                DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", earlyDirect.message)
-                            ) {
-                                val webStatus =
-                                    withTimeoutOrNull(DEFINITIVE_WEB_REMIX_WAIT_MS) {
-                                        webRemixStatusDeferred.await()
-                                    }
-                                if (webStatus != null &&
-                                    DirectAudioFastPathState.isCombinedContentUnavailable(
-                                        visionOsReason = earlyDirect.reason,
-                                        visionOsMessage = earlyDirect.message,
-                                        webStatus = webStatus.playabilityStatus.status,
-                                        webReason = webStatus.playabilityStatus.reason,
-                                    )
+                            if (earlyDirect is DirectAudioOutcome.Failure) {
+                                if (DirectAudioFastPathState.isBotCheck("LOGIN_REQUIRED", earlyDirect.message) ||
+                                    (earlyDirect.reason == "login_required" && StreamHealthRegistry.isBotCheckActive())
                                 ) {
                                     return@async emptyList()
                                 }
-                            }
-                        }
-                    }
-                    extractFallbackStreams(
-                        videoId = videoId,
-                        extractionId = extractionId,
-                        requireVideo = isVideo,
-                    )
-                }
-
-            var streams: List<Pair<Int, String>> = emptyList()
-            var response: PlayerResponse? = null
-            var vrTierOverride: String? = null
-            var vrFailurePrefix: String? =
-                when {
-                    !fastPathCooldown -> null
-                    directAudioFastPath.isBotCheckActive(resolveStartMs) -> "visionos:bot_cooldown"
-                    else -> "visionos:cooldown"
-                }
-            var immediateFallbackOutcome: DirectAudioOutcome? = null
-
-            if (immediateDirectActive && directDeferred != null) {
-                val directOutcome =
-                    try {
-                        directDeferred.await()
-                    } catch (e: CancellationException) {
-                        webRemixStatusDeferred.complete(null)
-                        bgWebRemixDeferred?.cancel()
-                        streamsDeferred.cancel()
-                        throw e
-                    }
-                if (directOutcome is DirectAudioOutcome.Success) {
-                    val standalone =
-                        DirectAudioFastPathParser.buildStandalonePlayerResponse(
-                            videoId = videoId,
-                            directResponse = directOutcome.response,
-                            preferredAudioLanguage = preferredAudioLanguage,
-                            expectedDurationSec = expectedDurationSec,
-                        )
-                    if (standalone != null) {
-                        webRemixStatusDeferred.complete(null)
-                        streamsDeferred.cancel()
-                        directAudioFastPath.recordServed(videoId)
-                        StreamHealthRegistry.clearBotCheck()
-                        NetworkCoordinator.clearTransportFailure()
-                        ExtractSource.record(videoId, "VISIONOS")
-                        ExtractTiming.consume(videoId)
-                        val elapsedMs = Clock.System.now().toEpochMilliseconds() - resolveStartMs
-                        Logger.i(
-                            "PlayTiming",
-                            "id=$videoId post=${elapsedMs}ms extractor=0ms tier=[visionos:immediate/${directOutcome.elapsedMs}ms/${directOutcome.headLabel}] alt=false total=${elapsedMs}ms",
-                        )
-                        if (bgWebRemixDeferred != null && onBackgroundTrackingUpdate != null) {
-                            val enrichJob =
-                                effectiveBgScope.launch {
-                                    val webRes =
-                                        try {
-                                            bgWebRemixDeferred.await()
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            Logger.w(TAG, "Background WEB_REMIX enrichment failed for $videoId (${e.message})")
-                                            return@launch
+                                if (earlyDirect.reason == "unplayable" &&
+                                    DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", earlyDirect.message)
+                                ) {
+                                    val webStatus =
+                                        withTimeoutOrNull(DEFINITIVE_WEB_REMIX_WAIT_MS) {
+                                            webRemixStatusDeferred.await()
                                         }
-                                    onBackgroundTrackingUpdate(cpn, webRes)
+                                    if (webStatus != null &&
+                                        DirectAudioFastPathState.isCombinedContentUnavailable(
+                                            visionOsReason = earlyDirect.reason,
+                                            visionOsMessage = earlyDirect.message,
+                                            webStatus = webStatus.playabilityStatus.status,
+                                            webReason = webStatus.playabilityStatus.reason,
+                                        )
+                                    ) {
+                                        return@async emptyList()
+                                    }
                                 }
-                            enrichJob.invokeOnCompletion { cause ->
-                                if (cause != null) bgWebRemixDeferred.cancel()
                             }
-                            registerBackgroundJob?.invoke(enrichJob)
                         }
-                        val mediaType =
-                            com.maxrave.kotlinytmusicscraper.extractor.classifyMediaType(
-                                videoDetails = standalone.videoDetails,
-                                isDirectFastPath = true,
-                                knownMusicVideoType = knownMusicVideoType,
+                        extractFallbackStreams(
+                            videoId = videoId,
+                            extractionId = extractionId,
+                            requireVideo = isVideo,
+                        )
+                    }
+
+                var streams: List<Pair<Int, String>> = emptyList()
+                var response: PlayerResponse? = null
+                vrFailurePrefix =
+                    when {
+                        !fastPathCooldown -> null
+                        directAudioFastPath.isBotCheckActive(resolveStartMs) -> "visionos:bot_cooldown"
+                        else -> "visionos:cooldown"
+                    }
+                var immediateFallbackOutcome: DirectAudioOutcome? = null
+
+                if (immediateDirectActive && directDeferred != null) {
+                    stage = "visionos_immediate"
+                    val directOutcome = directDeferred.await()
+                    if (directOutcome is DirectAudioOutcome.Success) {
+                        val standalone =
+                            DirectAudioFastPathParser.buildStandalonePlayerResponse(
+                                videoId = videoId,
+                                directResponse = directOutcome.response,
+                                preferredAudioLanguage = preferredAudioLanguage,
+                                expectedDurationSec = expectedDurationSec,
                             )
-                        return@runCatching Triple(cpn, standalone, mediaType)
+                        if (standalone != null) {
+                            webRemixStatusDeferred.complete(null)
+                            streamsDeferred.cancel()
+                            directAudioFastPath.recordServed(videoId)
+                            StreamHealthRegistry.clearBotCheck()
+                            NetworkCoordinator.clearTransportFailure()
+                            ExtractSource.record(videoId, "VISIONOS")
+                            ExtractTiming.consume(videoId)
+                            val elapsedMs = Clock.System.now().toEpochMilliseconds() - resolveStartMs
+                            playTimingLogged = true
+                            Logger.i(
+                                "PlayTiming",
+                                "id=$videoId post=${elapsedMs}ms extractor=0ms tier=[visionos:immediate/${directOutcome.elapsedMs}ms/${directOutcome.headLabel}] alt=false total=${elapsedMs}ms",
+                            )
+                            if (bgWebRemixDeferred != null && onBackgroundTrackingUpdate != null) {
+                                val enrichJob =
+                                    effectiveBgScope.launch {
+                                        val webRes =
+                                            try {
+                                                bgWebRemixDeferred.await()
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                Logger.w(TAG, "Background WEB_REMIX enrichment failed for $videoId (${e.message})")
+                                                return@launch
+                                            }
+                                        onBackgroundTrackingUpdate(cpn, webRes)
+                                    }
+                                enrichJob.invokeOnCompletion { cause ->
+                                    if (cause != null) bgWebRemixDeferred.cancel()
+                                }
+                                registerBackgroundJob?.invoke(enrichJob)
+                            }
+                            val mediaType =
+                                com.maxrave.kotlinytmusicscraper.extractor.classifyMediaType(
+                                    videoDetails = standalone.videoDetails,
+                                    isDirectFastPath = true,
+                                    knownMusicVideoType = knownMusicVideoType,
+                                )
+                            return@runCatching Triple(cpn, standalone, mediaType)
+                        } else {
+                            // A duration mismatch means the requested videoId itself disagrees with
+                            // album/metadata duration (e.g. an OMV music video) — VISIONOS itself is
+                            // healthy, so do not put it into global 15-minute cooldown.
+                            vrFailurePrefix = "visionos:dur_mismatch/${directOutcome.elapsedMs}ms"
+                            immediateFallbackOutcome = directOutcome
+                        }
                     } else {
-                        // A duration mismatch means the requested videoId itself disagrees with
-                        // album/metadata duration (e.g. an OMV music video) — VISIONOS itself is
-                        // healthy, so do not put it into global 15-minute cooldown.
-                        vrFailurePrefix = "visionos:dur_mismatch/${directOutcome.elapsedMs}ms"
+                        if (directOutcome is DirectAudioOutcome.Failure) {
+                            vrFailurePrefix = "visionos:${directOutcome.reason}/${directOutcome.elapsedMs}ms"
+                        }
                         immediateFallbackOutcome = directOutcome
                     }
-                } else {
-                    if (directOutcome is DirectAudioOutcome.Failure) {
-                        vrFailurePrefix = "visionos:${directOutcome.reason}/${directOutcome.elapsedMs}ms"
-                    }
-                    immediateFallbackOutcome = directOutcome
                 }
-            }
 
-            var altClientTried = false
-            var tempRes: PlayerResponse =
-                try {
-                    (
-                        if (bgWebRemixDeferred != null) {
-                            bgWebRemixDeferred.await()
-                        } else {
+                stage = "web_remix_post"
+                var tempRes: PlayerResponse =
+                    try {
+                        (
+                            if (bgWebRemixDeferred != null) {
+                                bgWebRemixDeferred.await()
+                            } else {
+                                fetchPlayerResponse(
+                                    WEB_REMIX,
+                                    videoId,
+                                    playlistId,
+                                    cpn,
+                                    signatureTimestamp,
+                                    timeoutMs = PLAYER_REQUEST_TIMEOUT_MS,
+                                )
+                            }
+                        ).also { webRemixStatusDeferred.complete(it) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        webRemixStatusDeferred.complete(null)
+                        if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                            Logger.d(TAG, "WEB_REMIX player request offline for $videoId (${e.message}); skipping ANDROID fallback")
+                            directDeferred?.cancel()
+                            bgWebRemixDeferred?.cancel()
+                            streamsDeferred.cancel()
+                            throw playerRequestFailure(videoId, e)
+                        }
+                        if (DirectAudioFastPathState.isTransientNetworkError(e)) {
+                            NetworkCoordinator.recordTransportFailure(Clock.System.now().toEpochMilliseconds())
+                            NetworkCoordinator.evictAllPools()
+                        }
+                        // The WEB_REMIX request itself failed (an HTTP error status, or no answer
+                        // at all). One attempt with the ANDROID client before giving up: a refusal
+                        // aimed at the web client does not necessarily apply to it, and the extra
+                        // request is also the pause a 429 asks for — the recovery layers above
+                        // would otherwise repeat this same call unchanged.
+                        altClientTried = true
+                        stage = "android_post"
+                        Logger.w(
+                            TAG,
+                            "WEB_REMIX player request failed for $videoId (${e.message}); trying the ANDROID client",
+                        )
+                        try {
                             fetchPlayerResponse(
-                                WEB_REMIX,
+                                ANDROID,
                                 videoId,
                                 playlistId,
                                 cpn,
                                 signatureTimestamp,
-                                timeoutMs = PLAYER_REQUEST_TIMEOUT_MS,
+                                timeoutMs = FALLBACK_PLAYER_REQUEST_TIMEOUT_MS,
                             )
+                        } catch (altError: CancellationException) {
+                            throw altError
+                        } catch (altError: Exception) {
+                            directDeferred?.cancel()
+                            bgWebRemixDeferred?.cancel()
+                            streamsDeferred.cancel()
+                            throw playerRequestFailure(videoId, altError)
                         }
-                    ).also { webRemixStatusDeferred.complete(it) }
-                } catch (e: CancellationException) {
-                    webRemixStatusDeferred.complete(null)
-                    directDeferred?.cancel()
-                    bgWebRemixDeferred?.cancel()
-                    streamsDeferred.cancel()
-                    throw e
-                } catch (e: Exception) {
-                    webRemixStatusDeferred.complete(null)
-                    if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
-                        Logger.d(TAG, "WEB_REMIX player request offline for $videoId (${e.message}); skipping ANDROID fallback")
-                        directDeferred?.cancel()
-                        bgWebRemixDeferred?.cancel()
-                        streamsDeferred.cancel()
-                        throw playerRequestFailure(videoId, e)
                     }
-                    if (DirectAudioFastPathState.isTransientNetworkError(e)) {
-                        NetworkCoordinator.recordTransportFailure(Clock.System.now().toEpochMilliseconds())
-                        NetworkCoordinator.evictAllPools()
-                    }
-                    // The WEB_REMIX request itself failed (an HTTP error status, or no answer
-                    // at all). One attempt with the ANDROID client before giving up: a refusal
-                    // aimed at the web client does not necessarily apply to it, and the extra
-                    // request is also the pause a 429 asks for — the recovery layers above
-                    // would otherwise repeat this same call unchanged.
-                    altClientTried = true
-                    Logger.w(
-                        TAG,
-                        "WEB_REMIX player request failed for $videoId (${e.message}); trying the ANDROID client",
-                    )
-                    try {
-                        fetchPlayerResponse(
-                            ANDROID,
-                            videoId,
-                            playlistId,
-                            cpn,
-                            signatureTimestamp,
-                            timeoutMs = FALLBACK_PLAYER_REQUEST_TIMEOUT_MS,
-                        )
-                    } catch (altError: CancellationException) {
-                        directDeferred?.cancel()
-                        bgWebRemixDeferred?.cancel()
-                        streamsDeferred.cancel()
-                        throw altError
-                    } catch (altError: Exception) {
-                        directDeferred?.cancel()
-                        bgWebRemixDeferred?.cancel()
-                        streamsDeferred.cancel()
-                        throw playerRequestFailure(videoId, altError)
-                    }
-                }
 
             playerResponseMs = Clock.System.now().toEpochMilliseconds() - resolveStartMs
 
@@ -2634,6 +2602,7 @@ class YouTube {
                     liveStreamHlsUrl(videoId)
                         ?: ytMusic.getLiveHlsUrl(videoId)
                         ?: throw RuntimeException("No live HLS URL found for $videoId")
+                playTimingLogged = true
                 Logger.i(
                     "PlayTiming",
                     "id=$videoId live post=${playerResponseMs}ms total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
@@ -2671,6 +2640,7 @@ class YouTube {
                     streamsDeferred.cancel()
                     StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
                     val tierSummary = vrFailurePrefix ?: "visionos:unplayable"
+                    playTimingLogged = true
                     Logger.w(
                         "PlayTiming",
                         "id=$videoId fail post=${playerResponseMs}ms extractor=0ms tier=[$tierSummary] web=${tempRes.playabilityStatus.status} alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
@@ -2679,6 +2649,7 @@ class YouTube {
                 }
             }
 
+            stage = "extractors"
             if (immediateFallbackOutcome != null) {
                 streams = streamsDeferred.await()
                 if (streams.isEmpty() && immediateFallbackOutcome is DirectAudioOutcome.Success) {
@@ -2800,6 +2771,7 @@ class YouTube {
                 }
 
                 val directRejected = videoId in directTempRejectedIds.value
+                stage = "direct_web_remix"
                 val directFromTemp =
                     if (!directRejected) {
                         resolveDirectOrDeciphered(tempRes, "WEB_REMIX")
@@ -2828,6 +2800,7 @@ class YouTube {
                             break
                         }
                         altClientTried = true
+                        stage = "direct_fallback:${client.clientName}"
                         var transportFailure = false
                         var offlineFailure = false
                         val requestSignatureTimestamp =
@@ -2931,6 +2904,7 @@ class YouTube {
                     // where this one did not. The refused response keeps supplying the
                     // playback tracking.
                     altClientTried = true
+                    stage = "pair_android"
                     altRes =
                         try {
                             fetchPlayerResponse(
@@ -3013,6 +2987,7 @@ class YouTube {
                 ) {
                     StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
                 }
+                playTimingLogged = true
                 Logger.w(
                     "PlayTiming",
                     "id=$videoId fail post=${playerResponseMs}ms extractor=${extractorMs}ms tier=[$tierSummary] web=${finalResponse.playabilityStatus.status} alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
@@ -3024,6 +2999,8 @@ class YouTube {
                     botCheckDetected = botCheckDetected,
                 )
             }
+            stage = "done"
+            playTimingLogged = true
             Logger.i(
                 "PlayTiming",
                 "id=$videoId post=${playerResponseMs}ms extractor=${extractorMs}ms tier=[$tierSummary] alt=$altClientTried total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
@@ -3034,7 +3011,7 @@ class YouTube {
                     isDirectFastPath = false,
                     knownMusicVideoType = knownMusicVideoType,
                 )
-            return@runCatching Triple(
+            Triple(
                 cpn,
                 decodedSigResponse.copy(
                     videoDetails = decodedSigResponse.videoDetails?.copy(),
@@ -3042,6 +3019,27 @@ class YouTube {
                 ),
                 thumbnails,
             )
+            } catch (e: CancellationException) {
+                webRemixStatusDeferred.complete(null)
+                directDeferred?.cancel()
+                bgWebRemixDeferred?.cancel()
+                streamsDeferred?.cancel()
+                if (!playTimingLogged) {
+                    playTimingLogged = true
+                    val extractorTier = ExtractTiming.consume(videoId)
+                    val tierSummary =
+                        vrTierOverride
+                            ?: listOfNotNull(vrFailurePrefix, extractorTier)
+                                .joinToString(" -> ")
+                                .ifEmpty { "none" }
+                    val elapsedMs = Clock.System.now().toEpochMilliseconds() - resolveStartMs
+                    Logger.w(
+                        "PlayTiming",
+                        "id=$videoId cancelled stage=$stage post=${playerResponseMs}ms extractor=${extractorMs}ms tier=[$tierSummary] alt=$altClientTried total=${elapsedMs}ms",
+                    )
+                }
+                throw e
+            }
         }
 
     suspend fun updateWatchTime(
@@ -3738,7 +3736,12 @@ class YouTube {
             if (playerResult.isFailure) {
                 val failure = playerResult.exceptionOrNull()
                 if (failure is CancellationException) throw failure
-                if (failure is StreamResolutionException && failure.reason == StreamResolutionException.Reason.NO_NETWORK) {
+                if (failure is StreamResolutionException &&
+                    (
+                        failure.reason == StreamResolutionException.Reason.NO_NETWORK ||
+                            failure.reason == StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED
+                    )
+                ) {
                     val backoffDelaysMs = longArrayOf(1_000L, 2_000L)
                     for (delayMs in backoffDelaysMs) {
                         delay(delayMs)
@@ -3751,7 +3754,12 @@ class YouTube {
                         if (playerResult.isSuccess) break
                         val retryErr = playerResult.exceptionOrNull()
                         if (retryErr is CancellationException) throw retryErr
-                        if (retryErr !is StreamResolutionException || retryErr.reason != StreamResolutionException.Reason.NO_NETWORK) {
+                        if (retryErr !is StreamResolutionException ||
+                            (
+                                retryErr.reason != StreamResolutionException.Reason.NO_NETWORK &&
+                                    retryErr.reason != StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED
+                            )
+                        ) {
                             break
                         }
                     }
@@ -4000,4 +4008,57 @@ internal fun buildSongInfoFromNext(
         like = returnYouTubeDislikeResponse?.likes,
         dislike = returnYouTubeDislikeResponse?.dislikes,
     )
+}
+
+internal fun classifyNoStreamFailure(
+    videoId: String,
+    tempRes: PlayerResponse,
+    extractorProducedStreams: Boolean = false,
+    botCheckDetected: Boolean = false,
+    isOnline: Boolean = NetworkCoordinator.isOnline,
+): StreamResolutionException {
+    val playability = tempRes.playabilityStatus
+    if (playability.status == "OK") {
+        return when {
+            botCheckDetected ->
+                StreamResolutionException(
+                    StreamResolutionException.Reason.BOT_CHECK,
+                    "YouTube temporarily requested bot verification for $videoId",
+                )
+            extractorProducedStreams ->
+                StreamResolutionException(
+                    StreamResolutionException.Reason.UNAVAILABLE,
+                    "No stream URL found for $videoId",
+                )
+            !isOnline ->
+                StreamResolutionException(
+                    StreamResolutionException.Reason.NO_NETWORK,
+                    "No stream URL found for $videoId",
+                )
+            else ->
+                StreamResolutionException(
+                    StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED,
+                    "No stream URL found for $videoId",
+                )
+        }
+    }
+    val reasonText = playability.reason?.let { ": $it" } ?: ""
+    // A premiere or scheduled live that has not started reports LIVE_STREAM_OFFLINE; that
+    // is "not yet", not a refusal.
+    return if (playability.status == "LIVE_STREAM_OFFLINE") {
+        StreamResolutionException(
+            StreamResolutionException.Reason.UNAVAILABLE,
+            "The stream for $videoId has not started yet$reasonText",
+        )
+    } else if (botCheckDetected || DirectAudioFastPathState.isBotCheck(playability.status, playability.reason)) {
+        StreamResolutionException(
+            StreamResolutionException.Reason.BOT_CHECK,
+            "YouTube refused $videoId (${playability.status})$reasonText",
+        )
+    } else {
+        StreamResolutionException(
+            StreamResolutionException.Reason.REFUSED_BY_YOUTUBE,
+            "YouTube refused $videoId (${playability.status})$reasonText",
+        )
+    }
 }
