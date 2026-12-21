@@ -334,6 +334,11 @@ internal class LocalDataSource(
         videoId: String,
     ) = databaseDao.updateDownloadState(downloadState, videoId)
 
+    suspend fun updateUnavailable(
+        videoId: String,
+        isUnavailable: Boolean,
+    ) = databaseDao.updateUnavailable(isUnavailable, videoId)
+
     suspend fun getAllArtists(limit: Int) = databaseDao.getAllArtists(limit)
 
     suspend fun insertArtist(artist: ArtistEntity) = databaseDao.insertArtist(artist)

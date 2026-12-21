@@ -8,6 +8,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
 import com.maxrave.kotlinytmusicscraper.extension.toListFormat
 import com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathParser
 import com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState
+import com.maxrave.kotlinytmusicscraper.extractor.ExtractRefusal
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractTiming
 import com.maxrave.kotlinytmusicscraper.extractor.ParsedDirectPlayerResponse
@@ -235,6 +236,7 @@ class YouTube {
     private val directAudioFastPath = DirectAudioFastPathState()
     private val visionOsVisitorMutex = Mutex()
     private val warmUpScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val extractorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var cachedVisionOsVisitorData: String? = null
     private var cachedVisionOsVisitorDataAtMs: Long = 0L
 
@@ -2060,6 +2062,7 @@ class YouTube {
         tempRes: PlayerResponse,
         extractorProducedStreams: Boolean = false,
         botCheckDetected: Boolean = false,
+        extractorContentRefusal: String? = null,
     ): StreamResolutionException =
         classifyNoStreamFailure(
             videoId = videoId,
@@ -2067,6 +2070,7 @@ class YouTube {
             extractorProducedStreams = extractorProducedStreams,
             botCheckDetected = botCheckDetected,
             isOnline = NetworkCoordinator.isOnline,
+            extractorContentRefusal = extractorContentRefusal,
         )
 
     private sealed interface DirectAudioOutcome {
@@ -2278,40 +2282,51 @@ class YouTube {
         )
     }
 
+    private class ExtractionCancelFlag {
+        @kotlin.concurrent.Volatile
+        var cancelled: Boolean = false
+    }
+
     private suspend fun extractFallbackStreams(
         videoId: String,
         extractionId: Long,
         requireVideo: Boolean,
         timeoutMs: Long = EXTRACTOR_OVERALL_TIMEOUT_MS,
     ): List<Pair<Int, String>> {
+        val cancelFlag = ExtractionCancelFlag()
+        val deferred =
+            extractorScope.async {
+                ytMusic.getNewPipePlayer(
+                    videoId = videoId,
+                    extractionId = extractionId,
+                    isCancelled = { cancelFlag.cancelled },
+                    requireVideo = requireVideo,
+                )
+            }
         return try {
             withTimeoutOrNull(timeoutMs) {
-                val innerContext = coroutineContext
-                val cancelHook =
-                    innerContext[Job]?.invokeOnCompletion { cause ->
-                        if (cause != null) ytMusic.cancelExtraction(extractionId)
-                    }
-                try {
-                    ytMusic.getNewPipePlayer(
-                        videoId = videoId,
-                        extractionId = extractionId,
-                        isCancelled = { !innerContext.isActive },
-                        requireVideo = requireVideo,
-                    )
-                } finally {
-                    cancelHook?.dispose()
-                }
+                deferred.await()
             } ?: run {
+                cancelFlag.cancelled = true
                 ytMusic.cancelExtraction(extractionId)
+                deferred.cancel()
                 Logger.w(TAG, "Extractor timed out after ${timeoutMs}ms for $videoId; cancelled")
                 emptyList()
             }
         } catch (e: CancellationException) {
+            cancelFlag.cancelled = true
             ytMusic.cancelExtraction(extractionId)
+            deferred.cancel()
             throw e
         } catch (e: Exception) {
             Logger.w(TAG, "Extractor failed for $videoId (${e.message}); resolving without it")
             emptyList()
+        } finally {
+            if (!deferred.isCompleted) {
+                cancelFlag.cancelled = true
+                ytMusic.cancelExtraction(extractionId)
+                deferred.cancel()
+            }
         }
     }
 
@@ -2358,6 +2373,7 @@ class YouTube {
             // stages and tiers in both debug and release app logs.
             val resolveStartMs = Clock.System.now().toEpochMilliseconds()
             ExtractTiming.consume(videoId)
+            ExtractRefusal.consume(videoId)
             var playerResponseMs = 0L
             var extractorMs = 0L
             var stage = "init"
@@ -2705,6 +2721,7 @@ class YouTube {
             }
 
             extractorMs = Clock.System.now().toEpochMilliseconds() - resolveStartMs
+            val extractorContentRefusal = ExtractRefusal.consume(videoId)
             if (response == null) {
                 response = newPipePlayer(videoId, tempRes, preferredAudioLanguage, streams)
             }
@@ -2723,6 +2740,27 @@ class YouTube {
                                     (earlyOrCombinedDirect.reason == "login_required" && StreamHealthRegistry.isBotCheckActive())
                             )
                     )
+            if (response == null && streams.isEmpty() && extractorContentRefusal != null && !botCheckDetected) {
+                StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
+                val extractorTier = ExtractTiming.consume(videoId)
+                val tierSummary =
+                    vrTierOverride
+                        ?: listOfNotNull(vrFailurePrefix, extractorTier)
+                            .joinToString(" -> ")
+                            .ifEmpty { "none" }
+                playTimingLogged = true
+                Logger.w(
+                    "PlayTiming",
+                    "id=$videoId fail post=${playerResponseMs}ms extractor=${extractorMs}ms tier=[$tierSummary] web=${tempRes.playabilityStatus.status} alt=false total=${Clock.System.now().toEpochMilliseconds() - resolveStartMs}ms",
+                )
+                throw noStreamFailure(
+                    videoId = videoId,
+                    tempRes = tempRes,
+                    extractorProducedStreams = false,
+                    botCheckDetected = false,
+                    extractorContentRefusal = extractorContentRefusal,
+                )
+            }
             if (response == null && streams.isEmpty()) {
                 fun firstDirectAudioUrl(res: PlayerResponse): String? =
                     res.streamingData
@@ -4016,6 +4054,7 @@ internal fun classifyNoStreamFailure(
     extractorProducedStreams: Boolean = false,
     botCheckDetected: Boolean = false,
     isOnline: Boolean = NetworkCoordinator.isOnline,
+    extractorContentRefusal: String? = null,
 ): StreamResolutionException {
     val playability = tempRes.playabilityStatus
     if (playability.status == "OK") {
@@ -4024,6 +4063,11 @@ internal fun classifyNoStreamFailure(
                 StreamResolutionException(
                     StreamResolutionException.Reason.BOT_CHECK,
                     "YouTube temporarily requested bot verification for $videoId",
+                )
+            extractorContentRefusal != null ->
+                StreamResolutionException(
+                    StreamResolutionException.Reason.REFUSED_BY_YOUTUBE,
+                    "YouTube refused $videoId (UNPLAYABLE): $extractorContentRefusal",
                 )
             extractorProducedStreams ->
                 StreamResolutionException(

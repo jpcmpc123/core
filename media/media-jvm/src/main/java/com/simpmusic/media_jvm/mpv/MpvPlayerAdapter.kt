@@ -1641,11 +1641,14 @@ class MpvPlayerAdapter(
                                 }
                             }
                             if (source == null || source.url.isEmpty()) {
-                                Logger.e(
-                                    TAG,
+                                val message =
                                     "Failed to extract playable URL for $videoId" +
-                                        (unrecoverableReason?.let { " ($it)" } ?: if (offlineFailure) " (offline)" else " after retry"),
-                                )
+                                        (unrecoverableReason?.let { " ($it)" } ?: if (offlineFailure) " (offline)" else " after retry")
+                                if (unrecoverableReason != null || offlineFailure) {
+                                    Logger.w(TAG, message)
+                                } else {
+                                    Logger.e(TAG, message)
+                                }
                                 pendingPlayerError = unrecoverableReason to (unrecoverableReason == null)
                                 transitionToState(InternalState.ERROR)
                                 return@launch

@@ -141,6 +141,7 @@ fun Track.toSongEntity(): SongEntity {
         liked = false,
         totalPlayTime = 0,
         downloadState = 0,
+        isUnavailable = this.isUnavailable,
     )
 }
 
@@ -169,6 +170,7 @@ fun SongEntity.toTrack(): Track {
         feedbackTokens = null,
         resultType = if (isLive) LIVE_RESULT_TYPE else null,
         year = "",
+        isUnavailable = this.isUnavailable,
     )
 }
 

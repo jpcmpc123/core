@@ -29,4 +29,10 @@ data class Track(
      * up with view counts. Defaulted so existing persisted queue JSON still decodes.
      */
     val views: String? = null,
+    /**
+     * True when YouTube Music marks this row unavailable (`MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT`)
+     * or playback/download encountered a definitive content refusal. Defaulted to `false` so
+     * existing persisted JSON rows never turn grey falsely (unlike legacy hardcoded `isAvailable`).
+     */
+    val isUnavailable: Boolean = false,
 )

@@ -91,6 +91,7 @@ internal class StreamRepositoryImpl(
 
     private val lastUnrecoverableErrors = MutableStateFlow<Map<String, String>>(emptyMap())
     private val lastOfflineErrors = MutableStateFlow<Set<String>>(emptySet())
+    private val deferredCacheEvictions = MutableStateFlow<Set<String>>(emptySet())
     private val updateFormatMutex = Mutex()
     private val inFlightUpdateFormats = mutableSetOf<String>()
     private val updateFormatFailureCooldownUntilMs = mutableMapOf<String, Long>()
@@ -121,6 +122,26 @@ internal class StreamRepositoryImpl(
                     updateFormatFailureCooldownUntilMs.clear()
                 }
                 flushPendingPlaybackPingsAsync()
+            }
+        }
+        NetworkCoordinator.registerActiveMediaIdListener { _, newId ->
+            drainDeferredCacheEvictionsAsync(newId)
+        }
+    }
+
+    private fun drainDeferredCacheEvictionsAsync(currentActiveMediaId: String?) {
+        val pending = deferredCacheEvictions.value
+        if (pending.isEmpty()) return
+        val toEvict = pending.filter { it != currentActiveMediaId }
+        if (toEvict.isEmpty()) return
+        deferredCacheEvictions.update { it - toEvict.toSet() }
+        backgroundScope.launch {
+            for (id in toEvict) {
+                if (id == NetworkCoordinator.activeMediaId) {
+                    deferredCacheEvictions.update { it + id }
+                } else {
+                    runCatching { cacheRepository.removeCachedSong(id) }
+                }
             }
         }
     }
@@ -294,29 +315,20 @@ internal class StreamRepositoryImpl(
         stored: NewFormatEntity?,
         newFormat: NewFormatEntity,
     ) {
-        // Encode guard: the playback cache is keyed only by media id, so when a
-        // re-resolve stores a different encode under an id that already has cached
-        // spans — another itag, or the same itag at another content length or duration — the
-        // player stitches old and new bytes together and the track skips mid-play.
-        // Drop the cached spans here, before the new row (and its URL) is emitted.
-        val durationChanged =
-            stored?.lengthSeconds != null &&
-                newFormat.lengthSeconds != null &&
-                abs(stored.lengthSeconds!! - newFormat.lengthSeconds!!) >= 2
-        if (stored != null &&
-            (stored.itag != newFormat.itag ||
-                (stored.contentLength != null &&
-                    newFormat.contentLength != null &&
-                    stored.contentLength != newFormat.contentLength) ||
-                durationChanged)
-        ) {
+        if (stored != null && shouldEvictForEncodeChange(stored, newFormat)) {
             Logger.w(
                 "Stream",
                 "Encode changed for ${newFormat.videoId}: itag ${stored.itag} -> ${newFormat.itag}, " +
                     "contentLength ${stored.contentLength} -> ${newFormat.contentLength}, " +
                     "lengthSeconds ${stored.lengthSeconds} -> ${newFormat.lengthSeconds}; evicting cached spans",
             )
-            cacheRepository.removeCachedSong(newFormat.videoId.removePrefix(MERGING_DATA_TYPE.VIDEO))
+            val cleanId = newFormat.videoId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+            if (cleanId == NetworkCoordinator.activeMediaId) {
+                deferredCacheEvictions.update { it + cleanId }
+                Logger.d("Stream", "Deferred cache eviction for actively playing track $cleanId")
+            } else {
+                cacheRepository.removeCachedSong(cleanId)
+            }
         }
     }
 
@@ -1000,6 +1012,11 @@ internal class StreamRepositoryImpl(
                         if (!isVideo && !muxed) {
                             verifiedAudioIds.update { it + videoId }
                         }
+                        if (localSong?.isUnavailable == true) {
+                            backgroundScope.launch {
+                                runCatching { localDataSource.updateUnavailable(videoId, false) }
+                            }
+                        }
                         formatInsertScheduled = true
                         insertNewFormatAsync(
                             NewFormatEntity(
@@ -1100,6 +1117,11 @@ internal class StreamRepositoryImpl(
                                     }
                                 base + (videoId to reason)
                             }
+                            if (!com.maxrave.common.isLocalDeviceAudioId(videoId) && !LiveStreamRegistry.isLive(videoId)) {
+                                backgroundScope.launch {
+                                    runCatching { localDataSource.updateUnavailable(videoId, true) }
+                                }
+                            }
                         }
                         when (failureKind) {
                             StreamFailureKind.NO_NETWORK ->
@@ -1108,9 +1130,9 @@ internal class StreamRepositoryImpl(
                                 Logger.w("Stream", "Temporary bot verification resolving $videoId: ${it.message}")
                             StreamFailureKind.TRANSIENT_EXTRACTOR ->
                                 Logger.w("Stream", "Transient extractor exhaustion resolving $videoId: ${it.message}")
-                            StreamFailureKind.UNRECOVERABLE,
-                            StreamFailureKind.OTHER,
-                            ->
+                            StreamFailureKind.UNRECOVERABLE ->
+                                Logger.w("Stream", "Unrecoverable stream failure resolving $videoId: ${it.message}")
+                            StreamFailureKind.OTHER ->
                                 Logger.e("Stream", "Error resolving $videoId: ${it.message}")
                         }
                         emit(null)
@@ -1369,6 +1391,15 @@ internal class StreamRepositoryImpl(
             }
         }
     }
+
+    override suspend fun clearUnavailableStatus(videoId: String) =
+        withContext(Dispatchers.IO) {
+            StreamHealthRegistry.clearDefinitiveUnavailable(videoId)
+            lastUnrecoverableErrors.update { current ->
+                if (videoId in current) current - videoId else current
+            }
+            localDataSource.updateUnavailable(videoId, false)
+        }
 
     override fun consumeLastUnrecoverableError(videoId: String): String? {
         var message: String? = null
@@ -1664,6 +1695,35 @@ internal enum class StreamFailureKind {
     TRANSIENT_EXTRACTOR,
     UNRECOVERABLE,
     OTHER,
+}
+
+internal const val ENCODE_CONTENT_LENGTH_MIN_TOLERANCE_BYTES = 16_384L
+internal const val ENCODE_CONTENT_LENGTH_TOLERANCE_RATIO = 0.01
+
+/**
+ * Returns true when a newly resolved format represents a materially different encode than [stored]
+ * and cached spans should be evicted. Minor CDN/client variance (<= max(16 KB, 1%)) on the same
+ * `itag` and duration (`|diff| < 2s`) does NOT trigger eviction.
+ */
+internal fun shouldEvictForEncodeChange(
+    stored: NewFormatEntity?,
+    newFormat: NewFormatEntity,
+): Boolean {
+    if (stored == null) return false
+    if (stored.itag != newFormat.itag) return true
+    val oldDuration = stored.lengthSeconds
+    val newDuration = newFormat.lengthSeconds
+    if (oldDuration != null && newDuration != null && abs(oldDuration - newDuration) >= 2) {
+        return true
+    }
+    val oldLen = stored.contentLength
+    val newLen = newFormat.contentLength
+    if (oldLen != null && newLen != null) {
+        val diff = abs(oldLen - newLen)
+        val tolerance = maxOf(ENCODE_CONTENT_LENGTH_MIN_TOLERANCE_BYTES, (oldLen * ENCODE_CONTENT_LENGTH_TOLERANCE_RATIO).toLong())
+        if (diff > tolerance) return true
+    }
+    return false
 }
 
 internal fun classifyStreamFailure(

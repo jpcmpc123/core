@@ -8,6 +8,11 @@ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.logger.Logger
 import dev.maxrave.pipepipe.extractor.NewPipe
 import dev.maxrave.pipepipe.extractor.ServiceList
+import dev.maxrave.pipepipe.extractor.exceptions.AgeRestrictedContentException as PipeAgeRestrictedContentException
+import dev.maxrave.pipepipe.extractor.exceptions.ContentNotAvailableException as PipeContentNotAvailableException
+import dev.maxrave.pipepipe.extractor.exceptions.GeographicRestrictionException as PipeGeographicRestrictionException
+import dev.maxrave.pipepipe.extractor.exceptions.PaidContentException as PipePaidContentException
+import dev.maxrave.pipepipe.extractor.exceptions.PrivateContentException as PipePrivateContentException
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeApiDecoder
 import dev.maxrave.pipepipe.extractor.stream.StreamInfo
 import io.ktor.client.engine.ProxyConfig
@@ -21,9 +26,15 @@ import okio.Path.Companion.toPath
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import org.schabi.newpipe.extractor.NewPipe as BraveNewPipe
 import org.schabi.newpipe.extractor.ServiceList as BraveServiceList
+import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException as BraveAgeRestrictedContentException
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException as BraveContentNotAvailableException
+import org.schabi.newpipe.extractor.exceptions.GeographicRestrictionException as BraveGeographicRestrictionException
+import org.schabi.newpipe.extractor.exceptions.PaidContentException as BravePaidContentException
+import org.schabi.newpipe.extractor.exceptions.PrivateContentException as BravePrivateContentException
 import org.schabi.newpipe.extractor.stream.StreamInfo as BraveStreamInfo
 
 private const val TAG = "Extractor"
@@ -36,20 +47,88 @@ private const val LOCAL_TIER_SKIP_MS = 10 * 60 * 1000L
 private const val REMOTE_TIER_SKIP_MS = 10 * 60 * 1000L
 private const val MAX_TIER_SKIP_MS = 30 * 60 * 1000L
 
-// Once a tier passes a real HEAD check, skip the synchronous HEAD probe for subsequent fresh
-// tracks on that same tier for up to 5 minutes. Revoked immediately on any player rejection.
-private const val HEAD_TRUST_WINDOW_MS = 5 * 60 * 1000L
-private const val MAX_UNVERIFIED_TRACKS = 32
-
 // Delay before hedging PipePipe when BravePipe is slow to answer.
 private const val HEDGE_PIPE_FALLBACK_MS = 3_500L
 private const val PIPE_LOCK_POLL_MS = 50L
 private const val PIPE_LOCK_TIMEOUT_MS = 6_000L
 
+private fun Throwable.isPipeTypedPerTrackContentError(): Boolean {
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 8) {
+        if (current is PipeContentNotAvailableException ||
+            current is PipePrivateContentException ||
+            current is PipeAgeRestrictedContentException ||
+            current is PipeGeographicRestrictionException ||
+            current is PipePaidContentException
+        ) {
+            return true
+        }
+        current = current.cause
+        depth++
+    }
+    return false
+}
+
+private fun Throwable.isPipeDefinitiveUnavailable(): String? {
+    DirectAudioFastPathState.isDefinitiveExtractorUnavailable(this)?.let { return it }
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 8) {
+        if (current is PipeContentNotAvailableException || current is PipePrivateContentException) {
+            val msg = current.message?.trim().orEmpty()
+            if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
+                return null
+            }
+            return msg.ifEmpty { current::class.simpleName ?: "Content unavailable" }.take(160)
+        }
+        current = current.cause
+        depth++
+    }
+    return null
+}
+
+private fun Throwable.isBraveTypedPerTrackContentError(): Boolean {
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 8) {
+        if (current is BraveContentNotAvailableException ||
+            current is BravePrivateContentException ||
+            current is BraveAgeRestrictedContentException ||
+            current is BraveGeographicRestrictionException ||
+            current is BravePaidContentException
+        ) {
+            return true
+        }
+        current = current.cause
+        depth++
+    }
+    return false
+}
+
+private fun Throwable.isBraveDefinitiveUnavailable(): String? {
+    DirectAudioFastPathState.isDefinitiveExtractorUnavailable(this)?.let { return it }
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 8) {
+        if (current is BraveContentNotAvailableException || current is BravePrivateContentException) {
+            val msg = current.message?.trim().orEmpty()
+            if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
+                return null
+            }
+            return msg.ifEmpty { current::class.simpleName ?: "Content unavailable" }.take(160)
+        }
+        current = current.cause
+        depth++
+    }
+    return null
+}
+
 actual class Extractor {
     private class TierExtract(
         val streams: List<Pair<Int, String>>,
         val unverifiedTier: String?,
+        val servedTier: String,
         val sourceLabel: String,
     )
 
@@ -59,14 +138,10 @@ actual class Extractor {
     private val pipePipeLock = ReentrantLock()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val trustLock = Any()
-    private var localTierTrustedUntilMs: Long = 0L
-    private var remoteTierTrustedUntilMs: Long = 0L
-
-    // BravePipe URLs are per track, so one good HEAD proves little for the next track: its trust is
-    // governed by HeadTrustPolicy (HEAD streak + escalating cooldown after a rejection).
-    private val braveHeadTrust = HeadTrustPolicy(nowMs = { SystemClock.elapsedRealtime() })
-    private val unverifiedExtracts = LinkedHashMap<String, String>()
+    // Unified HeadTrustPolicy across local, pipepipe.dev, and brave tiers (HEAD streak +
+    // escalating cooldown after a rejection, plus last-served tier attribution for HEAD-verified
+    // streams that later return HTTP 403).
+    private val tierPolicy = ExtractorTierPolicy(nowMs = { SystemClock.elapsedRealtime() })
 
     // Set when the local tier's stream URLs are rejected (see pipePipeStreams): until this
     // deadline the local tier is skipped, because retrying it on every track would pay a full
@@ -100,61 +175,6 @@ actual class Extractor {
     private fun localTierSkipped(): Boolean = SystemClock.elapsedRealtime() < localTierBrokenUntilMs
 
     private fun remoteTierSkipped(): Boolean = SystemClock.elapsedRealtime() < remoteTierBrokenUntilMs
-
-    private fun isTierTrusted(tier: String): Boolean =
-        synchronized(trustLock) {
-            val now = SystemClock.elapsedRealtime()
-            when (tier) {
-                LOCAL_TIER -> now < localTierTrustedUntilMs
-                REMOTE_TIER -> now < remoteTierTrustedUntilMs
-                else -> false
-            }
-        }
-
-    private fun markTierTrusted(tier: String) {
-        synchronized(trustLock) {
-            val until = SystemClock.elapsedRealtime() + HEAD_TRUST_WINDOW_MS
-            when (tier) {
-                LOCAL_TIER -> {
-                    localTierTrustedUntilMs = until
-                    localConsecutiveFailures = 0
-                }
-                REMOTE_TIER -> {
-                    remoteTierTrustedUntilMs = until
-                    remoteConsecutiveFailures = 0
-                }
-            }
-        }
-    }
-
-    private fun clearTierTrust(tier: String) {
-        synchronized(trustLock) {
-            when (tier) {
-                LOCAL_TIER -> localTierTrustedUntilMs = 0L
-                REMOTE_TIER -> remoteTierTrustedUntilMs = 0L
-            }
-        }
-    }
-
-    private fun recordUnverified(
-        videoId: String,
-        tier: String,
-    ) {
-        if (videoId.isEmpty()) return
-        synchronized(trustLock) {
-            unverifiedExtracts.remove(videoId)
-            unverifiedExtracts[videoId] = tier
-            while (unverifiedExtracts.size > MAX_UNVERIFIED_TRACKS) {
-                unverifiedExtracts.remove(unverifiedExtracts.keys.firstOrNull() ?: break)
-            }
-        }
-    }
-
-    private fun clearUnverified(videoId: String) {
-        synchronized(trustLock) {
-            unverifiedExtracts.remove(videoId)
-        }
-    }
 
     actual fun init() {
         NewPipe.init(newPipeDownloader)
@@ -190,12 +210,7 @@ actual class Extractor {
     ): DecodedCipherBatch? = faradayDecoder.decodeBatchOrNull(signatures, throttlingParameters)
 
     actual fun clearHeadTrust() {
-        synchronized(trustLock) {
-            localTierTrustedUntilMs = 0L
-            remoteTierTrustedUntilMs = 0L
-            unverifiedExtracts.clear()
-        }
-        braveHeadTrust.reset()
+        tierPolicy.reset()
         localTierBrokenUntilMs = 0L
         remoteTierBrokenUntilMs = 0L
         localConsecutiveFailures = 0
@@ -203,21 +218,17 @@ actual class Extractor {
     }
 
     actual fun onStreamRejected(videoId: String) {
-        val rejectedTier =
-            synchronized(trustLock) {
-                val tier = unverifiedExtracts.remove(videoId)
-                if (tier == null) {
-                    // Not delivered with head=skip, but a retry of it must still be HEAD-verified.
-                    braveHeadTrust.noteRejected(videoId)
-                    return
-                }
-                when (tier) {
-                    LOCAL_TIER -> localTierTrustedUntilMs = 0L
-                    REMOTE_TIER -> remoteTierTrustedUntilMs = 0L
-                    BRAVE_TIER -> braveHeadTrust.onSkippedStreamRejected(videoId)
-                }
-                tier
+        val outcome = tierPolicy.onStreamRejected(videoId, fallbackTier = BRAVE_TIER)
+        val rejectedTier = outcome.unverifiedTier
+        if (rejectedTier == null) {
+            if (outcome.servedTier != null) {
+                Logger.w(
+                    TAG,
+                    "HEAD-verified stream rejected for $videoId on tier=${outcome.servedTier}; resetting HEAD trust streak",
+                )
             }
+            return
+        }
         Logger.w(TAG, "HEAD-skipped stream rejected for $videoId on tier=$rejectedTier; revoking trust")
         if (rejectedTier == LOCAL_TIER) {
             markLocalTierBroken()
@@ -251,6 +262,7 @@ actual class Extractor {
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> =
         ExtractorCallRegistry.runWithToken(extractionId, isCancelled) {
+            ExtractRefusal.consume(videoId)
             val resultLock = Any()
             var audioOnlyResult: TierExtract? = null
             val collectAudioOnly: (TierExtract) -> Unit = { extract ->
@@ -260,6 +272,8 @@ actual class Extractor {
             }
             val attempts = Collections.synchronizedList(mutableListOf<String>())
             val offlineDetected = AtomicBoolean(!com.maxrave.common.NetworkCoordinator.isOnline)
+            val definitiveContentRefusal = AtomicReference<String?>(null)
+            val tierSawNonContentFailure = AtomicBoolean(false)
             var winner: TierExtract? = null
 
             try {
@@ -281,7 +295,15 @@ actual class Extractor {
                 }
 
                 if (localSkipped && remoteSkipped) {
-                    braveStreams(videoId, attempts, { offlineDetected.get() || isCancelled() }, bravePerTrackContentRefusal, offlineDetected)?.let {
+                    braveStreams(
+                        videoId = videoId,
+                        attempts = attempts,
+                        isCancelled = { offlineDetected.get() || isCancelled() },
+                        perTrackContentRefusal = bravePerTrackContentRefusal,
+                        definitiveContentRefusal = definitiveContentRefusal,
+                        nonContentFailure = tierSawNonContentFailure,
+                        offlineDetected = offlineDetected,
+                    )?.let {
                         winner = it
                         ExtractSource.record(videoId, it.sourceLabel)
                         return@runWithToken it.streams
@@ -315,6 +337,8 @@ actual class Extractor {
                                                 attempts = attempts,
                                                 isCancelled = isBraveCancelled,
                                                 perTrackContentRefusal = bravePerTrackContentRefusal,
+                                                definitiveContentRefusal = definitiveContentRefusal,
+                                                nonContentFailure = tierSawNonContentFailure,
                                                 offlineDetected = offlineDetected,
                                                 onOffline = onOfflineAbort,
                                             )
@@ -334,6 +358,8 @@ actual class Extractor {
                                                         isCancelled = isPipeCancelled,
                                                         onAudioOnlyResult = collectAudioOnly,
                                                         onOffline = onOfflineAbort,
+                                                        definitiveContentRefusal = definitiveContentRefusal,
+                                                        nonContentFailure = tierSawNonContentFailure,
                                                     )
                                             }
                                             if (fallbackExtract == null && !localSkipped && !isPipeCancelled()) {
@@ -347,6 +373,8 @@ actual class Extractor {
                                                         isCancelled = isPipeCancelled,
                                                         onAudioOnlyResult = collectAudioOnly,
                                                         onOffline = onOfflineAbort,
+                                                        definitiveContentRefusal = definitiveContentRefusal,
+                                                        nonContentFailure = tierSawNonContentFailure,
                                                     )
                                             }
                                             fallbackExtract
@@ -374,8 +402,13 @@ actual class Extractor {
                     }
                 }
 
-                if (!bravePerTrackContentRefusal.get() && !offlineDetected.get()) {
-                    if (remoteSkipped && !isCancelled()) {
+                // Do not hammer tiers in cooldown on every track: allow at most one spaced probe
+                // per cooldown tier (>= 60s), and never after a per-track content refusal.
+                if (!bravePerTrackContentRefusal.get() &&
+                    definitiveContentRefusal.get() == null &&
+                    !offlineDetected.get()
+                ) {
+                    if (remoteSkipped && !isCancelled() && tierPolicy.canProbeSkippedTier(REMOTE_TIER)) {
                         pipePipeStreams(
                             videoId = videoId,
                             tier = REMOTE_TIER,
@@ -385,14 +418,17 @@ actual class Extractor {
                             isCancelled = { offlineDetected.get() || isCancelled() },
                             onAudioOnlyResult = collectAudioOnly,
                             onOffline = { offlineDetected.set(true) },
+                            definitiveContentRefusal = definitiveContentRefusal,
+                            nonContentFailure = tierSawNonContentFailure,
                         )?.let {
                             remoteTierBrokenUntilMs = 0L
+                            remoteConsecutiveFailures = 0
                             winner = it
                             ExtractSource.record(videoId, it.sourceLabel)
                             return@runWithToken it.streams
                         }
                     }
-                    if (localSkipped && !offlineDetected.get() && !isCancelled()) {
+                    if (localSkipped && !offlineDetected.get() && !isCancelled() && tierPolicy.canProbeSkippedTier(LOCAL_TIER)) {
                         pipePipeStreams(
                             videoId = videoId,
                             tier = LOCAL_TIER,
@@ -402,8 +438,11 @@ actual class Extractor {
                             isCancelled = { offlineDetected.get() || isCancelled() },
                             onAudioOnlyResult = collectAudioOnly,
                             onOffline = { offlineDetected.set(true) },
+                            definitiveContentRefusal = definitiveContentRefusal,
+                            nonContentFailure = tierSawNonContentFailure,
                         )?.let {
                             localTierBrokenUntilMs = 0L
+                            localConsecutiveFailures = 0
                             winner = it
                             ExtractSource.record(videoId, it.sourceLabel)
                             return@runWithToken it.streams
@@ -413,18 +452,28 @@ actual class Extractor {
                 if (isCancelled()) return@runWithToken emptyList()
                 // No tier produced a complete result; an audio-only one still plays.
                 val fallbackAudioOnly = synchronized(resultLock) { audioOnlyResult }
-                return@runWithToken fallbackAudioOnly?.also {
-                    winner = it
+                if (fallbackAudioOnly != null) {
+                    winner = fallbackAudioOnly
                     ExtractSource.record(videoId, "PipePipe · audio-only")
-                    Logger.d(TAG, "extract source=PipePipe audio-only fallback itags=${it.streams.map { pair -> pair.first }} for $videoId")
-                }?.streams ?: emptyList()
+                    Logger.d(TAG, "extract source=PipePipe audio-only fallback itags=${fallbackAudioOnly.streams.map { pair -> pair.first }} for $videoId")
+                    return@runWithToken fallbackAudioOnly.streams
+                }
+                val refusal = definitiveContentRefusal.get()
+                if (!offlineDetected.get() && refusal != null && !tierSawNonContentFailure.get()) {
+                    ExtractRefusal.record(videoId, refusal)
+                }
+                return@runWithToken emptyList()
             } finally {
                 if (!isCancelled()) {
                     val resolved = winner
-                    if (resolved?.unverifiedTier != null) {
-                        recordUnverified(videoId, resolved.unverifiedTier)
+                    if (resolved != null) {
+                        tierPolicy.recordServed(
+                            videoId = videoId,
+                            tier = resolved.servedTier,
+                            unverified = resolved.unverifiedTier != null,
+                        )
                     } else {
-                        clearUnverified(videoId)
+                        tierPolicy.clearUnverified(videoId)
                     }
                     val snapshot = synchronized(attempts) { attempts.joinToString(" -> ") }
                     ExtractTiming.record(videoId, snapshot)
@@ -526,6 +575,8 @@ actual class Extractor {
         isCancelled: () -> Boolean = { false },
         onAudioOnlyResult: (TierExtract) -> Unit = {},
         onOffline: () -> Unit = {},
+        definitiveContentRefusal: AtomicReference<String?>? = null,
+        nonContentFailure: AtomicBoolean? = null,
     ): TierExtract? {
         val startedAtMs = SystemClock.elapsedRealtime()
         try {
@@ -536,7 +587,14 @@ actual class Extractor {
                     if (isCancelled()) return null
                     YoutubeApiDecoder.setLocalDecoder(if (useLocalDecoder) faradayDecoder else null)
                     StreamInfo.getInfo(ServiceList.YouTube, "https://music.youtube.com/watch?v=$videoId")
-                } ?: return null
+                } ?: run {
+                    val waitMs = SystemClock.elapsedRealtime() - startedAtMs
+                    if (!isCancelled()) {
+                        nonContentFailure?.set(true)
+                        recordAttempt(videoId, attempts, "$tier:lock_timeout/${waitMs}ms", isCancelled)
+                    }
+                    return null
+                }
             val extractMs = SystemClock.elapsedRealtime() - startedAtMs
             if (isCancelled()) {
                 attempts.add("$tier:cancelled/${extractMs}ms")
@@ -549,6 +607,7 @@ actual class Extractor {
                 }
             val complete = if (requireVideo) pipeResult.hasRequiredItags() else pipeResult.hasAudioItag()
             if (!complete && !pipeResult.hasAudioItag()) {
+                nonContentFailure?.set(true)
                 val got = pipeResult.map { it.first }.distinct().joinToString(",")
                 recordAttempt(videoId, attempts, "$tier:noItags($got)/${extractMs}ms", isCancelled)
                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
@@ -559,7 +618,7 @@ actual class Extractor {
                 }
                 return null
             }
-            val trusted = isTierTrusted(tier)
+            val trusted = tierPolicy.canSkipHead(tier, videoId)
             val headDetail: String
             val unverifiedTier: String?
             if (trusted) {
@@ -575,12 +634,18 @@ actual class Extractor {
                 }
                 when (probeResult) {
                     StreamProbeResult.Reachable -> {
-                        markTierTrusted(tier)
+                        tierPolicy.onHeadOk(tier)
+                        if (tier == LOCAL_TIER) {
+                            localConsecutiveFailures = 0
+                        } else if (tier == REMOTE_TIER) {
+                            remoteConsecutiveFailures = 0
+                        }
                         headDetail = "head=${headMs}ms"
                         unverifiedTier = null
                     }
                     is StreamProbeResult.Rejected -> {
-                        clearTierTrust(tier)
+                        tierPolicy.onHeadFailed(tier)
+                        nonContentFailure?.set(true)
                         recordAttempt(videoId, attempts, "$tier:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms", isCancelled)
                         Logger.d(
                             TAG,
@@ -602,6 +667,7 @@ actual class Extractor {
                             onOffline()
                             return null
                         }
+                        tierPolicy.onHeadFailed(tier)
                         headDetail = "head=timeout_pass(${headMs}ms)"
                         unverifiedTier = tier
                         Logger.d(
@@ -618,12 +684,12 @@ actual class Extractor {
                 // Audio with no video at all: playable (the player response's audio formats
                 // pair with these URLs), but a complete result from a later tier is better,
                 // so this goes to the caller as a fallback and the tiers keep going.
-                onAudioOnlyResult(TierExtract(pipeResult, unverifiedTier, "PipePipe · audio-only"))
+                onAudioOnlyResult(TierExtract(pipeResult, unverifiedTier, tier, "PipePipe · audio-only"))
                 return null
             }
             recordAttempt(videoId, attempts, "$tier($label):ok/${extractMs}ms/$headDetail", isCancelled)
             Logger.d(TAG, "extract source=PipePipe[$tier] itags=${pipeResult.map { it.first }} for $videoId")
-            return TierExtract(pipeResult, unverifiedTier, "PipePipe · $label")
+            return TierExtract(pipeResult, unverifiedTier, tier, "PipePipe · $label")
         } catch (e: Throwable) {
             val extractMs = SystemClock.elapsedRealtime() - startedAtMs
             val isOffline =
@@ -639,11 +705,16 @@ actual class Extractor {
                 attempts.add("$tier:cancelled/${extractMs}ms")
                 return null
             }
+            val typedContentError = e.isPipeTypedPerTrackContentError()
+            val definitiveReason = e.isPipeDefinitiveUnavailable()
+            if (definitiveReason != null) {
+                definitiveContentRefusal?.compareAndSet(null, definitiveReason)
+            } else if (!typedContentError && !DirectAudioFastPathState.isPerTrackContentError(e)) {
+                nonContentFailure?.set(true)
+            }
             recordAttempt(videoId, attempts, "$tier:err(${e::class.simpleName})/${extractMs}ms", isCancelled)
             Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
-            if (!DirectAudioFastPathState.isTransientNetworkError(e) &&
-                !DirectAudioFastPathState.isPerTrackContentError(e)
-            ) {
+            if (ExtractorTierPolicy.shouldMarkTierBroken(e, isTypedContentUnavailable = typedContentError)) {
                 if (tier == LOCAL_TIER) {
                     markLocalTierBroken()
                 } else if (tier == REMOTE_TIER) {
@@ -659,6 +730,8 @@ actual class Extractor {
         attempts: MutableList<String>,
         isCancelled: () -> Boolean = { false },
         perTrackContentRefusal: AtomicBoolean? = null,
+        definitiveContentRefusal: AtomicReference<String?>? = null,
+        nonContentFailure: AtomicBoolean? = null,
         offlineDetected: AtomicBoolean? = null,
         onOffline: () -> Unit = {},
     ): TierExtract? {
@@ -679,12 +752,13 @@ actual class Extractor {
                     (it.itagItem?.id ?: return@mapNotNull null) to it.content
                 }
             if (braveResult.isEmpty() || !braveResult.hasAudioItag()) {
+                nonContentFailure?.set(true)
                 recordAttempt(videoId, attempts, "$BRAVE_TIER:empty/${extractMs}ms", isCancelled)
                 return@runCatching null
             }
             val headDetail: String
             val unverifiedTier: String?
-            if (braveHeadTrust.canSkipHead(videoId)) {
+            if (tierPolicy.canSkipHead(BRAVE_TIER, videoId)) {
                 headDetail = "head=skip"
                 unverifiedTier = BRAVE_TIER
             } else {
@@ -697,12 +771,13 @@ actual class Extractor {
                 }
                 when (probeResult) {
                     StreamProbeResult.Reachable -> {
-                        braveHeadTrust.onHeadOk()
+                        tierPolicy.onHeadOk(BRAVE_TIER)
                         headDetail = "head=${headMs}ms"
                         unverifiedTier = null
                     }
                     is StreamProbeResult.Rejected -> {
-                        braveHeadTrust.onHeadFailed()
+                        tierPolicy.onHeadFailed(BRAVE_TIER)
+                        nonContentFailure?.set(true)
                         recordAttempt(videoId, attempts, "$BRAVE_TIER:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms", isCancelled)
                         Logger.d(TAG, "BravePipe stream URL rejected (HTTP ${probeResult.httpCode}) for $videoId")
                         return@runCatching null
@@ -714,7 +789,7 @@ actual class Extractor {
                             onOffline()
                             return@runCatching null
                         }
-                        braveHeadTrust.onHeadFailed()
+                        tierPolicy.onHeadFailed(BRAVE_TIER)
                         headDetail = "head=timeout_pass(${headMs}ms)"
                         unverifiedTier = BRAVE_TIER
                         Logger.d(
@@ -727,7 +802,7 @@ actual class Extractor {
             }
             recordAttempt(videoId, attempts, "$BRAVE_TIER:ok/${extractMs}ms/$headDetail", isCancelled)
             Logger.d(TAG, "extract source=BravePipe itags=${braveResult.map { pair -> pair.first }} for $videoId")
-            TierExtract(braveResult, unverifiedTier, "BravePipe")
+            TierExtract(braveResult, unverifiedTier, BRAVE_TIER, "BravePipe")
         }.onFailure {
             val extractMs = SystemClock.elapsedRealtime() - startedAtMs
             val isOffline =
@@ -741,8 +816,15 @@ actual class Extractor {
             } else if (isCancelled()) {
                 attempts.add("$BRAVE_TIER:cancelled/${extractMs}ms")
             } else {
-                if (DirectAudioFastPathState.isPerTrackContentError(it)) {
+                val typedContentError = it.isBraveTypedPerTrackContentError()
+                val definitiveReason = it.isBraveDefinitiveUnavailable()
+                if (typedContentError || DirectAudioFastPathState.isPerTrackContentError(it)) {
                     perTrackContentRefusal?.set(true)
+                } else {
+                    nonContentFailure?.set(true)
+                }
+                if (definitiveReason != null) {
+                    definitiveContentRefusal?.compareAndSet(null, definitiveReason)
                 }
                 recordAttempt(videoId, attempts, "$BRAVE_TIER:err(${it::class.simpleName})/${extractMs}ms", isCancelled)
                 Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")

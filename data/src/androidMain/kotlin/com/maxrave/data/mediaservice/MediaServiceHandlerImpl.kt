@@ -118,7 +118,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
+import com.maxrave.domain.data.player.LiveStreamRegistry
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.single
@@ -1094,6 +1096,67 @@ internal class MediaServiceHandlerImpl(
                 Logger.d(TAG, "getDataOfNowPlayingState: $videoId")
                 pendingInsertSongJob?.takeIf { it.first == videoId }?.second?.join()
                 songRepository.getSongById(videoId).cancellable().singleOrNull().let { songEntity ->
+                    val isKnownUnavailable =
+                        (track?.isUnavailable == true || songEntity?.isUnavailable == true) &&
+                            !isLocalDeviceAudioId(videoId) &&
+                            !LiveStreamRegistry.isLive(videoId)
+                    if (isKnownUnavailable &&
+                        player.repeatMode != PlayerConstants.REPEAT_MODE_ONE &&
+                        player.currentMediaItem?.mediaId == mediaItem.mediaId
+                    ) {
+                        val tracks = queueData.value.data.listTracks
+                        val currentIndex = player.currentMediaItemIndex
+                        val remainingIds =
+                            if (currentIndex in 0 until tracks.size) {
+                                tracks.subList(currentIndex + 1, tracks.size).map { it.videoId }.filter { it.isNotBlank() }
+                            } else {
+                                emptyList()
+                            }
+                        val storedUnavailableIds =
+                            if (remainingIds.isNotEmpty()) {
+                                songRepository
+                                    .getSongsByListVideoId(remainingIds)
+                                    .firstOrNull()
+                                    .orEmpty()
+                                    .filter { it.isUnavailable }
+                                    .mapTo(HashSet()) { it.videoId }
+                            } else {
+                                emptySet()
+                            }
+                        val nextPlayableIndex =
+                            if (currentIndex in 0 until tracks.size) {
+                                ((currentIndex + 1) until tracks.size).firstOrNull { idx ->
+                                    val candidate = tracks[idx]
+                                    !candidate.isUnavailable && candidate.videoId !in storedUnavailableIds
+                                }
+                            } else {
+                                null
+                            }
+                        if (nextPlayableIndex != null) {
+                            Logger.w(TAG, "Auto-skipping known-unavailable track $videoId -> index $nextPlayableIndex")
+                            withContext(Dispatchers.Main) {
+                                if (player.currentMediaItem?.mediaId == mediaItem.mediaId) {
+                                    player.seekTo(nextPlayableIndex, 0L)
+                                }
+                            }
+                            return@launch
+                        } else {
+                            Logger.w(TAG, "All remaining queue tracks are unavailable; pausing")
+                            withContext(Dispatchers.Main) {
+                                if (player.currentMediaItem?.mediaId == mediaItem.mediaId) {
+                                    player.pause()
+                                }
+                            }
+                            val unavailableSong =
+                                (songEntity ?: track?.toSongEntity() ?: mediaItem.toSongEntity()).copy(
+                                    isUnavailable = true,
+                                )
+                            _nowPlayingState.update {
+                                it.copy(songEntity = unavailableSong)
+                            }
+                            return@launch
+                        }
+                    }
                     if (songEntity != null) {
                         _controlState.update { it.copy(isLiked = songEntity.liked) }
                         var thumbUrl =
@@ -3643,7 +3706,17 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun onPlayerError(error: PlayerError) {
-        Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
+        if (!error.recoverable) {
+            Logger.w("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
+            val videoId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+            if (!videoId.isNullOrBlank() && !isLocalDeviceAudioId(videoId) && !LiveStreamRegistry.isLive(videoId)) {
+                backgroundScope.launch {
+                    runCatching { songRepository.updateUnavailable(videoId, true) }
+                }
+            }
+        } else {
+            Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
+        }
         if (isSingleShotHardwareRecoveryError(error.errorCode)) {
             val mediaId = player.currentMediaItem?.mediaId
             if (mediaId != null && hardwareRecoveryMediaId != mediaId) {

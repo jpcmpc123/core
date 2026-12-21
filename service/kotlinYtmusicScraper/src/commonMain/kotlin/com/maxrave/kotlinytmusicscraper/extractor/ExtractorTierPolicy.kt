@@ -1,0 +1,152 @@
+package com.maxrave.kotlinytmusicscraper.extractor
+
+/**
+ * Shared, platform-independent policy governing extractor tier health, per-tier [HeadTrustPolicy],
+ * last-served tier attribution (including HEAD-verified tracks that later return HTTP 403), and
+ * spaced cooldown probing so batch downloads never hammer broken tiers or trip global cooldowns on
+ * per-track content errors.
+ */
+internal class ExtractorTierPolicy(
+    private val nowMs: () -> Long,
+    private val skippedTierProbeIntervalMs: Long = DEFAULT_SKIPPED_TIER_PROBE_INTERVAL_MS,
+    private val maxTrackedIds: Int = DEFAULT_MAX_TRACKED_IDS,
+    private val trustWindowMs: Long = HeadTrustPolicy.DEFAULT_TRUST_WINDOW_MS,
+    private val requiredConsecutiveHeadOk: Int = HeadTrustPolicy.DEFAULT_REQUIRED_HEAD_OK,
+    private val baseCooldownMs: Long = HeadTrustPolicy.DEFAULT_BASE_COOLDOWN_MS,
+    private val maxCooldownMs: Long = HeadTrustPolicy.DEFAULT_MAX_COOLDOWN_MS,
+) {
+    private val lock = Any()
+    private val policies = HashMap<String, HeadTrustPolicy>()
+    private val unverifiedExtracts = LinkedHashMap<String, String>()
+    private val lastServedTiers = LinkedHashMap<String, String>()
+    private val lastSkippedProbeAtMs = HashMap<String, Long>()
+
+    private fun policyFor(tier: String): HeadTrustPolicy =
+        synchronized(lock) {
+            policies.getOrPut(tier) {
+                HeadTrustPolicy(
+                    trustWindowMs = trustWindowMs,
+                    requiredConsecutiveHeadOk = requiredConsecutiveHeadOk,
+                    baseCooldownMs = baseCooldownMs,
+                    maxCooldownMs = maxCooldownMs,
+                    nowMs = nowMs,
+                )
+            }
+        }
+
+    fun canSkipHead(
+        tier: String,
+        videoId: String,
+    ): Boolean = policyFor(tier).canSkipHead(videoId)
+
+    fun onHeadOk(tier: String) {
+        policyFor(tier).onHeadOk()
+    }
+
+    fun onHeadFailed(tier: String) {
+        policyFor(tier).onHeadFailed()
+    }
+
+    fun recordServed(
+        videoId: String,
+        tier: String,
+        unverified: Boolean,
+    ) {
+        if (videoId.isEmpty()) return
+        synchronized(lock) {
+            lastServedTiers.remove(videoId)
+            lastServedTiers[videoId] = tier
+            while (lastServedTiers.size > maxTrackedIds) {
+                lastServedTiers.remove(lastServedTiers.keys.firstOrNull() ?: break)
+            }
+            unverifiedExtracts.remove(videoId)
+            if (unverified) {
+                unverifiedExtracts[videoId] = tier
+                while (unverifiedExtracts.size > maxTrackedIds) {
+                    unverifiedExtracts.remove(unverifiedExtracts.keys.firstOrNull() ?: break)
+                }
+            }
+        }
+    }
+
+    fun clearUnverified(videoId: String) {
+        if (videoId.isEmpty()) return
+        synchronized(lock) {
+            unverifiedExtracts.remove(videoId)
+        }
+    }
+
+    /**
+     * Outcome of handling a player/downloader rejection for [videoId].
+     * - [unverifiedTier]: non-null when the rejected stream had bypassed `HEAD` (`head=skip`).
+     * - [servedTier]: last tier that delivered [videoId], even if it had passed a `HEAD` probe.
+     */
+    data class RejectionOutcome(
+        val unverifiedTier: String?,
+        val servedTier: String?,
+    )
+
+    fun onStreamRejected(
+        videoId: String,
+        fallbackTier: String = "brave",
+    ): RejectionOutcome {
+        val (unverifiedTier, servedTier) =
+            synchronized(lock) {
+                unverifiedExtracts.remove(videoId) to lastServedTiers.remove(videoId)
+            }
+        if (unverifiedTier != null) {
+            policyFor(unverifiedTier).onSkippedStreamRejected(videoId)
+        } else if (servedTier != null) {
+            val policy = policyFor(servedTier)
+            policy.noteRejected(videoId)
+            policy.onHeadFailed()
+        } else {
+            policyFor(fallbackTier).noteRejected(videoId)
+        }
+        return RejectionOutcome(unverifiedTier = unverifiedTier, servedTier = servedTier)
+    }
+
+    /**
+     * Returns true at most once per [skippedTierProbeIntervalMs] for a tier that is currently in
+     * cooldown, preventing repeated re-execution of skipped tiers across bursts of tracks.
+     */
+    fun canProbeSkippedTier(tier: String): Boolean {
+        val now = nowMs()
+        return synchronized(lock) {
+            val last = lastSkippedProbeAtMs[tier]
+            if (last != null && now >= last && now - last < skippedTierProbeIntervalMs) {
+                false
+            } else {
+                lastSkippedProbeAtMs[tier] = now
+                true
+            }
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            policies.values.forEach { it.reset() }
+            unverifiedExtracts.clear()
+            lastServedTiers.clear()
+            lastSkippedProbeAtMs.clear()
+        }
+    }
+
+    companion object {
+        const val DEFAULT_SKIPPED_TIER_PROBE_INTERVAL_MS = 60_000L
+        const val DEFAULT_MAX_TRACKED_IDS = 32
+
+        /**
+         * Returns true only when an extractor failure represents a tier-level breakage rather than
+         * a transient network drop or a per-track content restriction (including sign-in/private
+         * or unavailable videos).
+         */
+        fun shouldMarkTierBroken(
+            error: Throwable,
+            isTypedContentUnavailable: Boolean = false,
+        ): Boolean =
+            !isTypedContentUnavailable &&
+                !DirectAudioFastPathState.isTransientNetworkError(error) &&
+                !DirectAudioFastPathState.isPerTrackContentError(error)
+    }
+}

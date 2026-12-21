@@ -28,7 +28,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "DownloadUtils"
-private const val MAX_CONCURRENT_DESKTOP_DOWNLOADS = 3
+private const val MAX_CONCURRENT_DESKTOP_DOWNLOADS = 2
 
 // Not localised: this module sits below the UI layer and has no access to compose resources.
 private const val DOWNLOAD_STARTED_TITLE = "Downloading"
@@ -111,6 +111,13 @@ internal class DownloadUtils(
             publishDownloadState(videoId, null, null)
             return
         }
+        if (song?.isUnavailable == true) {
+            Logger.i(TAG, "$videoId is unavailable, not downloading")
+            recordPermanentFailure(videoId, "unavailable")
+            songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+            publishDownloadState(videoId, null, null)
+            return
+        }
         if (isFullyDownloaded(videoId)) {
             songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADED)
             publishDownloadState(videoId, DownloadState.STATE_DOWNLOADED, DownloadHandler.STATE_COMPLETED)
@@ -154,6 +161,9 @@ internal class DownloadUtils(
                                 val errMsg = state.errorMessage.orEmpty()
                                 if (isPermanentFailureMessage(errMsg)) {
                                     recordPermanentFailure(videoId, errMsg.ifBlank { "unavailable" })
+                                    if (!errMsg.contains("live stream", ignoreCase = true)) {
+                                        runCatching { songRepository.updateUnavailable(videoId, true) }
+                                    }
                                 }
                                 songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
                                 publishDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED, DownloadHandler.STATE_FAILED)
@@ -179,6 +189,9 @@ internal class DownloadUtils(
                 val msg = e.message.orEmpty()
                 if (isPermanentFailureMessage(msg)) {
                     recordPermanentFailure(videoId, msg.ifBlank { "unavailable" })
+                    if (!msg.contains("live stream", ignoreCase = true)) {
+                        runCatching { songRepository.updateUnavailable(videoId, true) }
+                    }
                 }
                 songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
                 publishDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED, DownloadHandler.STATE_FAILED)

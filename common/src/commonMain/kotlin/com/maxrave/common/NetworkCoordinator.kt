@@ -14,12 +14,25 @@ object NetworkCoordinator {
     private val lock = CoordinatorLock()
     private val evictHandlers = mutableListOf<() -> Unit>()
     private val networkListeners = mutableListOf<(online: Boolean, switched: Boolean) -> Unit>()
+    private val activeMediaIdListeners = mutableListOf<(previousId: String?, newId: String?) -> Unit>()
 
     @Volatile
     var isOnline: Boolean = true
 
     @Volatile
-    var activeMediaId: String? = null
+    private var _activeMediaId: String? = null
+
+    var activeMediaId: String?
+        get() = _activeMediaId
+        set(value) {
+            val previous = _activeMediaId
+            if (previous == value) return
+            _activeMediaId = value
+            val snapshot = lock.withLock { activeMediaIdListeners.toList() }
+            for (listener in snapshot) {
+                runCatching { listener(previous, value) }
+            }
+        }
 
     @Volatile
     private var lastTransportFailureMs: Long = 0L
@@ -36,6 +49,14 @@ object NetworkCoordinator {
         lock.withLock {
             if (listener !in networkListeners) {
                 networkListeners.add(listener)
+            }
+        }
+    }
+
+    fun registerActiveMediaIdListener(listener: (previousId: String?, newId: String?) -> Unit) {
+        lock.withLock {
+            if (listener !in activeMediaIdListeners) {
+                activeMediaIdListeners.add(listener)
             }
         }
     }
@@ -144,9 +165,10 @@ object NetworkCoordinator {
         lock.withLock {
             evictHandlers.clear()
             networkListeners.clear()
+            activeMediaIdListeners.clear()
         }
         isOnline = true
-        activeMediaId = null
+        _activeMediaId = null
         lastTransportFailureMs = 0L
     }
 }

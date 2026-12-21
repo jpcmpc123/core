@@ -1,5 +1,6 @@
 package com.maxrave.domain.data.entities
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.maxrave.domain.data.entities.DownloadState.STATE_NOT_DOWNLOADED
@@ -37,6 +38,7 @@ data class SongEntity(
     val inLibrary: LocalDateTime = now(),
     val canvasUrl: String? = null,
     val canvasThumbUrl: String? = null,
+    @ColumnInfo(defaultValue = "0") val isUnavailable: Boolean = false,
 ) : RecentlyType {
     override fun objectType(): RecentlyType.Type = RecentlyType.Type.SONG
 

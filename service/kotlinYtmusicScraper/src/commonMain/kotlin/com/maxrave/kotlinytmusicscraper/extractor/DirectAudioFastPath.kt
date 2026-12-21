@@ -256,6 +256,12 @@ internal class DirectAudioFastPathState(
                 "not made this video available in your country",
                 "blocked it in your country",
                 "unplayable",
+                "please sign in",
+                "sign in to view",
+                "sign in if you",
+                "login_required",
+                "faça login",
+                "faca login",
             )
 
         private val DEFINITIVE_UNAVAILABLE_REASON_PATTERNS =
@@ -280,6 +286,13 @@ internal class DirectAudioFastPathState(
                 "não está mais disponível",
                 "account associated with this video has been terminated",
                 "copyright",
+            )
+
+        private val EXTRACTOR_SIGN_IN_UNAVAILABLE_PATTERNS =
+            listOf(
+                "please sign in",
+                "sign in to view",
+                "sign in if you",
             )
 
         private val BOT_CHECK_REASON_PATTERNS =
@@ -329,6 +342,33 @@ internal class DirectAudioFastPathState(
                 depth++
             }
             return false
+        }
+
+        /**
+         * Returns a summarized reason when [error] (or any cause in its chain) indicates a
+         * definitive per-track content refusal from an extractor (unavailable, removed, private,
+         * or sign-in required for private/restricted content), returning `null` for anti-bot gates.
+         */
+        fun isDefinitiveExtractorUnavailable(error: Throwable?): String? {
+            var current = error
+            var depth = 0
+            while (current != null && depth < 8) {
+                val rawMsg = current.message?.trim().orEmpty()
+                val msg = rawMsg.lowercase()
+                if (msg.isNotEmpty()) {
+                    if (BOT_CHECK_REASON_PATTERNS.any { it in msg }) {
+                        return null
+                    }
+                    if (DEFINITIVE_UNAVAILABLE_REASON_PATTERNS.any { it in msg } ||
+                        EXTRACTOR_SIGN_IN_UNAVAILABLE_PATTERNS.any { it in msg }
+                    ) {
+                        return rawMsg.take(160)
+                    }
+                }
+                current = current.cause
+                depth++
+            }
+            return null
         }
 
         /**
@@ -429,6 +469,18 @@ object StreamHealthRegistry {
         val cleanId = videoId.removePrefix(com.maxrave.common.MERGING_DATA_TYPE.VIDEO)
         val until = state.value.unavailableUntilMs[cleanId] ?: return false
         return nowMs < until
+    }
+
+    fun clearDefinitiveUnavailable(videoId: String) {
+        if (videoId.isBlank()) return
+        val cleanId = videoId.removePrefix(com.maxrave.common.MERGING_DATA_TYPE.VIDEO)
+        state.update { current ->
+            if (cleanId !in current.unavailableUntilMs) {
+                current
+            } else {
+                current.copy(unavailableUntilMs = current.unavailableUntilMs - cleanId)
+            }
+        }
     }
 
     fun markBotCheck(

@@ -25,7 +25,12 @@ data class MusicResponsiveListItemRenderer(
     val playlistItemData: PlaylistItemData?,
     val overlay: Overlay?,
     val navigationEndpoint: NavigationEndpoint?,
+    val musicItemRendererDisplayPolicy: String? = null,
 ) {
+    /** True when YouTube Music marks this row greyed-out / unplayable in a playlist or album listing. */
+    val isUnavailable: Boolean
+        get() = musicItemRendererDisplayPolicy == "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
+
     /** A broadcast on air right now, as YouTube marks it with its LIVE chip on search and playlist rows. */
     val isLive: Boolean
         get() = badges?.any { it.liveBadgeRenderer != null } == true

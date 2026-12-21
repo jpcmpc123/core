@@ -107,4 +107,10 @@ interface StreamRepository {
      * and stored format so the next resolve upgrades it transparently.
      */
     suspend fun prepareAudioStreamForTrack(videoId: String) {}
+
+    /**
+     * Clears session and persisted unavailability flags for [videoId] so the user can retry a
+     * previously refused track from the context menu.
+     */
+    suspend fun clearUnavailableStatus(videoId: String) {}
 }

@@ -417,6 +417,16 @@ internal class SongRepositoryImpl(
         )
     }
 
+    override suspend fun updateUnavailable(
+        videoId: String,
+        isUnavailable: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        localDataSource.updateUnavailable(
+            videoId = videoId,
+            isUnavailable = isUnavailable,
+        )
+    }
+
     override suspend fun insertSongInfo(songInfo: SongInfoEntity) =
         withContext(Dispatchers.IO) {
             localDataSource.insertSongInfo(songInfo)

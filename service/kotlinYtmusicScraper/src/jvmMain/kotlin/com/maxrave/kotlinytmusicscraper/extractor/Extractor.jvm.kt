@@ -6,17 +6,58 @@ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.logger.Logger
 import dev.maxrave.pipepipe.extractor.NewPipe
 import dev.maxrave.pipepipe.extractor.ServiceList
+import dev.maxrave.pipepipe.extractor.exceptions.ContentNotAvailableException as PipeContentNotAvailableException
+import dev.maxrave.pipepipe.extractor.exceptions.PrivateContentException as PipePrivateContentException
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeApiDecoder
 import dev.maxrave.pipepipe.extractor.stream.StreamInfo
 import io.ktor.client.engine.ProxyConfig
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.schabi.newpipe.extractor.NewPipe as BraveNewPipe
 import org.schabi.newpipe.extractor.ServiceList as BraveServiceList
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException as BraveContentNotAvailableException
+import org.schabi.newpipe.extractor.exceptions.PrivateContentException as BravePrivateContentException
 import org.schabi.newpipe.extractor.stream.StreamInfo as BraveStreamInfo
 
 private const val TAG = "Extractor"
 private const val LOCAL_TIER = "local"
 private const val REMOTE_TIER = "pipepipe.dev"
+
+private fun Throwable.isPipeDefinitiveUnavailable(): String? {
+    DirectAudioFastPathState.isDefinitiveExtractorUnavailable(this)?.let { return it }
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 8) {
+        if (current is PipeContentNotAvailableException || current is PipePrivateContentException) {
+            val msg = current.message?.trim().orEmpty()
+            if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
+                return null
+            }
+            return msg.ifEmpty { current::class.simpleName ?: "Content unavailable" }.take(160)
+        }
+        current = current.cause
+        depth++
+    }
+    return null
+}
+
+private fun Throwable.isBraveDefinitiveUnavailable(): String? {
+    DirectAudioFastPathState.isDefinitiveExtractorUnavailable(this)?.let { return it }
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 8) {
+        if (current is BraveContentNotAvailableException || current is BravePrivateContentException) {
+            val msg = current.message?.trim().orEmpty()
+            if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
+                return null
+            }
+            return msg.ifEmpty { current::class.simpleName ?: "Content unavailable" }.take(160)
+        }
+        current = current.cause
+        depth++
+    }
+    return null
+}
 
 actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
@@ -78,34 +119,61 @@ actual class Extractor {
         requireVideo: Boolean,
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> {
+        ExtractRefusal.consume(videoId)
         var audioOnlyResult: List<Pair<Int, String>>? = null
         val collectAudioOnly: (List<Pair<Int, String>>) -> Unit = { streams ->
             if (audioOnlyResult == null) audioOnlyResult = streams
         }
         val offlineDetected = AtomicBoolean(!NetworkCoordinator.isOnline)
+        val definitiveContentRefusal = AtomicReference<String?>(null)
+        val nonContentFailure = AtomicBoolean(false)
 
         if (isCancelled() || offlineDetected.get()) return emptyList()
 
         // Tier 1 — ciphers solved locally.
-        pipePipeStreams(videoId, LOCAL_TIER, useLocalDecoder = true, requireVideo, collectAudioOnly, offlineDetected)?.let { return it }
+        pipePipeStreams(
+            videoId,
+            LOCAL_TIER,
+            useLocalDecoder = true,
+            requireVideo,
+            collectAudioOnly,
+            offlineDetected,
+            definitiveContentRefusal,
+            nonContentFailure,
+        )?.let { return it }
 
         if (isCancelled() || offlineDetected.get()) return emptyList()
 
         // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
         // api.pipepipe.dev. This is the tier a 403 from tier 1 must reach.
-        pipePipeStreams(videoId, REMOTE_TIER, useLocalDecoder = false, requireVideo, collectAudioOnly, offlineDetected)?.let { return it }
+        pipePipeStreams(
+            videoId,
+            REMOTE_TIER,
+            useLocalDecoder = false,
+            requireVideo,
+            collectAudioOnly,
+            offlineDetected,
+            definitiveContentRefusal,
+            nonContentFailure,
+        )?.let { return it }
 
         if (isCancelled() || offlineDetected.get()) return emptyList()
 
         // Tier 3 — a different extractor entirely.
-        val braveResult = braveStreams(videoId, offlineDetected)
+        val braveResult = braveStreams(videoId, offlineDetected, definitiveContentRefusal, nonContentFailure)
         if (braveResult.isNotEmpty()) return braveResult
         if (offlineDetected.get()) return emptyList()
         // No tier produced a complete result; an audio-only one still plays.
-        return audioOnlyResult?.also {
+        audioOnlyResult?.let {
             ExtractSource.record(videoId, "PipePipe · audio-only")
             Logger.d(TAG, "extract source=PipePipe audio-only fallback itags=${it.map { pair -> pair.first }} for $videoId")
-        } ?: emptyList()
+            return it
+        }
+        val refusal = definitiveContentRefusal.get()
+        if (refusal != null && !nonContentFailure.get()) {
+            ExtractRefusal.record(videoId, refusal)
+        }
+        return emptyList()
     }
 
     actual fun liveHlsUrl(videoId: String): String? {
@@ -158,6 +226,8 @@ actual class Extractor {
         requireVideo: Boolean = true,
         onAudioOnlyResult: (List<Pair<Int, String>>) -> Unit = {},
         offlineDetected: AtomicBoolean = AtomicBoolean(false),
+        definitiveContentRefusal: AtomicReference<String?>? = null,
+        nonContentFailure: AtomicBoolean? = null,
     ): List<Pair<Int, String>>? {
         try {
             val streamInfo =
@@ -176,6 +246,7 @@ actual class Extractor {
             val pipeResult = temp.toList()
             val complete = if (requireVideo) pipeResult.hasRequiredItags() else pipeResult.hasAudioItag()
             if (!complete && !pipeResult.hasAudioItag()) {
+                nonContentFailure?.set(true)
                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
                 return null
             }
@@ -199,6 +270,13 @@ actual class Extractor {
         } catch (e: Throwable) {
             if (!NetworkCoordinator.isOnline || DirectAudioFastPathState.isOfflineNetworkError(e)) {
                 offlineDetected.set(true)
+            } else {
+                val refusal = e.isPipeDefinitiveUnavailable()
+                if (refusal != null) {
+                    definitiveContentRefusal?.compareAndSet(null, refusal)
+                } else if (!DirectAudioFastPathState.isPerTrackContentError(e)) {
+                    nonContentFailure?.set(true)
+                }
             }
             Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
             return null
@@ -208,6 +286,8 @@ actual class Extractor {
     private fun braveStreams(
         videoId: String,
         offlineDetected: AtomicBoolean = AtomicBoolean(false),
+        definitiveContentRefusal: AtomicReference<String?>? = null,
+        nonContentFailure: AtomicBoolean? = null,
     ): List<Pair<Int, String>> =
         runCatching {
             val streamInfo =
@@ -226,6 +306,13 @@ actual class Extractor {
         }.onFailure {
             if (!NetworkCoordinator.isOnline || DirectAudioFastPathState.isOfflineNetworkError(it)) {
                 offlineDetected.set(true)
+            } else {
+                val refusal = it.isBraveDefinitiveUnavailable()
+                if (refusal != null) {
+                    definitiveContentRefusal?.compareAndSet(null, refusal)
+                } else if (!DirectAudioFastPathState.isPerTrackContentError(it)) {
+                    nonContentFailure?.set(true)
+                }
             }
             Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
         }.getOrElse { emptyList() }

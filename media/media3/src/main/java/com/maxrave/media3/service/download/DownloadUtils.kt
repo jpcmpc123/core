@@ -22,7 +22,11 @@ import androidx.media3.exoplayer.scheduler.Requirements
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
+import com.maxrave.common.QUALITY
+import com.maxrave.common.VIDEO_QUALITY
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.player.LiveStreamRegistry
@@ -53,16 +57,44 @@ import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 
 private const val DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS = 600L
 private const val DOWNLOAD_RESOLVE_TIMEOUT_MS = 25_000L
+private const val DOWNLOAD_NETWORK_RESOLVE_SPACING_MS = 250L
 private const val ORPHAN_PRUNE_DELAY_MS = 2_000L
 private val DEAD_DOWNLOAD_HTTP_STATUS_CODES = setOf(403, 404, 410)
+
+/**
+ * Returns true when a track already cached in full inside `playerCache` may be copied directly to
+ * `downloadCache` without hitting the network:
+ * - If [storedItag] is known: audio accepts the exact [requestedDownloadItag] or its
+ *   [ITAG.highQualityTwinOf]; video requires the exact [requestedDownloadItag].
+ * - If [storedItag] is missing from Room: promote only when [requestedDownloadItag] equals
+ *   [streamQualityItag], otherwise fetch the requested download quality from the network.
+ */
+internal fun isPlayerCacheCompatibleForDownload(
+    storedItag: Int?,
+    requestedDownloadItag: Int,
+    streamQualityItag: Int,
+    isVideo: Boolean,
+): Boolean {
+    if (storedItag != null) {
+        return if (isVideo) {
+            storedItag == requestedDownloadItag
+        } else {
+            storedItag == requestedDownloadItag || storedItag == ITAG.highQualityTwinOf(requestedDownloadItag)
+        }
+    }
+    return requestedDownloadItag == streamQualityItag
+}
 
 /**
  * Thrown when a track is permanently undownloadable (live broadcast, deleted/UNPLAYABLE video).
@@ -72,6 +104,7 @@ private val DEAD_DOWNLOAD_HTTP_STATUS_CODES = setOf(403, 404, 410)
 internal class UnrecoverableDownloadException(
     val videoId: String,
     val reason: String,
+    val isLiveStream: Boolean = false,
 ) : RuntimeException("Cannot download $videoId: $reason")
 
 internal fun combineDownloadStates(
@@ -115,8 +148,11 @@ private class DownloadHttpErrorDataSource(
         upstream.addTransferListener(transferListener)
     }
 
-    override fun open(dataSpec: DataSpec): Long =
-        try {
+    override fun open(dataSpec: DataSpec): Long {
+        if (dataSpec.uri.scheme == null) {
+            throw IOException("playerCache span evicted mid-copy for ${dataSpec.key}")
+        }
+        return try {
             upstream.open(dataSpec)
         } catch (e: HttpDataSource.InvalidResponseCodeException) {
             if (e.responseCode in DEAD_DOWNLOAD_HTTP_STATUS_CODES) {
@@ -124,6 +160,7 @@ private class DownloadHttpErrorDataSource(
             }
             throw e
         }
+    }
 
     override fun read(
         buffer: ByteArray,
@@ -140,6 +177,42 @@ private class DownloadHttpErrorDataSource(
     }
 }
 
+/** Tracks `playerCache` removals deferred while a song is actively playing. */
+internal class DeferredPlayerCacheEvictions(
+    private val removeResource: (String) -> Unit,
+) {
+    private val pending = ConcurrentHashMap.newKeySet<String>()
+
+    fun evictOrDefer(
+        resourceId: String,
+        activeMediaId: String?,
+    ): Boolean {
+        val cleanId = resourceId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        return if (cleanId == activeMediaId) {
+            pending.add(resourceId)
+            false
+        } else {
+            pending.remove(resourceId)
+            removeResource(resourceId)
+            true
+        }
+    }
+
+    fun drain(currentActiveMediaId: String?): Int {
+        var drained = 0
+        for (id in pending.toList()) {
+            val cleanId = id.removePrefix(MERGING_DATA_TYPE.VIDEO)
+            if (cleanId != currentActiveMediaId && pending.remove(id)) {
+                removeResource(id)
+                drained++
+            }
+        }
+        return drained
+    }
+
+    fun pendingIds(): Set<String> = pending.toSet()
+}
+
 @UnstableApi
 internal class DownloadUtils(
     private val context: Context,
@@ -153,6 +226,10 @@ internal class DownloadUtils(
     private val offlineArtworkStore: OfflineArtworkStore? = null,
 ) : DownloadHandler {
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val networkResolveMutex = Mutex()
+    @Volatile
+    private var lastNetworkResolveAtMs: Long = 0L
+    private val deferredEvictions = DeferredPlayerCacheEvictions { id -> runCatching { playerCache.removeResource(id) } }
     private var pruneArtworkJob: Job? = null
 
     private val _permanentFailures = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -212,11 +289,58 @@ internal class DownloadUtils(
                 return@Factory dataSpec
             }
 
+            // Already cached in full in playerCache: copy straight to downloadCache without any
+            // network/extractor calls when the stored encode matches the download quality.
+            val isVideoTrack = mediaId.contains(MERGING_DATA_TYPE.VIDEO)
+            if (playerCache.isFullyCached(mediaId, dataSpec.position)) {
+                val canPromote =
+                    runBlocking(Dispatchers.IO) {
+                        if (!isVideoTrack && dataSpec.position == 0L) {
+                            streamRepository.prepareAudioStreamForTrack(mediaId)
+                        }
+                        if (!playerCache.isFullyCached(mediaId, dataSpec.position)) {
+                            return@runBlocking false
+                        }
+                        val storedFormat =
+                            if (isVideoTrack) {
+                                streamRepository.getNewFormat(mediaId).lastOrNull()
+                            } else {
+                                streamRepository.getNewFormat(mediaId).lastOrNull()
+                            }
+                        val requestedDownloadItag =
+                            if (isVideoTrack) {
+                                VIDEO_QUALITY.itags.getOrNull(
+                                    VIDEO_QUALITY.items.indexOf(dataStoreManager.videoDownloadQuality.first()),
+                                ) ?: ITAG.VIDEO_360P
+                            } else {
+                                QUALITY.itagOf(dataStoreManager.downloadQuality.first())
+                            }
+                        val streamQualityItag =
+                            if (isVideoTrack) {
+                                VIDEO_QUALITY.itags.getOrNull(
+                                    VIDEO_QUALITY.items.indexOf(dataStoreManager.videoQuality.first()),
+                                ) ?: ITAG.VIDEO_360P
+                            } else {
+                                QUALITY.itagOf(dataStoreManager.quality.first())
+                            }
+                        isPlayerCacheCompatibleForDownload(
+                            storedItag = storedFormat?.itag,
+                            requestedDownloadItag = requestedDownloadItag,
+                            streamQualityItag = streamQualityItag,
+                            isVideo = isVideoTrack,
+                        )
+                    }
+                if (canPromote && playerCache.isFullyCached(mediaId, dataSpec.position)) {
+                    Logger.i("Download", "Promoting $mediaId from playerCache to downloadCache")
+                    return@Factory dataSpec
+                }
+            }
+
             var dataSpecReturn: DataSpec = dataSpec
             var resolved = false
             runBlocking(Dispatchers.IO) {
                 withTimeoutOrNull(DOWNLOAD_RESOLVE_TIMEOUT_MS) {
-                    if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
+                    if (isVideoTrack) {
                         (streamRepository.getNewFormat(mediaId).lastOrNull() ?: streamRepository.getNewFormat(cleanId).lastOrNull())?.let {
                             val videoUrl = it.videoUrl
                             if (videoUrl != null && it.expiredTime > now().plusSeconds(DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS)) {
@@ -227,17 +351,22 @@ internal class DownloadUtils(
                                 return@withTimeoutOrNull
                             }
                         }
-                        streamRepository
-                            .getStream(
-                                dataStoreManager,
-                                cleanId,
-                                isDownloading = true,
-                                isVideo = true,
-                            ).lastOrNull()
-                            ?.let {
-                                dataSpecReturn = dataSpec.withUri(it.toUri())
-                                resolved = true
-                            }
+                        networkResolveMutex.withLock {
+                            val waitMs = DOWNLOAD_NETWORK_RESOLVE_SPACING_MS - (System.currentTimeMillis() - lastNetworkResolveAtMs)
+                            if (waitMs > 0L) delay(waitMs)
+                            lastNetworkResolveAtMs = System.currentTimeMillis()
+                            streamRepository
+                                .getStream(
+                                    dataStoreManager,
+                                    cleanId,
+                                    isDownloading = true,
+                                    isVideo = true,
+                                ).lastOrNull()
+                                ?.let {
+                                    dataSpecReturn = dataSpec.withUri(it.toUri())
+                                    resolved = true
+                                }
+                        }
                     } else {
                         streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
                             val audioUrl = it.audioUrl
@@ -249,17 +378,22 @@ internal class DownloadUtils(
                                 return@withTimeoutOrNull
                             }
                         }
-                        streamRepository
-                            .getStream(
-                                dataStoreManager,
-                                mediaId,
-                                isDownloading = true,
-                                isVideo = false,
-                            ).lastOrNull()
-                            ?.let {
-                                dataSpecReturn = dataSpec.withUri(it.toUri())
-                                resolved = true
-                            }
+                        networkResolveMutex.withLock {
+                            val waitMs = DOWNLOAD_NETWORK_RESOLVE_SPACING_MS - (System.currentTimeMillis() - lastNetworkResolveAtMs)
+                            if (waitMs > 0L) delay(waitMs)
+                            lastNetworkResolveAtMs = System.currentTimeMillis()
+                            streamRepository
+                                .getStream(
+                                    dataStoreManager,
+                                    mediaId,
+                                    isDownloading = true,
+                                    isVideo = false,
+                                ).lastOrNull()
+                                ?.let {
+                                    dataSpecReturn = dataSpec.withUri(it.toUri())
+                                    resolved = true
+                                }
+                        }
                     }
                 }
             }
@@ -268,16 +402,16 @@ internal class DownloadUtils(
                     val reason = "it is a live stream"
                     recordPermanentFailure(cleanId, reason)
                     Logger.i("Stream", "Cannot download $mediaId: $reason")
-                    throw UnrecoverableDownloadException(cleanId, reason)
+                    throw UnrecoverableDownloadException(cleanId, reason, isLiveStream = true)
                 }
                 val refusal = streamRepository.consumeLastUnrecoverableError(cleanId)
                 if (refusal != null) {
                     recordPermanentFailure(cleanId, refusal)
-                    Logger.e("Stream", "Cannot download $mediaId (unrecoverable): $refusal")
-                    throw UnrecoverableDownloadException(cleanId, refusal)
+                    Logger.w("Stream", "Cannot download $mediaId (unrecoverable): $refusal")
+                    throw UnrecoverableDownloadException(cleanId, refusal, isLiveStream = false)
                 }
                 val reason = "failed to resolve stream URL"
-                Logger.e("Stream", "Cannot download $mediaId: $reason")
+                Logger.w("Stream", "Cannot download $mediaId: $reason")
                 throw IOException("Cannot download $mediaId: $reason")
             }
             return@Factory dataSpecReturn
@@ -311,7 +445,7 @@ internal class DownloadUtils(
             dataSourceFactory,
             Executor(Runnable::run),
         ).apply {
-            maxParallelDownloads = 3
+            maxParallelDownloads = 2
             minRetryCount = 3
             requirements = Requirements(Requirements.NETWORK)
             addListener(
@@ -347,9 +481,16 @@ internal class DownloadUtils(
         clearPermanentFailure(videoId)
         // Every download path ends here, so this is where a broadcast already known to be live
         // is turned away. One not known yet is refused when its stream resolves.
-        if (songRepository.getSongById(videoId).lastOrNull()?.isLive == true) {
+        val existingSong = songRepository.getSongById(videoId).lastOrNull()
+        if (existingSong?.isLive == true) {
             Logger.i("Download", "$videoId is a live stream, not downloading")
             recordPermanentFailure(videoId, "live stream")
+            songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+            return
+        }
+        if (existingSong?.isUnavailable == true) {
+            Logger.i("Download", "$videoId is unavailable, not downloading")
+            recordPermanentFailure(videoId, "unavailable")
             songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
             return
         }
@@ -575,6 +716,11 @@ internal class DownloadUtils(
             }
         }
         _downloads.value = result
+        NetworkCoordinator.registerActiveMediaIdListener { _, newId ->
+            coroutineScope.launch {
+                deferredEvictions.drain(newId)
+            }
+        }
         downloadManager.addListener(
             object : DownloadManager.Listener {
                 override fun onDownloadChanged(
@@ -600,12 +746,24 @@ internal class DownloadUtils(
                     when (download.state) {
                         Download.STATE_COMPLETED -> {
                             clearPermanentFailure(songId)
-                            playerCache.removeResource(id)
+                            val activeId = NetworkCoordinator.activeMediaId
+                            val evicted = deferredEvictions.evictOrDefer(id, activeId)
+                            if (!evicted) {
+                                Logger.d("Download", "Deferred playerCache removal for actively playing track $id")
+                            }
+                            deferredEvictions.drain(activeId)
                         }
                         Download.STATE_FAILED -> {
                             if (finalException is UnrecoverableDownloadException) {
                                 recordPermanentFailure(songId, finalException.reason)
                                 downloadManager.removeDownload(id)
+                                if (!finalException.isLiveStream) {
+                                    coroutineScope.launch {
+                                        runCatching { songRepository.updateUnavailable(songId, true) }
+                                    }
+                                }
+                            } else {
+                                Logger.e("Download", "Download failed after retries for $id: ${finalException?.message}")
                             }
                         }
                         else -> Unit

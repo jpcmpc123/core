@@ -2176,7 +2176,11 @@ internal class CrossfadeExoPlayerAdapter(
                 recoverable = !unrecoverable,
             )
         val causeDetail = error.cause?.let { " | cause=${it::class.simpleName}: ${it.message}" }.orEmpty()
-        Logger.e(TAG, "Playback error [${error.errorCodeName}/${error.errorCode}]: ${error.message}$causeDetail")
+        if (unrecoverable) {
+            Logger.w(TAG, "Playback error [${error.errorCodeName}/${error.errorCode}]: ${error.message}$causeDetail")
+        } else {
+            Logger.e(TAG, "Playback error [${error.errorCodeName}/${error.errorCode}]: ${error.message}$causeDetail")
+        }
         // Transition BEFORE notifying listeners so an onPlayerError handler (e.g. pause()) sees ERROR
         // and cannot overwrite internalPlayWhenReady = false for subsequent track skips.
         // notifyError = false avoids emitting a second synthetic 403 alongside the real error.

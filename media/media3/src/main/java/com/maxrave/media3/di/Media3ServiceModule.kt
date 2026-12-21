@@ -508,7 +508,7 @@ private fun provideResolvingDataSourceFactory(
         if (!resolved) {
             val refusal = unrecoverableRefusal ?: streamRepository.consumeLastUnrecoverableError(videoId)
             if (refusal != null) {
-                Logger.e("Stream", "Unrecoverable stream failure for $mediaId: $refusal")
+                Logger.w("Stream", "Unrecoverable stream failure for $mediaId: $refusal")
                 throw com.maxrave.media3.service.mediasourcefactory.UnrecoverableStreamException(refusal)
             }
             val elapsedMs = (System.nanoTime() - resolveStartedAtNs) / 1_000_000

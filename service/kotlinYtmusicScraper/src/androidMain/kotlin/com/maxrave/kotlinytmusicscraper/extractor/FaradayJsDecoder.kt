@@ -9,17 +9,23 @@ import dev.maxrave.pipepipe.extractor.exceptions.ParsingException
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeApiDecoder
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeJavaScriptDecoder
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Proxy
 import java.util.concurrent.Executors
 
 private const val TAG = "FaradayJsDecoder"
 private const val JS_THREAD_STACK_BYTES = 32L * 1024L * 1024L
+private const val FARADAY_CONNECT_TIMEOUT_MS = 5_000L
+private const val FARADAY_SOCKET_TIMEOUT_MS = 6_000L
+private const val FARADAY_REQUEST_TIMEOUT_MS = 8_000L
+private const val FARADAY_CALL_TIMEOUT_MS = 4_000L
 
 /**
  * Plugs [FaradayCipherEngine] into PipePipe as its local decoder, so signature and `n` challenges
@@ -79,6 +85,11 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
             if (existing != null && engineProxy == proxy) return existing
             val client =
                 HttpClient(getEngine()) {
+                    install(HttpTimeout) {
+                        connectTimeoutMillis = FARADAY_CONNECT_TIMEOUT_MS
+                        socketTimeoutMillis = FARADAY_SOCKET_TIMEOUT_MS
+                        requestTimeoutMillis = FARADAY_REQUEST_TIMEOUT_MS
+                    }
                     if (proxy != null) {
                         engine {
                             this.proxy = proxy
@@ -102,11 +113,12 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
 
     override fun getPlayerData(videoId: String): YoutubeJavaScriptDecoder.PlayerData {
         val info =
-            runBlocking { engine().playerInfo() }
-                ?: run {
-                    lastOutcome = "fallback:no-player-metadata"
-                    throw ParsingException("Faraday: no player metadata")
-                }
+            runBlocking {
+                withTimeoutOrNull(FARADAY_CALL_TIMEOUT_MS) { engine().playerInfo() }
+            } ?: run {
+                lastOutcome = "fallback:timeout-or-no-player-metadata"
+                throw ParsingException("Faraday: timeout or no player metadata")
+            }
         return YoutubeJavaScriptDecoder.PlayerData(info.playerId, info.signatureTimestamp)
     }
 
@@ -117,7 +129,15 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
     ): YoutubeApiDecoder.BatchDecodeResult {
         val wantedSignatures = signatures.orEmpty().distinct()
         val wantedNParameters = throttlingParameters.orEmpty().distinct()
-        val result = runBlocking { engine().decode(playerId, wantedSignatures, wantedNParameters) }
+        val result =
+            runBlocking {
+                withTimeoutOrNull(FARADAY_CALL_TIMEOUT_MS) {
+                    engine().decode(playerId, wantedSignatures, wantedNParameters)
+                }
+            } ?: run {
+                lastOutcome = "fallback:timeout"
+                throw ParsingException("Faraday: timeout")
+            }
 
         // All or nothing: one unsolved challenge means the player table is stale or the script
         // changed shape, and both are reasons to let the whole batch go to the API rather than
@@ -150,7 +170,11 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
 
     fun signatureTimestampOrNull(): Int? =
         runCatching {
-            runBlocking { engine().playerInfo()?.signatureTimestamp }
+            runBlocking {
+                withTimeoutOrNull(FARADAY_CALL_TIMEOUT_MS) {
+                    engine().playerInfo()?.signatureTimestamp
+                }
+            }
         }.getOrNull()
 
     fun decodeBatchOrNull(
@@ -161,9 +185,11 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
             val wantedSignatures = signatures.distinct()
             val wantedN = nParameters.distinct()
             runBlocking {
-                val info = engine().playerInfo() ?: return@runBlocking null
-                val result = engine().decode(info.playerId, wantedSignatures, wantedN)
-                DecodedCipherBatch(result.signatures, result.nParameters)
+                withTimeoutOrNull(FARADAY_CALL_TIMEOUT_MS) {
+                    val info = engine().playerInfo() ?: return@withTimeoutOrNull null
+                    val result = engine().decode(info.playerId, wantedSignatures, wantedN)
+                    DecodedCipherBatch(result.signatures, result.nParameters)
+                }
             }
         }.getOrNull()
 

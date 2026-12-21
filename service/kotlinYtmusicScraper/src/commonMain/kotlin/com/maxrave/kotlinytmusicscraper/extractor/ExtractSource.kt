@@ -84,3 +84,42 @@ object ExtractTiming {
         return value
     }
 }
+
+/**
+ * Tracks definitive per-track content refusals emitted by extractor tiers so `YouTube.player()`
+ * can classify them as `REFUSED_BY_YOUTUBE` instead of retrying them as `EXTRACTOR_EXHAUSTED`.
+ */
+object ExtractRefusal {
+    private const val MAX_ENTRIES = 32
+    private val refusals = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    fun record(
+        videoId: String,
+        reason: String,
+    ) {
+        if (videoId.isEmpty() || reason.isBlank()) return
+        refusals.update { current ->
+            val updated = LinkedHashMap<String, String>(current)
+            updated.remove(videoId)
+            updated[videoId] = reason
+            while (updated.size > MAX_ENTRIES) {
+                updated.remove(updated.keys.firstOrNull() ?: break)
+            }
+            updated
+        }
+    }
+
+    fun peek(videoId: String): String? = refusals.value[videoId]
+
+    fun consume(videoId: String): String? {
+        var value: String? = null
+        refusals.update { current ->
+            value = current[videoId]
+            if (value == null) return@update current
+            val updated = LinkedHashMap<String, String>(current)
+            updated.remove(videoId)
+            updated
+        }
+        return value
+    }
+}

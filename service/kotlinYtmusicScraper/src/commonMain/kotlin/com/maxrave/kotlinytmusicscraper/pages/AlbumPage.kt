@@ -252,6 +252,7 @@ data class AlbumPage(
                         } != null,
                     musicVideoType = renderer.musicVideoType,
                     isLive = renderer.isLive,
+                    isUnavailable = renderer.isUnavailable,
                 )
             }
         }

@@ -313,6 +313,7 @@ internal fun parsePlaylistData(
                     feedbackTokens = null,
                     resultType = if (renderer?.isLive == true) LIVE_RESULT_TYPE else null,
                     year = null,
+                    isUnavailable = renderer?.isUnavailable == true,
                 )
             if (track.videoId != "") {
                 listTrack.add(track)

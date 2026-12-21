@@ -78,6 +78,7 @@ data class PlaylistPage(
                     thumbnails = renderer.thumbnail.musicThumbnailRenderer.thumbnail,
                     musicVideoType = renderer.musicVideoType,
                     isLive = renderer.isLive,
+                    isUnavailable = renderer.isUnavailable,
                 )
             }
         }

@@ -127,6 +127,11 @@ interface SongRepository {
         downloadState: Int,
     )
 
+    suspend fun updateUnavailable(
+        videoId: String,
+        isUnavailable: Boolean,
+    ) {}
+
     suspend fun insertSongInfo(songInfo: SongInfoEntity)
 
     suspend fun getSongInfoEntity(videoId: String): Flow<SongInfoEntity?>

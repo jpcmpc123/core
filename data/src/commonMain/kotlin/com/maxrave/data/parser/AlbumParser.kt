@@ -53,6 +53,7 @@ internal fun parseAlbumData(data: AlbumPage): AlbumBrowse {
                 feedbackTokens = null,
                 resultType = if (songItem.isLive) LIVE_RESULT_TYPE else null,
                 year = data.album.year.toString(),
+                isUnavailable = songItem.isUnavailable,
             ),
         )
     }

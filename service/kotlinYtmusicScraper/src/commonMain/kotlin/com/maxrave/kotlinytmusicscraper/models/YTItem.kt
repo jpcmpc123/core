@@ -46,6 +46,8 @@ data class SongItem(
     val counterpart: SongItem? = null,
     /** A broadcast on air right now, from the row's LIVE chip. False also means "the row did not say". */
     val isLive: Boolean = false,
+    /** True when YouTube Music marks this track greyed-out / unavailable in the listing. */
+    val isUnavailable: Boolean = false,
 ) : YTItem() {
     override val shareLink: String
         get() = "https://simpmusic.org/app/watch?v=$id"

@@ -437,6 +437,12 @@ interface DatabaseDao {
         downloadedAt: LocalDateTime? = if (downloadState == 3) now() else null,
     )
 
+    @Query("UPDATE song SET isUnavailable = :isUnavailable WHERE videoId = :videoId")
+    suspend fun updateUnavailable(
+        isUnavailable: Boolean,
+        videoId: String,
+    )
+
     /** Songs holding [category], oldest download first. One still downloading has no date yet and sorts last. */
     @Query("SELECT * FROM song WHERE category = :category ORDER BY downloadedAt IS NULL, downloadedAt")
     suspend fun getSongsByCategory(category: String): List<SongEntity>
