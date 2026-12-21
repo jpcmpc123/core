@@ -75,7 +75,10 @@ private fun Throwable.isPipeDefinitiveUnavailable(): String? {
     var current: Throwable? = this
     var depth = 0
     while (current != null && depth < 8) {
-        if (current is PipeContentNotAvailableException || current is PipePrivateContentException) {
+        if (current is PipeContentNotAvailableException ||
+            current is PipePrivateContentException ||
+            current is PipeAgeRestrictedContentException
+        ) {
             val msg = current.message?.trim().orEmpty()
             if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
                 return null
@@ -111,7 +114,10 @@ private fun Throwable.isBraveDefinitiveUnavailable(): String? {
     var current: Throwable? = this
     var depth = 0
     while (current != null && depth < 8) {
-        if (current is BraveContentNotAvailableException || current is BravePrivateContentException) {
+        if (current is BraveContentNotAvailableException ||
+            current is BravePrivateContentException ||
+            current is BraveAgeRestrictedContentException
+        ) {
             val msg = current.message?.trim().orEmpty()
             if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
                 return null
@@ -320,6 +326,9 @@ actual class Extractor {
                             ExtractorCallRegistry.cancel(pipeToken)
                         }
                     }
+                    val onDefinitiveRefusalAbort: () -> Unit = {
+                        ExtractorCallRegistry.cancel(pipeToken)
+                    }
 
                     ExtractorCallRegistry.registerChild(extractionId, pipeToken)
                     ExtractorCallRegistry.registerChild(extractionId, braveToken)
@@ -330,6 +339,7 @@ actual class Extractor {
                                     scope = backgroundScope,
                                     hedgeDelayMs = HEDGE_PIPE_FALLBACK_MS,
                                     isCancelled = { offlineDetected.get() || isCancelled() },
+                                    shouldAbortFallback = { definitiveContentRefusal.get() != null },
                                     runPrimary = {
                                         ExtractorCallRegistry.runWithToken(braveToken, isBraveCancelled) {
                                             braveStreams(
@@ -341,13 +351,14 @@ actual class Extractor {
                                                 nonContentFailure = tierSawNonContentFailure,
                                                 offlineDetected = offlineDetected,
                                                 onOffline = onOfflineAbort,
+                                                onDefinitiveRefusal = onDefinitiveRefusalAbort,
                                             )
                                         }
                                     },
                                     runFallback = {
                                         ExtractorCallRegistry.runWithToken(pipeToken, isPipeCancelled) {
                                             var fallbackExtract: TierExtract? = null
-                                            if (!remoteSkipped && !isPipeCancelled()) {
+                                            if (!remoteSkipped && !isPipeCancelled() && definitiveContentRefusal.get() == null) {
                                                 fallbackExtract =
                                                     pipePipeStreams(
                                                         videoId = videoId,
@@ -362,7 +373,11 @@ actual class Extractor {
                                                         nonContentFailure = tierSawNonContentFailure,
                                                     )
                                             }
-                                            if (fallbackExtract == null && !localSkipped && !isPipeCancelled()) {
+                                            if (fallbackExtract == null &&
+                                                !localSkipped &&
+                                                !isPipeCancelled() &&
+                                                definitiveContentRefusal.get() == null
+                                            ) {
                                                 fallbackExtract =
                                                     pipePipeStreams(
                                                         videoId = videoId,
@@ -734,6 +749,7 @@ actual class Extractor {
         nonContentFailure: AtomicBoolean? = null,
         offlineDetected: AtomicBoolean? = null,
         onOffline: () -> Unit = {},
+        onDefinitiveRefusal: () -> Unit = {},
     ): TierExtract? {
         if (isCancelled()) return null
         val startedAtMs = SystemClock.elapsedRealtime()
@@ -824,7 +840,9 @@ actual class Extractor {
                     nonContentFailure?.set(true)
                 }
                 if (definitiveReason != null) {
-                    definitiveContentRefusal?.compareAndSet(null, definitiveReason)
+                    if (definitiveContentRefusal?.compareAndSet(null, definitiveReason) == true) {
+                        onDefinitiveRefusal()
+                    }
                 }
                 recordAttempt(videoId, attempts, "$BRAVE_TIER:err(${it::class.simpleName})/${extractMs}ms", isCancelled)
                 Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")

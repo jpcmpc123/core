@@ -253,6 +253,7 @@ internal class DirectAudioFastPathState(
                 "join this channel",
                 "age-restricted",
                 "sign in to confirm your age",
+                "cannot be watched anonymously",
                 "not made this video available in your country",
                 "blocked it in your country",
                 "unplayable",
@@ -286,6 +287,17 @@ internal class DirectAudioFastPathState(
                 "não está mais disponível",
                 "account associated with this video has been terminated",
                 "copyright",
+            )
+
+        private val AGE_RESTRICTED_REASON_PATTERNS =
+            listOf(
+                "sign in to confirm your age",
+                "age-restricted",
+                "cannot be watched anonymously",
+                "confirm your age",
+                "confirme sua idade",
+                "restrição de idade",
+                "restricao de idade",
             )
 
         private val EXTRACTOR_SIGN_IN_UNAVAILABLE_PATTERNS =
@@ -347,7 +359,8 @@ internal class DirectAudioFastPathState(
         /**
          * Returns a summarized reason when [error] (or any cause in its chain) indicates a
          * definitive per-track content refusal from an extractor (unavailable, removed, private,
-         * or sign-in required for private/restricted content), returning `null` for anti-bot gates.
+         * age-restricted, or sign-in required for private/restricted content), returning `null`
+         * for anti-bot gates.
          */
         fun isDefinitiveExtractorUnavailable(error: Throwable?): String? {
             var current = error
@@ -360,7 +373,8 @@ internal class DirectAudioFastPathState(
                         return null
                     }
                     if (DEFINITIVE_UNAVAILABLE_REASON_PATTERNS.any { it in msg } ||
-                        EXTRACTOR_SIGN_IN_UNAVAILABLE_PATTERNS.any { it in msg }
+                        EXTRACTOR_SIGN_IN_UNAVAILABLE_PATTERNS.any { it in msg } ||
+                        AGE_RESTRICTED_REASON_PATTERNS.any { it in msg }
                     ) {
                         return rawMsg.take(160)
                     }
@@ -383,6 +397,49 @@ internal class DirectAudioFastPathState(
             val normalized = reason?.trim()?.lowercase().orEmpty()
             if (normalized.isEmpty()) return false
             return BOT_CHECK_REASON_PATTERNS.any { it in normalized }
+        }
+
+        /**
+         * Returns true when InnerTube [status] + [reason] indicate age verification gating
+         * (excluding temporary anti-bot challenges).
+         */
+        fun isAgeRestricted(
+            status: String?,
+            reason: String?,
+        ): Boolean {
+            val normalized = reason?.trim()?.lowercase().orEmpty()
+            if (normalized.isEmpty()) return false
+            if (isBotCheck(status, reason)) return false
+            val upper = status?.uppercase()
+            if (upper != null && upper != "LOGIN_REQUIRED" && upper != "UNPLAYABLE" && upper != "ERROR") {
+                return false
+            }
+            return AGE_RESTRICTED_REASON_PATTERNS.any { it in normalized }
+        }
+
+        /**
+         * Combined age-restriction verdict across anonymous `VISIONOS` and authenticated
+         * `WEB_REMIX`:
+         * - true when `WEB_REMIX` itself reports age-restriction (even if `VISIONOS` is in
+         *   cooldown, anonymous extractors cannot bypass authenticated age verification); or
+         * - true when `VISIONOS` reports age-restriction AND `WEB_REMIX` also returns a non-bot
+         *   `LOGIN_REQUIRED` response.
+         */
+        fun isCombinedAgeRestricted(
+            visionOsReason: String?,
+            visionOsMessage: String?,
+            webStatus: String?,
+            webReason: String?,
+        ): Boolean {
+            if (isAgeRestricted(webStatus, webReason)) return true
+            if (visionOsReason?.lowercase() == "login_required" &&
+                isAgeRestricted("LOGIN_REQUIRED", visionOsMessage) &&
+                webStatus?.uppercase() == "LOGIN_REQUIRED" &&
+                !isBotCheck(webStatus, webReason)
+            ) {
+                return true
+            }
+            return false
         }
 
         /**

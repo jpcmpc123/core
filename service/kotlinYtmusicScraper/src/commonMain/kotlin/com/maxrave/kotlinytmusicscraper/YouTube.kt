@@ -2438,19 +2438,29 @@ class YouTube {
                                 ) {
                                     return@async emptyList()
                                 }
-                                if (earlyDirect.reason == "unplayable" &&
-                                    DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", earlyDirect.message)
+                                if ((earlyDirect.reason == "unplayable" &&
+                                        DirectAudioFastPathState.isDefinitiveContentUnavailable("UNPLAYABLE", earlyDirect.message)) ||
+                                    (earlyDirect.reason == "login_required" &&
+                                        DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", earlyDirect.message))
                                 ) {
                                     val webStatus =
                                         withTimeoutOrNull(DEFINITIVE_WEB_REMIX_WAIT_MS) {
                                             webRemixStatusDeferred.await()
                                         }
                                     if (webStatus != null &&
-                                        DirectAudioFastPathState.isCombinedContentUnavailable(
-                                            visionOsReason = earlyDirect.reason,
-                                            visionOsMessage = earlyDirect.message,
-                                            webStatus = webStatus.playabilityStatus.status,
-                                            webReason = webStatus.playabilityStatus.reason,
+                                        (
+                                            DirectAudioFastPathState.isCombinedContentUnavailable(
+                                                visionOsReason = earlyDirect.reason,
+                                                visionOsMessage = earlyDirect.message,
+                                                webStatus = webStatus.playabilityStatus.status,
+                                                webReason = webStatus.playabilityStatus.reason,
+                                            ) ||
+                                                DirectAudioFastPathState.isCombinedAgeRestricted(
+                                                    visionOsReason = earlyDirect.reason,
+                                                    visionOsMessage = earlyDirect.message,
+                                                    webStatus = webStatus.playabilityStatus.status,
+                                                    webReason = webStatus.playabilityStatus.reason,
+                                                )
                                         )
                                     ) {
                                         return@async emptyList()
@@ -2641,21 +2651,32 @@ class YouTube {
                 vrFailurePrefix = "visionos:${earlyOrCombinedDirect.reason}/${earlyOrCombinedDirect.elapsedMs}ms"
             }
 
-            if (DirectAudioFastPathState.isCombinedContentUnavailable(
+            val combinedUnavailable =
+                DirectAudioFastPathState.isCombinedContentUnavailable(
                     visionOsReason = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.reason,
                     visionOsMessage = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.message,
                     webStatus = tempRes.playabilityStatus.status,
                     webReason = tempRes.playabilityStatus.reason,
                 )
-            ) {
+            val combinedAgeRestricted =
+                DirectAudioFastPathState.isCombinedAgeRestricted(
+                    visionOsReason = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.reason,
+                    visionOsMessage = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.message,
+                    webStatus = tempRes.playabilityStatus.status,
+                    webReason = tempRes.playabilityStatus.reason,
+                )
+            if (combinedUnavailable || combinedAgeRestricted) {
                 val directConfirmedOrSkipped =
-                    earlyOrCombinedDirect == null ||
+                    combinedAgeRestricted ||
+                        earlyOrCombinedDirect == null ||
                         (earlyOrCombinedDirect is DirectAudioOutcome.Failure && earlyOrCombinedDirect.reason == "unplayable")
                 if (directConfirmedOrSkipped) {
                     directDeferred?.cancel()
                     streamsDeferred.cancel()
                     StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
-                    val tierSummary = vrFailurePrefix ?: "visionos:unplayable"
+                    val tierSummary =
+                        vrFailurePrefix
+                            ?: if (combinedAgeRestricted) "visionos:age_restricted" else "visionos:unplayable"
                     playTimingLogged = true
                     Logger.w(
                         "PlayTiming",

@@ -608,6 +608,62 @@ class DirectAudioFastPathTest {
     }
 
     @Test
+    fun combinedAgeRestrictedShortCircuitsWithoutBreakingBotCheckOrWebOk() {
+        assertTrue(DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", "Sign in to confirm your age"))
+        assertTrue(DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", "This age-restricted video cannot be watched anonymously"))
+        assertFalse(DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", "Sign in to confirm you're not a bot"))
+        assertFalse(DirectAudioFastPathState.isAgeRestricted("OK", "Sign in to confirm your age"))
+
+        // Both VISIONOS and authenticated WEB_REMIX report LOGIN_REQUIRED for age-restricted track
+        assertTrue(
+            DirectAudioFastPathState.isCombinedAgeRestricted(
+                visionOsReason = "login_required",
+                visionOsMessage = "Sign in to confirm your age",
+                webStatus = "LOGIN_REQUIRED",
+                webReason = "Sign in to confirm your age",
+            ),
+        )
+        // VISIONOS in cooldown (null) + authenticated WEB_REMIX reports age-restriction
+        assertTrue(
+            DirectAudioFastPathState.isCombinedAgeRestricted(
+                visionOsReason = null,
+                visionOsMessage = null,
+                webStatus = "LOGIN_REQUIRED",
+                webReason = "Sign in to confirm your age",
+            ),
+        )
+        // Bot check must never trigger age-restricted short-circuit
+        assertFalse(
+            DirectAudioFastPathState.isCombinedAgeRestricted(
+                visionOsReason = "login_required",
+                visionOsMessage = "Sign in to confirm you're not a bot",
+                webStatus = "LOGIN_REQUIRED",
+                webReason = "Sign in to confirm you're not a bot",
+            ),
+        )
+        // If authenticated WEB_REMIX returned OK, do not short-circuit
+        assertFalse(
+            DirectAudioFastPathState.isCombinedAgeRestricted(
+                visionOsReason = "login_required",
+                visionOsMessage = "Sign in to confirm your age",
+                webStatus = "OK",
+                webReason = null,
+            ),
+        )
+        // Extractor age-restricted messages produce definitive refusal reasons
+        assertNotNull(
+            DirectAudioFastPathState.isDefinitiveExtractorUnavailable(
+                IllegalStateException("This age-restricted video cannot be watched anonymously"),
+            ),
+        )
+        assertNotNull(
+            DirectAudioFastPathState.isDefinitiveExtractorUnavailable(
+                IllegalStateException("Got error LOGIN_REQUIRED: \"Sign in to confirm your age\""),
+            ),
+        )
+    }
+
+    @Test
     fun streamHealthRegistryTracksUnavailableTracksAndBotCheckTtl() {
         StreamHealthRegistry.clear()
         val start = 1_000_000L

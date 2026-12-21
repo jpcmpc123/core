@@ -154,4 +154,33 @@ class HedgedStreamRaceTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun abortsFallbackImmediatelyWhenShouldAbortFallbackTurnsTrueAfterPrimaryFailure() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val definitiveRefusal = AtomicBoolean(false)
+                val fallbackRan = AtomicBoolean(false)
+                val result =
+                    racePrimaryWithHedgedFallback<String>(
+                        scope = scope,
+                        hedgeDelayMs = 3_500L,
+                        isCancelled = { false },
+                        shouldAbortFallback = { definitiveRefusal.get() },
+                        runPrimary = {
+                            definitiveRefusal.set(true)
+                            null
+                        },
+                        runFallback = {
+                            fallbackRan.set(true)
+                            "should_not_run"
+                        },
+                    )
+                assertNull(result)
+                assertTrue(!fallbackRan.get())
+            } finally {
+                scope.cancel()
+            }
+        }
 }

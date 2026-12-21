@@ -6,6 +6,7 @@ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.logger.Logger
 import dev.maxrave.pipepipe.extractor.NewPipe
 import dev.maxrave.pipepipe.extractor.ServiceList
+import dev.maxrave.pipepipe.extractor.exceptions.AgeRestrictedContentException as PipeAgeRestrictedContentException
 import dev.maxrave.pipepipe.extractor.exceptions.ContentNotAvailableException as PipeContentNotAvailableException
 import dev.maxrave.pipepipe.extractor.exceptions.PrivateContentException as PipePrivateContentException
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeApiDecoder
@@ -15,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import org.schabi.newpipe.extractor.NewPipe as BraveNewPipe
 import org.schabi.newpipe.extractor.ServiceList as BraveServiceList
+import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException as BraveAgeRestrictedContentException
 import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException as BraveContentNotAvailableException
 import org.schabi.newpipe.extractor.exceptions.PrivateContentException as BravePrivateContentException
 import org.schabi.newpipe.extractor.stream.StreamInfo as BraveStreamInfo
@@ -28,7 +30,10 @@ private fun Throwable.isPipeDefinitiveUnavailable(): String? {
     var current: Throwable? = this
     var depth = 0
     while (current != null && depth < 8) {
-        if (current is PipeContentNotAvailableException || current is PipePrivateContentException) {
+        if (current is PipeContentNotAvailableException ||
+            current is PipePrivateContentException ||
+            current is PipeAgeRestrictedContentException
+        ) {
             val msg = current.message?.trim().orEmpty()
             if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
                 return null
@@ -46,7 +51,10 @@ private fun Throwable.isBraveDefinitiveUnavailable(): String? {
     var current: Throwable? = this
     var depth = 0
     while (current != null && depth < 8) {
-        if (current is BraveContentNotAvailableException || current is BravePrivateContentException) {
+        if (current is BraveContentNotAvailableException ||
+            current is BravePrivateContentException ||
+            current is BraveAgeRestrictedContentException
+        ) {
             val msg = current.message?.trim().orEmpty()
             if (msg.contains("bot", ignoreCase = true) || msg.contains("robô", ignoreCase = true)) {
                 return null
@@ -143,6 +151,10 @@ actual class Extractor {
         )?.let { return it }
 
         if (isCancelled() || offlineDetected.get()) return emptyList()
+        definitiveContentRefusal.get()?.takeIf { !nonContentFailure.get() }?.let { refusal ->
+            ExtractRefusal.record(videoId, refusal)
+            return emptyList()
+        }
 
         // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
         // api.pipepipe.dev. This is the tier a 403 from tier 1 must reach.
@@ -158,6 +170,10 @@ actual class Extractor {
         )?.let { return it }
 
         if (isCancelled() || offlineDetected.get()) return emptyList()
+        definitiveContentRefusal.get()?.takeIf { !nonContentFailure.get() }?.let { refusal ->
+            ExtractRefusal.record(videoId, refusal)
+            return emptyList()
+        }
 
         // Tier 3 — a different extractor entirely.
         val braveResult = braveStreams(videoId, offlineDetected, definitiveContentRefusal, nonContentFailure)

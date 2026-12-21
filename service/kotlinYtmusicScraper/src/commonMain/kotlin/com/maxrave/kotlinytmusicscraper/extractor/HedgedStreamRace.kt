@@ -20,6 +20,7 @@ internal suspend fun <T : Any> racePrimaryWithHedgedFallback(
     hedgeDelayMs: Long,
     pollCancelMs: Long = 100L,
     isCancelled: () -> Boolean,
+    shouldAbortFallback: () -> Boolean = { false },
     runPrimary: () -> T?,
     runFallback: () -> T?,
     onCancelPrimary: () -> Unit = {},
@@ -53,7 +54,7 @@ internal suspend fun <T : Any> racePrimaryWithHedgedFallback(
                     return@launch
                 }
             }
-            if (isCancelled() || (primarySucceeded.isCompleted && primarySucceeded.await())) {
+            if (isCancelled() || shouldAbortFallback() || (primarySucceeded.isCompleted && primarySucceeded.await())) {
                 outcomes.trySend(false to null)
                 return@launch
             }
