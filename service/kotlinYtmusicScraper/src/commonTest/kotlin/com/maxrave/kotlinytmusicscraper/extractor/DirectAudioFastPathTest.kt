@@ -661,6 +661,14 @@ class DirectAudioFastPathTest {
                 IllegalStateException("Got error LOGIN_REQUIRED: \"Sign in to confirm your age\""),
             ),
         )
+        // Generic unavailable must not be classified as explicit private/removed (COPPA tracks with web=OK)
+        assertFalse(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("This video is not available"))
+        assertFalse(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("Video unavailable"))
+        assertFalse(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("O vídeo não está disponível"))
+        assertFalse(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("Sign in to confirm you're not a bot"))
+        assertTrue(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("Private video"))
+        assertTrue(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("This video has been removed"))
+        assertTrue(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("Blocked due to copyright claim"))
     }
 
     @Test

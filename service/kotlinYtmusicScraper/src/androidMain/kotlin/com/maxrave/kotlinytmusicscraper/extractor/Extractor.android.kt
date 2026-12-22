@@ -723,7 +723,12 @@ actual class Extractor {
             val typedContentError = e.isPipeTypedPerTrackContentError()
             val definitiveReason = e.isPipeDefinitiveUnavailable()
             if (definitiveReason != null) {
-                definitiveContentRefusal?.compareAndSet(null, definitiveReason)
+                val abortableRefusal =
+                    DirectAudioFastPathState.isExplicitPrivateOrRemovedReason(definitiveReason) ||
+                        DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", definitiveReason)
+                if (abortableRefusal) {
+                    definitiveContentRefusal?.compareAndSet(null, definitiveReason)
+                }
             } else if (!typedContentError && !DirectAudioFastPathState.isPerTrackContentError(e)) {
                 nonContentFailure?.set(true)
             }
@@ -840,7 +845,10 @@ actual class Extractor {
                     nonContentFailure?.set(true)
                 }
                 if (definitiveReason != null) {
-                    if (definitiveContentRefusal?.compareAndSet(null, definitiveReason) == true) {
+                    val abortableRefusal =
+                        DirectAudioFastPathState.isExplicitPrivateOrRemovedReason(definitiveReason) ||
+                            DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", definitiveReason)
+                    if (abortableRefusal && definitiveContentRefusal?.compareAndSet(null, definitiveReason) == true) {
                         onDefinitiveRefusal()
                     }
                 }

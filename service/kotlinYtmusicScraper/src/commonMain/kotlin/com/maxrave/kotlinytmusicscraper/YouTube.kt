@@ -2761,7 +2761,15 @@ class YouTube {
                                     (earlyOrCombinedDirect.reason == "login_required" && StreamHealthRegistry.isBotCheckActive())
                             )
                     )
-            if (response == null && streams.isEmpty() && extractorContentRefusal != null && !botCheckDetected) {
+            val webPlayableOk = tempRes.playabilityStatus.status == "OK"
+            val explicitPermanentRefusal =
+                DirectAudioFastPathState.isExplicitPrivateOrRemovedReason(extractorContentRefusal)
+            if (response == null &&
+                streams.isEmpty() &&
+                extractorContentRefusal != null &&
+                !botCheckDetected &&
+                (!webPlayableOk || explicitPermanentRefusal)
+            ) {
                 StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
                 val extractorTier = ExtractTiming.consume(videoId)
                 val tierSummary =
@@ -3036,8 +3044,10 @@ class YouTube {
                         .joinToString(" -> ")
                         .ifEmpty { "none" }
             if (decodedSigResponse == null) {
-                val finalResponse = altRes ?: tempRes
-                if (DirectAudioFastPathState.isCombinedContentUnavailable(
+                val finalResponse = if (webPlayableOk) tempRes else (altRes ?: tempRes)
+                val canMarkDefinitive = !webPlayableOk || explicitPermanentRefusal
+                if (canMarkDefinitive &&
+                    DirectAudioFastPathState.isCombinedContentUnavailable(
                         visionOsReason = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.reason,
                         visionOsMessage = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.message,
                         webStatus = finalResponse.playabilityStatus.status,
@@ -3054,8 +3064,9 @@ class YouTube {
                 throw noStreamFailure(
                     videoId = videoId,
                     tempRes = finalResponse,
-                    extractorProducedStreams = streams.isNotEmpty(),
+                    extractorProducedStreams = if (webPlayableOk && !explicitPermanentRefusal) false else streams.isNotEmpty(),
                     botCheckDetected = botCheckDetected,
+                    extractorContentRefusal = if (webPlayableOk && !explicitPermanentRefusal) null else extractorContentRefusal,
                 )
             }
             stage = "done"
@@ -4085,7 +4096,8 @@ internal fun classifyNoStreamFailure(
                     StreamResolutionException.Reason.BOT_CHECK,
                     "YouTube temporarily requested bot verification for $videoId",
                 )
-            extractorContentRefusal != null ->
+            extractorContentRefusal != null &&
+                DirectAudioFastPathState.isExplicitPrivateOrRemovedReason(extractorContentRefusal) ->
                 StreamResolutionException(
                     StreamResolutionException.Reason.REFUSED_BY_YOUTUBE,
                     "YouTube refused $videoId (UNPLAYABLE): $extractorContentRefusal",

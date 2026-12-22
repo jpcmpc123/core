@@ -443,6 +443,9 @@ interface DatabaseDao {
         videoId: String,
     )
 
+    @Query("UPDATE song SET isUnavailable = 0 WHERE isUnavailable != 0")
+    suspend fun resetAllUnavailable()
+
     /** Songs holding [category], oldest download first. One still downloading has no date yet and sorts last. */
     @Query("SELECT * FROM song WHERE category = :category ORDER BY downloadedAt IS NULL, downloadedAt")
     suspend fun getSongsByCategory(category: String): List<SongEntity>

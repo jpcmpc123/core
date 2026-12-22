@@ -339,6 +339,8 @@ internal class LocalDataSource(
         isUnavailable: Boolean,
     ) = databaseDao.updateUnavailable(isUnavailable, videoId)
 
+    suspend fun resetAllUnavailable() = databaseDao.resetAllUnavailable()
+
     suspend fun getAllArtists(limit: Int) = databaseDao.getAllArtists(limit)
 
     suspend fun insertArtist(artist: ArtistEntity) = databaseDao.insertArtist(artist)

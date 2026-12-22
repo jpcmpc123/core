@@ -289,6 +289,20 @@ internal class DirectAudioFastPathState(
                 "copyright",
             )
 
+        private val EXPLICIT_PRIVATE_OR_REMOVED_PATTERNS =
+            listOf(
+                "private video",
+                "this video is private",
+                "vídeo privado",
+                "has been removed",
+                "this video has been removed",
+                "foi removido",
+                "no longer available",
+                "não está mais disponível",
+                "account associated with this video has been terminated",
+                "copyright",
+            )
+
         private val AGE_RESTRICTED_REASON_PATTERNS =
             listOf(
                 "sign in to confirm your age",
@@ -456,6 +470,19 @@ internal class DirectAudioFastPathState(
             if (normalized.isEmpty()) return false
             if (RECOVERABLE_RESTRICTION_HINTS.any { it in normalized }) return false
             return DEFINITIVE_UNAVAILABLE_REASON_PATTERNS.any { it in normalized }
+        }
+
+        /**
+         * Returns true only when [reason] explicitly states the video is private, removed,
+         * deleted, terminated, or blocked by copyright — excluding generic messages like
+         * `"This video is not available"` that anonymous extractors return on COPPA /
+         * Made-for-Kids tracks while authenticated `WEB_REMIX` reports `OK`.
+         */
+        fun isExplicitPrivateOrRemovedReason(reason: String?): Boolean {
+            val normalized = reason?.trim()?.lowercase().orEmpty()
+            if (normalized.isEmpty()) return false
+            if (BOT_CHECK_REASON_PATTERNS.any { it in normalized }) return false
+            return EXPLICIT_PRIVATE_OR_REMOVED_PATTERNS.any { it in normalized }
         }
 
         /**

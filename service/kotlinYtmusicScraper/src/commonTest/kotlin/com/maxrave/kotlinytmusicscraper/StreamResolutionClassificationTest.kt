@@ -91,17 +91,39 @@ class StreamResolutionClassificationTest {
     }
 
     @Test
-    fun okPlayabilityWithExtractorContentRefusalIsRefusedByYouTube() {
-        val refused =
+    fun okPlayabilityWithGenericExtractorRefusalIsTransientAndExplicitIsRefused() {
+        val genericCoppa =
             classifyNoStreamFailure(
-                videoId = "refused123",
+                videoId = "kids123",
                 tempRes = playerResponse(status = "OK"),
                 extractorProducedStreams = false,
                 botCheckDetected = false,
                 isOnline = true,
-                extractorContentRefusal = "Video unavailable",
+                extractorContentRefusal = "This video is not available",
             )
-        assertEquals(StreamResolutionException.Reason.REFUSED_BY_YOUTUBE, refused.reason)
+        assertEquals(StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED, genericCoppa.reason)
+
+        val explicitPrivate =
+            classifyNoStreamFailure(
+                videoId = "private123",
+                tempRes = playerResponse(status = "OK"),
+                extractorProducedStreams = false,
+                botCheckDetected = false,
+                isOnline = true,
+                extractorContentRefusal = "Private video",
+            )
+        assertEquals(StreamResolutionException.Reason.REFUSED_BY_YOUTUBE, explicitPrivate.reason)
+
+        val webUnplayable =
+            classifyNoStreamFailure(
+                videoId = "dead123",
+                tempRes = playerResponse(status = "UNPLAYABLE", reason = "This video is not available"),
+                extractorProducedStreams = false,
+                botCheckDetected = false,
+                isOnline = true,
+                extractorContentRefusal = "This video is not available",
+            )
+        assertEquals(StreamResolutionException.Reason.REFUSED_BY_YOUTUBE, webUnplayable.reason)
 
         val transient =
             classifyNoStreamFailure(

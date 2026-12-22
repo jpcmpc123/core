@@ -427,6 +427,11 @@ internal class SongRepositoryImpl(
         )
     }
 
+    override suspend fun resetAllUnavailable() =
+        withContext(Dispatchers.IO) {
+            localDataSource.resetAllUnavailable()
+        }
+
     override suspend fun insertSongInfo(songInfo: SongInfoEntity) =
         withContext(Dispatchers.IO) {
             localDataSource.insertSongInfo(songInfo)

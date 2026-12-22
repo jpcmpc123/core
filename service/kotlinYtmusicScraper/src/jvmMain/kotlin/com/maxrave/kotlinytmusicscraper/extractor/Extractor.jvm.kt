@@ -289,7 +289,12 @@ actual class Extractor {
             } else {
                 val refusal = e.isPipeDefinitiveUnavailable()
                 if (refusal != null) {
-                    definitiveContentRefusal?.compareAndSet(null, refusal)
+                    val abortableRefusal =
+                        DirectAudioFastPathState.isExplicitPrivateOrRemovedReason(refusal) ||
+                            DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", refusal)
+                    if (abortableRefusal) {
+                        definitiveContentRefusal?.compareAndSet(null, refusal)
+                    }
                 } else if (!DirectAudioFastPathState.isPerTrackContentError(e)) {
                     nonContentFailure?.set(true)
                 }
@@ -325,7 +330,12 @@ actual class Extractor {
             } else {
                 val refusal = it.isBraveDefinitiveUnavailable()
                 if (refusal != null) {
-                    definitiveContentRefusal?.compareAndSet(null, refusal)
+                    val abortableRefusal =
+                        DirectAudioFastPathState.isExplicitPrivateOrRemovedReason(refusal) ||
+                            DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", refusal)
+                    if (abortableRefusal) {
+                        definitiveContentRefusal?.compareAndSet(null, refusal)
+                    }
                 } else if (!DirectAudioFastPathState.isPerTrackContentError(it)) {
                     nonContentFailure?.set(true)
                 }
