@@ -93,6 +93,7 @@ internal fun probeStreamUrl(url: String): StreamProbeResult =
                 .Builder()
                 .get()
                 .header("Range", "bytes=0-0")
+                .header("User-Agent", YouTubeClient.USER_AGENT_WEB)
                 .url(url)
                 .build()
         streamHealthCheckClient.newCall(request).execute().use { response ->

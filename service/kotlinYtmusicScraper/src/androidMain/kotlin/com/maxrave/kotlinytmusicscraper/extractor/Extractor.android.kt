@@ -208,6 +208,8 @@ actual class Extractor {
 
     actual fun probeStreamUrl(url: String): StreamProbeResult = com.maxrave.kotlinytmusicscraper.extractor.probeStreamUrl(url)
 
+    actual fun cachedSignatureTimestamp(): Int? = faradayDecoder.cachedSignatureTimestamp()
+
     actual fun currentSignatureTimestamp(): Int? = faradayDecoder.signatureTimestampOrNull()
 
     actual fun decodeSignatureCiphers(

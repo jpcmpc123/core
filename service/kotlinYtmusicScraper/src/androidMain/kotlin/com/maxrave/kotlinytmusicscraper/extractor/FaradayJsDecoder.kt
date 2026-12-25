@@ -168,11 +168,18 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
     /** Pay the engine's one-time setup ahead of the first decode; see [FaradayCipherEngine.warmUp]. */
     fun warmUp() = runBlocking { engine().warmUp() }
 
+    @Volatile
+    private var cachedSignatureTimestampValue: Int? = null
+
+    fun cachedSignatureTimestamp(): Int? = cachedSignatureTimestampValue
+
     fun signatureTimestampOrNull(): Int? =
         runCatching {
             runBlocking {
                 withTimeoutOrNull(FARADAY_CALL_TIMEOUT_MS) {
-                    engine().playerInfo()?.signatureTimestamp
+                    engine().playerInfo()?.signatureTimestamp?.also {
+                        cachedSignatureTimestampValue = it
+                    }
                 }
             }
         }.getOrNull()
@@ -187,6 +194,7 @@ internal class FaradayJsDecoder : YoutubeJavaScriptDecoder {
             runBlocking {
                 withTimeoutOrNull(FARADAY_CALL_TIMEOUT_MS) {
                     val info = engine().playerInfo() ?: return@withTimeoutOrNull null
+                    cachedSignatureTimestampValue = info.signatureTimestamp
                     val result = engine().decode(info.playerId, wantedSignatures, wantedN)
                     DecodedCipherBatch(result.signatures, result.nParameters)
                 }

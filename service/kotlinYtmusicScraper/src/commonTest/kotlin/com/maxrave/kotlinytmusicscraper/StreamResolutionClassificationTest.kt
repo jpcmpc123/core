@@ -185,4 +185,20 @@ class StreamResolutionClassificationTest {
             classifyNoStreamFailure("expired123", selectedExpired, isOnline = true).reason,
         )
     }
+
+    @Test
+    fun webOkUploadNeverClassifiesAsRefusedWhenOptionAGuardSuppressesAltRefusal() {
+        val webOk = playerResponse(status = "OK")
+        val webPlayableOk = webOk.playabilityStatus.status == "OK"
+        val result =
+            classifyNoStreamFailure(
+                videoId = "CsRO0Yqe7Ic",
+                tempRes = webOk,
+                extractorProducedStreams = if (webPlayableOk) false else true,
+                botCheckDetected = false,
+                isOnline = true,
+                extractorContentRefusal = if (webPlayableOk) null else "This video is private",
+            )
+        assertEquals(StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED, result.reason)
+    }
 }

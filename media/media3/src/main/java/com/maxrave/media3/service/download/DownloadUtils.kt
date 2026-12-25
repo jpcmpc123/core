@@ -781,7 +781,10 @@ internal class DownloadUtils(
                                     }
                                 }
                             } else {
-                                Logger.e("Download", "Download failed after retries for $id: ${finalException?.message}")
+                                val failureReason = finalException?.message ?: "download failed"
+                                recordPermanentFailure(songId, failureReason)
+                                downloadManager.removeDownload(id)
+                                Logger.e("Download", "Download failed after retries for $id: $failureReason")
                             }
                         }
                         else -> Unit

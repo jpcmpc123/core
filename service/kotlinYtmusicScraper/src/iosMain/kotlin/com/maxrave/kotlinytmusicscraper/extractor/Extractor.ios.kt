@@ -46,6 +46,8 @@ actual class Extractor {
 
     actual fun probeStreamUrl(url: String): StreamProbeResult = StreamProbeResult.Reachable
 
+    actual fun cachedSignatureTimestamp(): Int? = null
+
     actual fun currentSignatureTimestamp(): Int? = null
 
     actual fun decodeSignatureCiphers(

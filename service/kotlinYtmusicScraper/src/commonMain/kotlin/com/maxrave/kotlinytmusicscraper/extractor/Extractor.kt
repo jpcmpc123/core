@@ -69,6 +69,9 @@ expect class Extractor() {
     /** Typed HEAD probe differentiating HTTP rejections from transient network timeouts. */
     fun probeStreamUrl(url: String): StreamProbeResult
 
+    /** Non-blocking last known player signatureTimestamp (`sts`) from the local cipher engine. */
+    fun cachedSignatureTimestamp(): Int?
+
     /** Current YouTube player signatureTimestamp (`sts`) from the local cipher engine, if available. */
     fun currentSignatureTimestamp(): Int?
 

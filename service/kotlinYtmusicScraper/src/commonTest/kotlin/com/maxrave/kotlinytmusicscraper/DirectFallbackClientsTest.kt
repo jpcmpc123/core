@@ -40,8 +40,8 @@ class DirectFallbackClientsTest {
         val clients = buildDirectFallbackClients(altClientTried = false, hasLoginCookie = true)
         assertEquals(
             listOf(
-                YouTubeClient.TVHTML5 to true,
                 YouTubeClient.IOS_PRODUCER to false,
+                YouTubeClient.TVHTML5 to true,
                 YouTubeClient.WEB_CREATOR to true,
                 YouTubeClient.ANDROID to false,
             ),
@@ -58,8 +58,8 @@ class DirectFallbackClientsTest {
         val clients = buildDirectFallbackClients(altClientTried = true, hasLoginCookie = true)
         assertEquals(
             listOf(
-                YouTubeClient.TVHTML5 to true,
                 YouTubeClient.IOS_PRODUCER to false,
+                YouTubeClient.TVHTML5 to true,
                 YouTubeClient.WEB_CREATOR to true,
             ),
             clients,
@@ -90,7 +90,7 @@ class DirectFallbackClientsTest {
     }
 
     @Test
-    fun buildDirectFallbackClientsSkipsAnonymousClientsWhenBotCheckDetected() {
+    fun buildDirectFallbackClientsSkipsAnonymousClientsWhenBotCheckOrLoginRequiredDetected() {
         val loggedOut =
             buildDirectFallbackClients(
                 altClientTried = false,

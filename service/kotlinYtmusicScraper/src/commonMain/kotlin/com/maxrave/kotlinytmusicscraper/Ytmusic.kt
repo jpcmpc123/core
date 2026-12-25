@@ -272,7 +272,7 @@ class Ytmusic {
         setLogin: Boolean = false,
         isUsingReferer: Boolean = true,
         customCookie: String? = null,
-        origin: String = "https://music.youtube.com",
+        origin: String? = "https://music.youtube.com",
     ) {
         contentType(ContentType.Application.Json)
         val isWebClient =
@@ -287,27 +287,27 @@ class Ytmusic {
             append("X-Goog-Api-Format-Version", "1")
             append("X-YouTube-Client-Name", "${client.xClientName ?: 1}")
             append("X-YouTube-Client-Version", client.clientVersion)
-            if (setLogin || isWebClient) {
+            if (origin != null && (setLogin || isWebClient)) {
                 append("X-Goog-Authuser", authUser.toString())
                 pageId?.let {
                     append("X-Goog-Pageid", it)
                 }
-                append("x-origin", origin)
+                append("Origin", origin)
+                append("X-Origin", origin)
             }
             if (client.referer != null && isUsingReferer) {
                 append("Referer", client.referer)
             }
-            if (setLogin) {
+            if (setLogin && origin != null) {
                 val (storedCookie, storedMap) = cookieState
                 val activeCookie = customCookie ?: storedCookie
                 activeCookie?.let { cookieValue ->
                     append("Cookie", cookieValue)
                     val activeMap = if (customCookie != null) parseCookieString(cookieValue) else storedMap
-                    val sapisidCookie = activeMap["SAPISID"] ?: activeMap["__Secure-3PAPISID"] ?: return@let
                     val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds
-                    val sapisidHash = sha1("$currentTime $sapisidCookie $origin")
-                    Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
-                    append("Authorization", "SAPISIDHASH ${currentTime}_$sapisidHash")
+                    val authHeader = buildSapisidAuthorizationHeader(activeMap, origin, currentTime) ?: return@let
+                    Logger.d(TAG, "SAPI SID Hash generated for $origin")
+                    append("Authorization", authHeader)
                 }
             }
         }
@@ -319,11 +319,10 @@ class Ytmusic {
     internal fun getAuthorizationHeader(): String? {
         val (storedCookie, storedMap) = cookieState
         return storedCookie?.let { _ ->
-            val sapisidCookie = storedMap["SAPISID"] ?: storedMap["__Secure-3PAPISID"] ?: return@let null
             val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds
-            val sapisidHash = sha1("$currentTime $sapisidCookie https://music.youtube.com")
-            Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
-            "SAPISIDHASH ${currentTime}_$sapisidHash"
+            buildSapisidAuthorizationHeader(storedMap, "https://music.youtube.com", currentTime)?.also {
+                Logger.d(TAG, "SAPI SID Hash generated for https://music.youtube.com")
+            }
         }
     }
 
@@ -352,6 +351,8 @@ class Ytmusic {
 
     fun probeStreamUrl(url: String): com.maxrave.kotlinytmusicscraper.extractor.StreamProbeResult =
         extractor.probeStreamUrl(url)
+
+    fun cachedSignatureTimestamp(): Int? = extractor.cachedSignatureTimestamp()
 
     suspend fun currentSignatureTimestamp(): Int? =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -657,21 +658,14 @@ class Ytmusic {
         setLogin: Boolean = true,
         requestTimeoutMs: Long = 6_000L,
     ): HttpResponse {
-        val isMusicClient = client == WEB_REMIX || client == ANDROID_MUSIC
-        val endpointUrl =
-            if (isMusicClient) {
-                "player"
-            } else {
-                "https://youtubei.googleapis.com/youtubei/v1/player"
-            }
-        val origin = if (isMusicClient) "https://music.youtube.com" else "https://www.youtube.com"
-        return httpClient.post(endpointUrl) {
+        val endpoint = resolvePlayerEndpointConfig(client)
+        return httpClient.post(endpoint.url) {
             timeout {
                 connectTimeoutMillis = 5_000L
                 requestTimeoutMillis = requestTimeoutMs
                 socketTimeoutMillis = requestTimeoutMs
             }
-            ytClient(client, setLogin = setLogin, origin = origin)
+            ytClient(client, setLogin = setLogin, origin = endpoint.origin)
             setBody(
                 PlayerBody(
                     context =
@@ -1724,3 +1718,53 @@ class Ytmusic {
 expect fun getCountry(): String
 
 expect fun getLanguage(): String
+
+internal data class PlayerEndpointConfig(
+    val url: String,
+    val origin: String?,
+)
+
+internal fun resolvePlayerEndpointConfig(client: YouTubeClient): PlayerEndpointConfig =
+    when (client) {
+        YouTubeClient.WEB_REMIX, YouTubeClient.ANDROID_MUSIC ->
+            PlayerEndpointConfig(
+                url = "player",
+                origin = "https://music.youtube.com",
+            )
+        YouTubeClient.WEB,
+        YouTubeClient.WEB_CREATOR,
+        YouTubeClient.WEB_EMBEDDED,
+        YouTubeClient.TVHTML5,
+        YouTubeClient.TVHTML5_SIMPLY,
+        YouTubeClient.MWEB,
+        ->
+            PlayerEndpointConfig(
+                url = "https://www.youtube.com/youtubei/v1/player",
+                origin = "https://www.youtube.com",
+            )
+        else ->
+            PlayerEndpointConfig(
+                url = "https://youtubei.googleapis.com/youtubei/v1/player",
+                origin = null,
+            )
+    }
+
+internal fun buildSapisidAuthorizationHeader(
+    cookieMap: Map<String, String>,
+    origin: String,
+    epochSeconds: Long,
+): String? {
+    val schemes =
+        listOf(
+            "SAPISIDHASH" to cookieMap["SAPISID"],
+            "SAPISID1PHASH" to cookieMap["__Secure-1PAPISID"],
+            "SAPISID3PHASH" to cookieMap["__Secure-3PAPISID"],
+        )
+    val parts =
+        schemes.mapNotNull { (scheme, sid) ->
+            sid?.takeIf { it.isNotBlank() }?.let { value ->
+                "$scheme ${epochSeconds}_${sha1("$epochSeconds $value $origin")}"
+            }
+        }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" ")
+}
