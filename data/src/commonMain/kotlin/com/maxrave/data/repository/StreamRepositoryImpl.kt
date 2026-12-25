@@ -110,6 +110,7 @@ internal class StreamRepositoryImpl(
     private val trackingJobLock = Any()
     private var trackingResolveSeq = 0L
     private var activeBackgroundTrackingJob: Job? = null
+    private val streamCoalescer = InFlightStreamCoalescer<StreamResolveKey, StreamResolveOutcome>(backgroundScope)
 
     init {
         dataStoreManager?.let {
@@ -698,18 +699,32 @@ internal class StreamRepositoryImpl(
                 } else {
                     null
                 }
-            val resolveSeq = beginBackgroundTrackingResolution()
-            val dbInsertedFormatKey = CompletableDeferred<String>()
-            var formatInsertScheduled = false
-            val onBgTrackingUpdate: suspend (String, PlayerResponse) -> Unit = { cpn, webRes ->
-                val targetKey = dbInsertedFormatKey.await()
-                applyBackgroundTrackingUpdate(
-                    formatKey = targetKey,
-                    cpn = cpn,
-                    webResponse = webRes,
+            val resolveKey =
+                StreamResolveKey(
+                    videoId = videoId,
+                    isVideo = isVideo,
+                    muxed = muxed,
+                    itag = itag,
+                    videoItag = videoItag,
+                    preferredAudioLanguage = preferredAudioLanguage,
                 )
-            }
-            try {
+            val outcome =
+                streamCoalescer.getOrStart(resolveKey) {
+                    var resolvedUrl: String? = null
+                    var unrecoverableReason: String? = null
+                    var offlineDetected = false
+                    val resolveSeq = beginBackgroundTrackingResolution()
+                    val dbInsertedFormatKey = CompletableDeferred<String>()
+                    var formatInsertScheduled = false
+                    val onBgTrackingUpdate: suspend (String, PlayerResponse) -> Unit = { cpn, webRes ->
+                        val targetKey = dbInsertedFormatKey.await()
+                        applyBackgroundTrackingUpdate(
+                            formatKey = targetKey,
+                            cpn = cpn,
+                            webResponse = webRes,
+                        )
+                    }
+                    try {
                 if (allowAudioUpgrade) {
                     ensureOmvMappingsHydrated(dataStoreManager)
                 }
@@ -928,7 +943,7 @@ internal class StreamRepositoryImpl(
                             // that it is live from LiveStreamRegistry, recorded just above.
                             val liveHlsUrl = response.streamingData?.hlsManifestUrl
                             Logger.i("Stream", "$videoId: live stream, HLS URL ${if (liveHlsUrl == null) "missing" else "found"}")
-                            emit(liveHlsUrl)
+                            resolvedUrl = liveHlsUrl
                             return@onSuccess
                         }
                         Logger.d(
@@ -988,7 +1003,7 @@ internal class StreamRepositoryImpl(
                                 "Rejected URL with mismatched dur= for $videoId (resolved=$resolvedSourceId, expected=${expectedDurationSec}s)",
                             )
                             youTube.onStreamRejected(resolvedSourceId)
-                            emit(null)
+                            resolvedUrl = null
                             return@onSuccess
                         }
                         // One line per resolved stream and never the URL: a googlevideo URL carries the
@@ -1085,9 +1100,9 @@ internal class StreamRepositoryImpl(
                             )
                         }
                         if (muxed) {
-                            emit(response.streamingData?.hlsManifestUrl)
+                            resolvedUrl = response.streamingData?.hlsManifestUrl
                         } else {
-                            emit(
+                            resolvedUrl =
                                 format?.url?.let { url ->
                                     val cpnSuffix = if (data.first != null && !url.contains("cpn=")) "&cpn=${data.first}" else ""
                                     val rangeSuffix =
@@ -1097,26 +1112,16 @@ internal class StreamRepositoryImpl(
                                             ""
                                         }
                                     url + cpnSuffix + rangeSuffix
-                                },
-                            )
+                                }
                         }
                     }.onFailure {
                         if (it is CancellationException) throw it
                         val failureKind = classifyStreamFailure(it, NetworkCoordinator.isOnline)
                         if (failureKind == StreamFailureKind.NO_NETWORK) {
-                            lastOfflineErrors.update { current -> current + videoId }
+                            offlineDetected = true
                         }
                         if (failureKind == StreamFailureKind.UNRECOVERABLE) {
-                            val reason = it.message ?: "YouTube refused $videoId"
-                            lastUnrecoverableErrors.update { current ->
-                                val base =
-                                    if (current.size >= 16 && videoId !in current) {
-                                        current - current.keys.first()
-                                    } else {
-                                        current
-                                    }
-                                base + (videoId to reason)
-                            }
+                            unrecoverableReason = it.message ?: "YouTube refused $videoId"
                             if (!com.maxrave.common.isLocalDeviceAudioId(videoId) && !LiveStreamRegistry.isLive(videoId)) {
                                 backgroundScope.launch {
                                     runCatching { localDataSource.updateUnavailable(videoId, true) }
@@ -1135,13 +1140,34 @@ internal class StreamRepositoryImpl(
                             StreamFailureKind.OTHER ->
                                 Logger.e("Stream", "Error resolving $videoId: ${it.message}")
                         }
-                        emit(null)
+                        resolvedUrl = null
                     }
-            } finally {
-                if (!formatInsertScheduled && !dbInsertedFormatKey.isCompleted) {
-                    dbInsertedFormatKey.cancel()
+                    } finally {
+                        if (!formatInsertScheduled && !dbInsertedFormatKey.isCompleted) {
+                            dbInsertedFormatKey.cancel()
+                        }
+                    }
+                    StreamResolveOutcome(
+                        url = resolvedUrl,
+                        unrecoverableReason = unrecoverableReason,
+                        offlineDetected = offlineDetected,
+                    )
+                }
+            if (outcome.offlineDetected) {
+                lastOfflineErrors.update { current -> current + videoId }
+            }
+            outcome.unrecoverableReason?.let { reason ->
+                lastUnrecoverableErrors.update { current ->
+                    val base =
+                        if (current.size >= 16 && videoId !in current) {
+                            current - current.keys.first()
+                        } else {
+                            current
+                        }
+                    base + (videoId to reason)
                 }
             }
+            emit(outcome.url)
         }.flowOn(Dispatchers.IO)
 
     @OptIn(ExperimentalTime::class)
@@ -1750,5 +1776,90 @@ internal fun classifyStreamFailure(
         StreamFailureKind.NO_NETWORK
     } else {
         StreamFailureKind.OTHER
+    }
+}
+
+internal data class StreamResolveKey(
+    val videoId: String,
+    val isVideo: Boolean,
+    val muxed: Boolean,
+    val itag: Int,
+    val videoItag: Int,
+    val preferredAudioLanguage: String?,
+)
+
+internal data class StreamResolveOutcome(
+    val url: String?,
+    val unrecoverableReason: String? = null,
+    val offlineDetected: Boolean = false,
+)
+
+/**
+ * Coalesces concurrent in-flight stream resolutions for identical [StreamResolveKey]s.
+ * Uses subscriber ref-counting so cancelling one caller (e.g. fast skip in the player) does not
+ * abort a shared resolution still awaited by another caller (e.g. DownloadManager).
+ */
+internal class InFlightStreamCoalescer<K, V>(
+    private val scope: CoroutineScope,
+) {
+    private class Entry<V>(
+        val deferred: CompletableDeferred<V>,
+        var job: Job? = null,
+        var subscribers: Int = 0,
+    )
+
+    private val mutex = Mutex()
+    private val entries = mutableMapOf<K, Entry<V>>()
+
+    suspend fun getOrStart(
+        key: K,
+        resolve: suspend () -> V,
+    ): V {
+        val entry =
+            mutex.withLock {
+                val existing = entries[key]
+                if (existing != null && !existing.deferred.isCompleted && existing.job?.isCancelled != true) {
+                    existing.subscribers++
+                    existing
+                } else {
+                    val created = Entry<V>(deferred = CompletableDeferred(), subscribers = 1)
+                    entries[key] = created
+                    val job =
+                        scope.launch {
+                            try {
+                                val result = resolve()
+                                created.deferred.complete(result)
+                            } catch (e: CancellationException) {
+                                created.deferred.cancel(e)
+                                throw e
+                            } catch (t: Throwable) {
+                                created.deferred.completeExceptionally(t)
+                            } finally {
+                                mutex.withLock {
+                                    if (entries[key] === created) {
+                                        entries.remove(key)
+                                    }
+                                }
+                            }
+                        }
+                    created.job = job
+                    created
+                }
+            }
+        return try {
+            entry.deferred.await()
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    entry.subscribers--
+                    if (entry.subscribers <= 0 && !entry.deferred.isCompleted) {
+                        if (entries[key] === entry) {
+                            entries.remove(key)
+                        }
+                        entry.job?.cancel()
+                    }
+                }
+            }
+        }
     }
 }

@@ -126,4 +126,36 @@ class SignatureCipherTest {
             },
         )
     }
+
+    @Test
+    fun applyDecodedCiphersToPlayerResponseDecodesNParameterOnDirectAudioUrl() {
+        val directUrl = "https://example.googlevideo.com/videoplayback?itag=251&clen=123456&n=OBFUSCATED_DIRECT_N"
+        val response =
+            responseWith(
+                adaptiveFormats =
+                    listOf(
+                        cipherFormat(itag = 251, url = directUrl, signatureCipher = null),
+                        cipherFormat(itag = 137, width = 1920, url = directUrl, signatureCipher = null),
+                    ),
+            )
+
+        val decoded =
+            assertNotNull(
+                applyDecodedCiphersToPlayerResponse(response) { signatures, nParams ->
+                    assertEquals(emptyList(), signatures)
+                    assertEquals(listOf("OBFUSCATED_DIRECT_N"), nParams)
+                    DecodedCipherBatch(
+                        signatures = emptyMap(),
+                        nParameters = mapOf("OBFUSCATED_DIRECT_N" to "SOLVED_DIRECT_N"),
+                    )
+                },
+            )
+
+        val audioFormat = decoded.streamingData!!.adaptiveFormats.first { it.itag == 251 }
+        val rewritten = assertNotNull(audioFormat.url)
+        assertTrue(rewritten.contains("n=SOLVED_DIRECT_N"))
+        assertEquals(123456L, audioFormat.contentLength)
+        // Video format stays untouched
+        assertEquals(directUrl, decoded.streamingData!!.adaptiveFormats.first { it.itag == 137 }.url)
+    }
 }

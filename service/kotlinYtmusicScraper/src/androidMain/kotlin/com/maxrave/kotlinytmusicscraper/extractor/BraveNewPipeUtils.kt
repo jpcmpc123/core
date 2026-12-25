@@ -91,7 +91,8 @@ internal fun probeStreamUrl(url: String): StreamProbeResult =
         val request =
             okhttp3.Request
                 .Builder()
-                .head()
+                .get()
+                .header("Range", "bytes=0-0")
                 .url(url)
                 .build()
         streamHealthCheckClient.newCall(request).execute().use { response ->

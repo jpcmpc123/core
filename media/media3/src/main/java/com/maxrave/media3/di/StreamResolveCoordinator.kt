@@ -41,4 +41,14 @@ class StreamResolveCoordinator {
             } ?: return
         toCancel.forEach { it.cancel() }
     }
+
+    fun cancelAll() {
+        val toCancel =
+            synchronized(lock) {
+                val all = activeJobs.values.flatten()
+                activeJobs.clear()
+                all
+            }
+        toCancel.forEach { it.cancel() }
+    }
 }

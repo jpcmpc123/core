@@ -76,6 +76,14 @@ internal fun Throwable.isStreamResolveCancelled(): Boolean =
  * re-resolve a fresh URL instead of burning the outage window on a dead address. Errors the
  * default policy already treats as fatal (parser errors, missing files, ...) stay fatal.
  */
+internal class OfflineStreamException(
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
+internal fun Throwable.isOfflineStreamFailure(): Boolean =
+    generateSequence(this) { it.cause }.take(8).any { it is OfflineStreamException }
+
 internal class UnrecoverableStreamException(
     message: String,
     cause: Throwable? = null,
@@ -90,6 +98,7 @@ internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandling
         if (loadErrorInfo.exception.isLiveStreamDetected()) return C.TIME_UNSET
         if (loadErrorInfo.exception.isLiveStreamEnded()) return C.TIME_UNSET
         if (loadErrorInfo.exception.isStreamResolveCancelled()) return C.TIME_UNSET
+        if (loadErrorInfo.exception.isOfflineStreamFailure()) return C.TIME_UNSET
         if (loadErrorInfo.exception.isUnrecoverableStreamFailure()) return C.TIME_UNSET
         if (loadErrorInfo.exception.hasDeadHttpStatus()) return C.TIME_UNSET
         if (super.getRetryDelayMsFor(loadErrorInfo) == C.TIME_UNSET) return C.TIME_UNSET

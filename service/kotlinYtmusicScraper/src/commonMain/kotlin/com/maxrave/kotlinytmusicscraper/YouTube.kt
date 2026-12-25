@@ -45,10 +45,13 @@ import com.maxrave.kotlinytmusicscraper.models.YTItemType
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.ANDROID
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.IOS
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.IOS_PRODUCER
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.ANDROID_MUSIC
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.TVHTML5
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.TVHTML5_SIMPLY
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB_CREATOR
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB_EMBEDDED
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB_REMIX
 import com.maxrave.kotlinytmusicscraper.models.YouTubeLocale
 import com.maxrave.kotlinytmusicscraper.models.body.CreatePlaylistBody
@@ -194,7 +197,7 @@ private const val VISIONOS_BRAVE_HEDGE_DELAY_MS = 700L
 private const val DEFINITIVE_WEB_REMIX_WAIT_MS = 1_500L
 
 /** Total wall-clock budget for serial direct client fallback requests under poor connectivity. */
-private const val DIRECT_FALLBACK_BUDGET_MS = 12_000L
+private const val DIRECT_FALLBACK_BUDGET_MS = 16_000L
 
 /** Overall cap on BravePipe/PipePipe fallback extraction so slow networks never stall for minutes. */
 private const val EXTRACTOR_OVERALL_TIMEOUT_MS = 10_000L
@@ -2749,6 +2752,7 @@ class YouTube {
             // The retries below pair the extractor's URLs onto another response, so they
             // only make sense when the extractor produced URLs at all.
             var altRes: PlayerResponse? = null
+            var confirmedAuthenticatedLoginRefusal: PlayerResponse? = null
             var botCheckDetected =
                 DirectAudioFastPathState.isBotCheck(
                     tempRes.playabilityStatus.status,
@@ -2804,18 +2808,29 @@ class YouTube {
                 suspend fun resolveDirectOrDeciphered(
                     candidate: PlayerResponse,
                     clientLabel: String,
+                    allowDirectNDecode: Boolean = false,
                 ): PlayerResponse? {
                     if (candidate.playabilityStatus.status != "OK") return null
-                    val resolved =
-                        if (firstDirectAudioUrl(candidate) != null) {
-                            candidate
-                        } else {
+                    val hasDirectUrl = firstDirectAudioUrl(candidate) != null
+                    val deciphered =
+                        if (!hasDirectUrl || allowDirectNDecode) {
                             applyDecodedCiphersToPlayerResponse(candidate) { signatures, nParams ->
                                 ytMusic.decodeSignatureCiphers(signatures, nParams)
                             }?.also {
-                                Logger.d(TAG, "Deciphered local signatureCipher formats from $clientLabel for $videoId")
+                                Logger.d(
+                                    TAG,
+                                    if (hasDirectUrl) {
+                                        "Deciphered local n-parameter formats from $clientLabel for $videoId"
+                                    } else {
+                                        "Deciphered local signatureCipher formats from $clientLabel for $videoId"
+                                    },
+                                )
                             }
-                        } ?: return null
+                        } else {
+                            null
+                        }
+                    val resolved = deciphered ?: if (hasDirectUrl) candidate else null
+                    resolved ?: return null
                     val sample = firstDirectAudioUrl(resolved) ?: return null
                     return when (val probe = ytMusic.probeStreamUrl(sample)) {
                         StreamProbeResult.Reachable -> resolved
@@ -2841,7 +2856,7 @@ class YouTube {
                 stage = "direct_web_remix"
                 val directFromTemp =
                     if (!directRejected) {
-                        resolveDirectOrDeciphered(tempRes, "WEB_REMIX")
+                        resolveDirectOrDeciphered(tempRes, "WEB_REMIX", allowDirectNDecode = true)
                     } else {
                         null
                     }
@@ -2870,8 +2885,13 @@ class YouTube {
                         stage = "direct_fallback:${client.clientName}"
                         var transportFailure = false
                         var offlineFailure = false
+                        val needsSignatureTimestamp =
+                            client == WEB_EMBEDDED ||
+                                client == WEB_CREATOR ||
+                                client == TVHTML5 ||
+                                client == TVHTML5_SIMPLY
                         val requestSignatureTimestamp =
-                            if (client == TVHTML5 || client == TVHTML5_SIMPLY) {
+                            if (needsSignatureTimestamp) {
                                 fallbackSignatureTimestamp
                                     ?: (ytMusic.currentSignatureTimestamp() ?: signatureTimestamp).also {
                                         fallbackSignatureTimestamp = it
@@ -2925,7 +2945,12 @@ class YouTube {
                                 altRes = candidate
                             }
                             if (candidate.playabilityStatus.status == "OK") {
-                                val resolved = resolveDirectOrDeciphered(candidate, client.clientName)
+                                val resolved =
+                                    resolveDirectOrDeciphered(
+                                        candidate,
+                                        client.clientName,
+                                        allowDirectNDecode = needsSignatureTimestamp,
+                                    )
                                 if (resolved != null) {
                                     response = resolved.copy(playbackTracking = tempRes.playbackTracking)
                                     break
@@ -2940,6 +2965,14 @@ class YouTube {
                                 ) {
                                     botCheckDetected = true
                                     StreamHealthRegistry.markBotCheck(Clock.System.now().toEpochMilliseconds())
+                                } else if (withLogin &&
+                                    hasLoginCookie &&
+                                    DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal(
+                                        candidate.playabilityStatus.status,
+                                        candidate.playabilityStatus.reason,
+                                    )
+                                ) {
+                                    confirmedAuthenticatedLoginRefusal = candidate
                                 }
                                 Logger.w(
                                     TAG,
@@ -2951,7 +2984,7 @@ class YouTube {
                     }
                     if (response == null &&
                         hasLoginCookie &&
-                        (altRes ?: tempRes).playabilityStatus.status == "LOGIN_REQUIRED"
+                        (confirmedAuthenticatedLoginRefusal ?: altRes ?: tempRes).playabilityStatus.status == "LOGIN_REQUIRED"
                     ) {
                         Logger.w(
                             TAG,
@@ -3044,9 +3077,16 @@ class YouTube {
                         .joinToString(" -> ")
                         .ifEmpty { "none" }
             if (decodedSigResponse == null) {
-                val finalResponse = if (webPlayableOk) tempRes else (altRes ?: tempRes)
-                val canMarkDefinitive = !webPlayableOk || explicitPermanentRefusal
-                if (canMarkDefinitive &&
+                val confirmedPermanentLoginRefusal =
+                    confirmedAuthenticatedLoginRefusal?.takeIf { !botCheckDetected }
+                val finalResponse =
+                    confirmedPermanentLoginRefusal
+                        ?: if (webPlayableOk) tempRes else (altRes ?: tempRes)
+                val canMarkDefinitive =
+                    confirmedPermanentLoginRefusal != null || !webPlayableOk || explicitPermanentRefusal
+                if (confirmedPermanentLoginRefusal != null) {
+                    StreamHealthRegistry.markDefinitiveUnavailable(videoId, Clock.System.now().toEpochMilliseconds())
+                } else if (canMarkDefinitive &&
                     DirectAudioFastPathState.isCombinedContentUnavailable(
                         visionOsReason = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.reason,
                         visionOsMessage = (earlyOrCombinedDirect as? DirectAudioOutcome.Failure)?.message,
@@ -3064,9 +3104,19 @@ class YouTube {
                 throw noStreamFailure(
                     videoId = videoId,
                     tempRes = finalResponse,
-                    extractorProducedStreams = if (webPlayableOk && !explicitPermanentRefusal) false else streams.isNotEmpty(),
+                    extractorProducedStreams =
+                        if (webPlayableOk && !explicitPermanentRefusal && confirmedPermanentLoginRefusal == null) {
+                            false
+                        } else {
+                            streams.isNotEmpty()
+                        },
                     botCheckDetected = botCheckDetected,
-                    extractorContentRefusal = if (webPlayableOk && !explicitPermanentRefusal) null else extractorContentRefusal,
+                    extractorContentRefusal =
+                        if (webPlayableOk && !explicitPermanentRefusal && confirmedPermanentLoginRefusal == null) {
+                            null
+                        } else {
+                            extractorContentRefusal
+                        },
                 )
             }
             stage = "done"
@@ -3520,28 +3570,25 @@ class YouTube {
     suspend fun getYTMusicSearchSuggestions(query: String) =
         runCatching {
             val response = ytMusic.getSearchSuggestions(WEB_REMIX, query).body<GetSearchSuggestionsResponse>()
+            val sections = response.contents.orEmpty().mapNotNull { it.searchSuggestionsSectionRenderer }
+            val queries = mutableListOf<String>()
+            val recommendedItems = mutableListOf<com.maxrave.kotlinytmusicscraper.models.YTItem>()
+            for (section in sections) {
+                for (content in section.contents) {
+                    content.searchSuggestionRenderer
+                        ?.suggestion
+                        ?.runs
+                        ?.joinToString(separator = "") { it.text }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let(queries::add)
+                    content.musicResponsiveListItemRenderer?.let { renderer ->
+                        SearchSuggestionPage.fromMusicResponsiveListItemRenderer(renderer)?.let(recommendedItems::add)
+                    }
+                }
+            }
             SearchSuggestions(
-                queries =
-                    response.contents
-                        ?.getOrNull(0)
-                        ?.searchSuggestionsSectionRenderer
-                        ?.contents
-                        ?.mapNotNull { content ->
-                            content.searchSuggestionRenderer
-                                ?.suggestion
-                                ?.runs
-                                ?.joinToString(separator = "") { it.text }
-                        }.orEmpty(),
-                recommendedItems =
-                    response.contents
-                        ?.getOrNull(1)
-                        ?.searchSuggestionsSectionRenderer
-                        ?.contents
-                        ?.mapNotNull {
-                            it.musicResponsiveListItemRenderer?.let { renderer ->
-                                SearchSuggestionPage.fromMusicResponsiveListItemRenderer(renderer)
-                            }
-                        }.orEmpty(),
+                queries = queries,
+                recommendedItems = recommendedItems,
             )
         }
 
@@ -4000,10 +4047,15 @@ internal fun buildDirectFallbackClients(
     skipAnonymous: Boolean = false,
 ): List<Pair<YouTubeClient, Boolean>> =
     buildList {
-        if (!altClientTried && !skipAnonymous) add(ANDROID to false)
         if (hasLoginCookie) {
             add(TVHTML5 to true)
+            if (!skipAnonymous) add(IOS_PRODUCER to false)
+            add(WEB_CREATOR to true)
+        } else if (!skipAnonymous) {
+            add(IOS_PRODUCER to false)
+            add(TVHTML5 to false)
         }
+        if (!altClientTried && !skipAnonymous) add(ANDROID to false)
     }
 
 private val INNERTUBE_ERROR_STATUS_REGEX = Regex(""""status"\s*:\s*"([A-Z0-9_]+)"""")

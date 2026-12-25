@@ -279,6 +279,7 @@ class Ytmusic {
             client == YouTubeClient.WEB ||
                 client == WEB_REMIX ||
                 client == YouTubeClient.WEB_EMBEDDED ||
+                client == YouTubeClient.WEB_CREATOR ||
                 client == TVHTML5 ||
                 client == TVHTML5_SIMPLY ||
                 client == YouTubeClient.MWEB
@@ -674,12 +675,12 @@ class Ytmusic {
             setBody(
                 PlayerBody(
                     context =
-                        client.toContext(locale, visitorData).let {
-                            if (client == TVHTML5 || client == TVHTML5_SIMPLY) {
+                        client.toContext(locale, if (setLogin) visitorData else null).let {
+                            if (client == YouTubeClient.WEB_EMBEDDED || client == TVHTML5_SIMPLY) {
                                 it.copy(
                                     thirdParty =
                                         Context.ThirdParty(
-                                            embedUrl = "https://www.youtube.com/watch?v=$videoId",
+                                            embedUrl = "https://www.reddit.com/",
                                         ),
                                 )
                             } else {

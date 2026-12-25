@@ -354,6 +354,15 @@ internal class DownloadUtils(
                         networkResolveMutex.withLock {
                             val waitMs = DOWNLOAD_NETWORK_RESOLVE_SPACING_MS - (System.currentTimeMillis() - lastNetworkResolveAtMs)
                             if (waitMs > 0L) delay(waitMs)
+                            (streamRepository.getNewFormat(mediaId).lastOrNull() ?: streamRepository.getNewFormat(cleanId).lastOrNull())?.let {
+                                val videoUrl = it.videoUrl
+                                if (videoUrl != null && it.expiredTime > now().plusSeconds(DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS)) {
+                                    Logger.d("Stream", "Video from format (rechecked)")
+                                    dataSpecReturn = dataSpec.withUri(videoUrl.toUri())
+                                    resolved = true
+                                    return@withLock
+                                }
+                            }
                             lastNetworkResolveAtMs = System.currentTimeMillis()
                             streamRepository
                                 .getStream(
@@ -381,6 +390,15 @@ internal class DownloadUtils(
                         networkResolveMutex.withLock {
                             val waitMs = DOWNLOAD_NETWORK_RESOLVE_SPACING_MS - (System.currentTimeMillis() - lastNetworkResolveAtMs)
                             if (waitMs > 0L) delay(waitMs)
+                            streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
+                                val audioUrl = it.audioUrl
+                                if (audioUrl != null && it.expiredTime > now().plusSeconds(DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS)) {
+                                    Logger.d("Stream", "Audio from format (rechecked)")
+                                    dataSpecReturn = dataSpec.withUri(audioUrl.toUri())
+                                    resolved = true
+                                    return@withLock
+                                }
+                            }
                             lastNetworkResolveAtMs = System.currentTimeMillis()
                             streamRepository
                                 .getStream(

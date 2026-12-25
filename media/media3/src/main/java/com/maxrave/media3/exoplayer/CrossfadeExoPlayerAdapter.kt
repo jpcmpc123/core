@@ -26,6 +26,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
 import com.maxrave.domain.data.player.EightDEffect
@@ -59,6 +60,7 @@ import com.maxrave.media3.audio.FloatSafeSilenceSkippingAudioProcessor
 import com.maxrave.media3.audio.SleepFadeAudioProcessor
 import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
 import com.maxrave.media3.service.mediasourcefactory.isLiveStreamEnded
+import com.maxrave.media3.service.mediasourcefactory.isOfflineStreamFailure
 import com.maxrave.media3.service.mediasourcefactory.isUnrecoverableStreamFailure
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
 import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
@@ -2135,6 +2137,40 @@ internal class CrossfadeExoPlayerAdapter(
 
     // ========== Release Resources ==========
 
+    override fun onServiceDestroyed() {
+        Logger.d(TAG, "onServiceDestroyed: cancelling active background loads/resolves")
+        currentLoadJob?.cancel()
+        currentLoadJob = null
+        precacheJob?.cancel()
+        precacheJob = null
+        trackCachePreloader.cancel()
+        streamResolveCoordinator?.cancelAll()
+        val offline = !isNetworkConnected() || !NetworkCoordinator.isOnline
+        val shouldStopPlayers =
+            !isPlaying ||
+                offline ||
+                internalState == InternalState.ERROR ||
+                internalState == InternalState.PREPARING ||
+                internalState == InternalState.IDLE
+        if (shouldStopPlayers) {
+            internalPlayWhenReady = false
+            loadingMediaId = null
+            retryCount = 0
+            runOnAdapterMain {
+                try {
+                    currentPlayer?.playWhenReady = false
+                    currentPlayer?.pause()
+                    currentPlayer?.stop()
+                    secondaryPlayer?.playWhenReady = false
+                    secondaryPlayer?.stop()
+                } catch (e: Exception) {
+                    Logger.w(TAG, "Error stopping players in onServiceDestroyed: ${e.message}")
+                }
+            }
+            clearAllPrecacheInternal()
+        }
+    }
+
     override fun release() {
         eightDOrbit.setPlaying(false)
         // Cancel all ongoing jobs first
@@ -2620,7 +2656,16 @@ internal class CrossfadeExoPlayerAdapter(
                         return
                     }
 
-                    val isRetryableSourceError = !error.isUnrecoverableStreamFailure() && error.isRetryableSourceError()
+                    val isOffline =
+                        error.isOfflineStreamFailure() ||
+                            !isNetworkConnected() ||
+                            !NetworkCoordinator.isOnline
+                    val isRetryableSourceError =
+                        shouldRetryPlayerSourceError(
+                            isUnrecoverable = error.isUnrecoverableStreamFailure(),
+                            isOffline = isOffline,
+                            isRetryableSource = error.isRetryableSourceError(),
+                        )
 
                     val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
                     if (loadingMediaId == currentVideoId) {
@@ -4885,3 +4930,9 @@ internal fun shouldReloadAfterLongPause(
     if (isCurrentPlayerReady && isLocalOrDownloaded) return false
     return true
 }
+
+internal fun shouldRetryPlayerSourceError(
+    isUnrecoverable: Boolean,
+    isOffline: Boolean,
+    isRetryableSource: Boolean,
+): Boolean = !isUnrecoverable && !isOffline && isRetryableSource

@@ -669,6 +669,15 @@ class DirectAudioFastPathTest {
         assertTrue(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("Private video"))
         assertTrue(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("This video has been removed"))
         assertTrue(DirectAudioFastPathState.isExplicitPrivateOrRemovedReason("Blocked due to copyright claim"))
+        // Authenticated permanent LOGIN_REQUIRED refusals vs expired cookie / bot check
+        assertTrue(DirectAudioFastPathState.isAgeRestricted("LOGIN_REQUIRED", "This video may be inappropriate for some users."))
+        assertTrue(DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal("LOGIN_REQUIRED", "This video is private"))
+        assertTrue(DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal("LOGIN_REQUIRED", "Sign in to confirm your age"))
+        assertTrue(DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal("LOGIN_REQUIRED", "This video may be inappropriate for some users."))
+        assertFalse(DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal("LOGIN_REQUIRED", "Sign in to confirm you're not a bot"))
+        assertFalse(DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal("LOGIN_REQUIRED", "Please sign in"))
+        assertFalse(DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal("LOGIN_REQUIRED", null))
+        assertFalse(DirectAudioFastPathState.isAuthenticatedPermanentLoginRefusal("OK", "This video is private"))
     }
 
     @Test

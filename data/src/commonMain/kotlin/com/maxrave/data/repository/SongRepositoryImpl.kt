@@ -745,7 +745,11 @@ internal class SongRepositoryImpl(
                 }
                 .onFailure {
                     if (it is CancellationException) throw it
-                    Logger.e(COMMENTS_TAG, "Comments for $videoId failed", it)
+                    if (shouldLogCommentsAsOfflineWarning(NetworkCoordinator.isOnline, it)) {
+                        Logger.w(COMMENTS_TAG, "Comments for $videoId unavailable while offline: ${it.message}")
+                    } else {
+                        Logger.e(COMMENTS_TAG, "Comments for $videoId failed", it)
+                    }
                     emit(Resource.Error<YouTubeCommentsPage?>(it.message.toString()))
                 }
         }.flowOn(Dispatchers.IO)
@@ -757,7 +761,11 @@ internal class SongRepositoryImpl(
                 .onSuccess { emit(Resource.Success(it.toYouTubeCommentsPage())) }
                 .onFailure {
                     if (it is CancellationException) throw it
-                    Logger.e(COMMENTS_TAG, "Comments page failed", it)
+                    if (shouldLogCommentsAsOfflineWarning(NetworkCoordinator.isOnline, it)) {
+                        Logger.w(COMMENTS_TAG, "Comments page unavailable while offline: ${it.message}")
+                    } else {
+                        Logger.e(COMMENTS_TAG, "Comments page failed", it)
+                    }
                     emit(Resource.Error<YouTubeCommentsPage>(it.message.toString()))
                 }
         }.flowOn(Dispatchers.IO)
@@ -863,3 +871,8 @@ private fun rankBySmartDownloadScore(
         compareByDescending<String> { scores.getValue(it) }.thenByDescending { lastPlayed.getValue(it) },
     )
 }
+
+internal fun shouldLogCommentsAsOfflineWarning(
+    isOnline: Boolean,
+    error: Throwable,
+): Boolean = !isOnline || NetworkCoordinator.isOfflineNetworkError(error)

@@ -192,6 +192,8 @@ interface MediaPlayerHandler {
 
     fun shouldReleaseOnTaskRemoved(): Boolean
 
+    fun onServiceDestroyed() {}
+
     fun release()
 }
 

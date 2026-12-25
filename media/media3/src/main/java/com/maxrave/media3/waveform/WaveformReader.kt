@@ -12,6 +12,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.audio.AudioSink
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TrackStructureAnalyzer
@@ -43,6 +44,7 @@ internal class WaveformReader(
     private val context: Context,
     private val dataSourceFactory: DataSource.Factory,
     private val streamRepository: StreamRepository,
+    private val isFullyCached: (String) -> Boolean = { false },
 ) {
     private val dir by lazy { File(context.cacheDir, "waveforms").apply { mkdirs() } }
 
@@ -167,6 +169,10 @@ internal class WaveformReader(
         mediaId: String,
         target: File,
     ): Boolean {
+        if (!NetworkCoordinator.isOnline && !isFullyCached(mediaId)) {
+            Logger.d(TAG, "Skipping waveform download for $mediaId while offline (not fully cached)")
+            return false
+        }
         val buffer = ByteArray(64 * 1024)
         var position = 0L
         var length = Long.MAX_VALUE

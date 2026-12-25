@@ -3288,6 +3288,23 @@ internal class MediaServiceHandlerImpl(
             dataStoreManager.killServiceOnExit.first() == TRUE
         }
 
+    override fun onServiceDestroyed() {
+        Logger.d("ServiceHandler", "Handling service destroyed")
+        streamRecoveryJob?.cancel()
+        streamRecoveryJob = null
+        unrecoverableSkipJob?.cancel()
+        unrecoverableSkipJob = null
+        streamRecoveryAttempts = 0
+        resumeWhenNetworkReturns = false
+        try {
+            mayBeSaveRecentSong()
+            mayBeSavePlaybackState()
+        } catch (e: Exception) {
+            Logger.w("ServiceHandler", "Failed to save state in onServiceDestroyed: ${e.message}")
+        }
+        player.onServiceDestroyed()
+    }
+
     override fun release() {
         Logger.d("ServiceHandler", "Starting release process")
         NetworkCoordinator.activeMediaId = null
@@ -3730,9 +3747,22 @@ internal class MediaServiceHandlerImpl(
                 }
             }
         }
-        if (error.recoverable && isRecoverableStreamError(error.errorCode) && tryScheduleStreamRecovery()) {
-            resumeWhenNetworkReturns = true
-            return
+        if (error.recoverable && isRecoverableStreamError(error.errorCode)) {
+            if (!NetworkCoordinator.isOnline) {
+                streamRecoveryJob?.cancel()
+                streamRecoveryJob = null
+                resumeWhenNetworkReturns = true
+                terminalError = false
+                Logger.w(
+                    "Player Error",
+                    "Offline during recoverable error (${error.errorCodeName}) on ${player.currentMediaItem?.mediaId}; waiting for network reconnect",
+                )
+                return
+            }
+            if (tryScheduleStreamRecovery()) {
+                resumeWhenNetworkReturns = true
+                return
+            }
         }
         streamRecoveryJob?.cancel()
         streamRecoveryJob = null
@@ -3786,6 +3816,10 @@ internal class MediaServiceHandlerImpl(
     private fun tryScheduleStreamRecovery(allowLocalDevice: Boolean = false): Boolean {
         val mediaItem = player.currentMediaItem ?: return false
         if (!allowLocalDevice && isLocalDeviceAudioId(mediaItem.mediaId)) return false
+        if (!allowLocalDevice && !NetworkCoordinator.isOnline) {
+            resumeWhenNetworkReturns = true
+            return false
+        }
         if (streamRecoveryMediaId != mediaItem.mediaId) {
             streamRecoveryMediaId = mediaItem.mediaId
             streamRecoveryAttempts = 0
@@ -3805,10 +3839,15 @@ internal class MediaServiceHandlerImpl(
             coroutineScope.launch {
                 delay(streamRecoveryDelayMs(attempt))
                 if (player.currentMediaItem?.mediaId != mediaId) return@launch
+                if (!allowLocalDevice && !NetworkCoordinator.isOnline) {
+                    resumeWhenNetworkReturns = true
+                    Logger.w("Player Error", "Skipping stream recovery for $mediaId while offline")
+                    return@launch
+                }
                 if (!isLocalDeviceAudioId(mediaId) && attempt == CACHE_SELF_HEAL_ATTEMPT) {
                     val videoId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                     withContext(Dispatchers.IO) {
-                        if (cacheRepository.getFullyCachedSongIds().contains(videoId)) {
+                        if (NetworkCoordinator.isOnline && cacheRepository.getFullyCachedSongIds().contains(videoId)) {
                             Logger.w(
                                 "Player Error",
                                 "Stream for $mediaId keeps failing while fully cached; dropping the cached copy to re-resolve",

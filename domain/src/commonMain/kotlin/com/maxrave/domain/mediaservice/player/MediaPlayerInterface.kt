@@ -295,6 +295,9 @@ interface MediaPlayerInterface {
     // Memory pressure callback from OS (optional per backend)
     fun onTrimMemory(level: Int) {}
 
+    // Service destroyed callback (cancel background work without clearing saved queue)
+    fun onServiceDestroyed() {}
+
     // Release resources
     fun release()
 }

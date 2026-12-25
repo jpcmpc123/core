@@ -163,6 +163,11 @@ internal class SimpleMediaService :
         Logger.w("Service", "Simple Media Service Destroyed")
         simpleMediaServiceHandler.onUpdateNotification = {}
         try {
+            simpleMediaServiceHandler.onServiceDestroyed()
+        } catch (e: Exception) {
+            Logger.w("Service", "Error notifying handler in onDestroy: ${e.message}")
+        }
+        try {
             mediaSession?.release()
         } catch (e: Exception) {
             Logger.w("Service", "Error releasing MediaSession in onDestroy: ${e.message}")

@@ -136,4 +136,53 @@ class StreamResolutionClassificationTest {
             )
         assertEquals(StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED, transient.reason)
     }
+
+    @Test
+    fun authenticatedLoginRequiredRefusalClassifiesPrivateAndAgeWithoutFlaggingExpiredCookieOrBot() {
+        val webOk = playerResponse(status = "OK")
+        val privateAlt = playerResponse(status = "LOGIN_REQUIRED", reason = "This video is private")
+        val ageAlt = playerResponse(status = "LOGIN_REQUIRED", reason = "This video may be inappropriate for some users.")
+        val botAlt = playerResponse(status = "LOGIN_REQUIRED", reason = "Sign in to confirm you're not a bot")
+        val expiredAlt = playerResponse(status = "LOGIN_REQUIRED", reason = "Please sign in")
+
+        val selectedPrivate =
+            privateAlt.takeIf {
+                com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState
+                    .isAuthenticatedPermanentLoginRefusal(it.playabilityStatus.status, it.playabilityStatus.reason)
+            } ?: webOk
+        assertEquals(
+            StreamResolutionException.Reason.REFUSED_BY_YOUTUBE,
+            classifyNoStreamFailure("CsRO0Yqe7Ic", selectedPrivate, isOnline = true).reason,
+        )
+
+        val selectedAge =
+            ageAlt.takeIf {
+                com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState
+                    .isAuthenticatedPermanentLoginRefusal(it.playabilityStatus.status, it.playabilityStatus.reason)
+            } ?: webOk
+        assertEquals(
+            StreamResolutionException.Reason.REFUSED_BY_YOUTUBE,
+            classifyNoStreamFailure("48SdFc7R-cQ", selectedAge, isOnline = true).reason,
+        )
+
+        val selectedBot =
+            botAlt.takeIf {
+                com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState
+                    .isAuthenticatedPermanentLoginRefusal(it.playabilityStatus.status, it.playabilityStatus.reason)
+            } ?: webOk
+        assertEquals(
+            StreamResolutionException.Reason.BOT_CHECK,
+            classifyNoStreamFailure("bot123", selectedBot, botCheckDetected = true, isOnline = true).reason,
+        )
+
+        val selectedExpired =
+            expiredAlt.takeIf {
+                com.maxrave.kotlinytmusicscraper.extractor.DirectAudioFastPathState
+                    .isAuthenticatedPermanentLoginRefusal(it.playabilityStatus.status, it.playabilityStatus.reason)
+            } ?: webOk
+        assertEquals(
+            StreamResolutionException.Reason.EXTRACTOR_EXHAUSTED,
+            classifyNoStreamFailure("expired123", selectedExpired, isOnline = true).reason,
+        )
+    }
 }

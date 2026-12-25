@@ -143,10 +143,21 @@ data class YouTubeClient(
         val WEB_EMBEDDED =
             YouTubeClient(
                 clientName = "WEB_EMBEDDED_PLAYER",
-                clientVersion = "1.20250310.01.00",
+                clientVersion = "2.20260708.00.00",
                 api_key = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30",
                 userAgent = USER_AGENT_WEB,
-                referer = REFERER_YOUTUBE_MUSIC,
+                referer = "https://www.youtube.com/",
+                xClientName = 56,
+            )
+
+        val WEB_CREATOR =
+            YouTubeClient(
+                clientName = "WEB_CREATOR",
+                clientVersion = "1.20260708.06.00",
+                api_key = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30",
+                userAgent = USER_AGENT_WEB,
+                referer = "https://www.youtube.com/",
+                xClientName = 62,
             )
 
         val TVHTML5_SIMPLY =
@@ -155,14 +166,33 @@ data class YouTubeClient(
                 clientVersion = "2.0",
                 api_key = "AIzaSyDCU8hByM-4DrUqRUYnGn-3llEO78bcxq8",
                 userAgent = "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15",
+                xClientName = 85,
             )
 
         val TVHTML5 =
             YouTubeClient(
                 clientName = "TVHTML5",
-                clientVersion = "7.20250312.16.00",
+                clientVersion = "5.20260707",
                 api_key = "AIzaSyDCU8hByM-4DrUqRUYnGn-3llEO78bcxq8",
-                userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                deviceMake = "Samsung",
+                deviceModel = "UKS9800",
+                osName = "Tizen",
+                osVersion = "2.4.0",
+                userAgent = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+                xClientName = 7,
+            )
+
+        val IOS_PRODUCER =
+            YouTubeClient(
+                clientName = "IOS_PRODUCER",
+                clientVersion = "0.147.945",
+                api_key = "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
+                deviceMake = "Apple",
+                deviceModel = "iPhone16,2",
+                osName = "iPhone",
+                osVersion = "18.3.2.22D82",
+                userAgent = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                xClientName = 92,
             )
 
         val IOS =

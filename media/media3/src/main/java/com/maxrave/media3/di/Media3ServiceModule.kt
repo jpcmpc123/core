@@ -230,6 +230,10 @@ private val mediaServiceModule =
                         get(),
                     ),
                 streamRepository = get(),
+                isFullyCached = { id ->
+                    get<SimpleCache>(named(DOWNLOAD_CACHE)).isFullyCached(id, 0L) ||
+                        get<SimpleCache>(named(PLAYER_CACHE)).isFullyCached(id, 0L)
+                },
             )
         }
 
@@ -521,6 +525,9 @@ private fun provideResolvingDataSourceFactory(
                 }
             if (offline) {
                 Logger.w("Stream", "Deferred stream URL resolve for $mediaId ($reason after ${elapsedMs}ms)")
+                throw com.maxrave.media3.service.mediasourcefactory.OfflineStreamException(
+                    "Offline while resolving stream URL for $mediaId",
+                )
             } else {
                 Logger.e("Stream", "Failed to resolve stream URL for $mediaId ($reason after ${elapsedMs}ms)")
             }
@@ -681,6 +688,11 @@ private fun provideLiveStreamMediaSourceFactory(
             if (url == null) {
                 streamRepository.consumeLastUnrecoverableError(videoId)?.let { refusal ->
                     throw com.maxrave.media3.service.mediasourcefactory.UnrecoverableStreamException(refusal)
+                }
+                if (streamRepository.consumeLastOfflineError(videoId) || !NetworkCoordinator.isOnline) {
+                    throw com.maxrave.media3.service.mediasourcefactory.OfflineStreamException(
+                        "Offline while resolving live stream URL for $videoId",
+                    )
                 }
             }
             url

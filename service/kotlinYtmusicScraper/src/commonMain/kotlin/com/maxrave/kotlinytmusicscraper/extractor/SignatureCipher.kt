@@ -61,6 +61,18 @@ internal fun SignatureCipherParts.assembleUrl(
     return builder.toString()
 }
 
+internal fun extractNParameter(url: String): String? =
+    runCatching { URLBuilder(url).parameters["n"] }.getOrNull()?.takeIf { it.isNotBlank() }
+
+internal fun replaceNParameter(
+    url: String,
+    decodedNParameter: String,
+): String {
+    val builder = URLBuilder(url)
+    builder.parameters["n"] = decodedNParameter
+    return builder.toString()
+}
+
 internal fun applyDecodedCiphersToFormats(
     formats: List<PlayerResponse.StreamingData.Format>,
     decode: (signatures: List<String>, nParams: List<String>) -> DecodedCipherBatch?,
@@ -72,29 +84,49 @@ internal fun applyDecodedCiphersToFormats(
             val parts = parseSignatureCipher(cipher) ?: return@mapIndexedNotNull null
             index to parts
         }
-    if (parsedByIndex.isEmpty()) return null
+    val directNByIndex =
+        formats.mapIndexedNotNull { index, format ->
+            if (!format.isAudio) return@mapIndexedNotNull null
+            val directUrl = format.url?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+            val nParam = extractNParameter(directUrl) ?: return@mapIndexedNotNull null
+            index to nParam
+        }
+    if (parsedByIndex.isEmpty() && directNByIndex.isEmpty()) return null
 
     val signatures = parsedByIndex.map { it.second.signature }.distinct()
-    val nParameters = parsedByIndex.mapNotNull { it.second.nParameter }.distinct()
+    val nParameters = (parsedByIndex.mapNotNull { it.second.nParameter } + directNByIndex.map { it.second }).distinct()
     val batch = decode(signatures, nParameters) ?: return null
 
     val partsMap = parsedByIndex.toMap()
+    val directNMap = directNByIndex.toMap()
     var solvedAny = false
     val updated =
         formats.mapIndexed { index, format ->
-            val parts = partsMap[index] ?: return@mapIndexed format
-            val solvedSig = batch.signatures[parts.signature] ?: return@mapIndexed format
-            val solvedN =
-                if (parts.nParameter != null) {
-                    batch.nParameters[parts.nParameter] ?: return@mapIndexed format
-                } else {
-                    null
-                }
-            val assembled = parts.assembleUrl(solvedSig, solvedN)
+            val parts = partsMap[index]
+            if (parts != null) {
+                val solvedSig = batch.signatures[parts.signature] ?: return@mapIndexed format
+                val solvedN =
+                    if (parts.nParameter != null) {
+                        batch.nParameters[parts.nParameter] ?: return@mapIndexed format
+                    } else {
+                        null
+                    }
+                val assembled = parts.assembleUrl(solvedSig, solvedN)
+                solvedAny = true
+                return@mapIndexed format.copy(
+                    url = assembled,
+                    contentLength = contentLengthOf(assembled) ?: format.contentLength,
+                )
+            }
+            val directN = directNMap[index] ?: return@mapIndexed format
+            val solvedN = batch.nParameters[directN] ?: return@mapIndexed format
+            if (solvedN == directN) return@mapIndexed format
+            val directUrl = format.url ?: return@mapIndexed format
+            val rewritten = replaceNParameter(directUrl, solvedN)
             solvedAny = true
             format.copy(
-                url = assembled,
-                contentLength = contentLengthOf(assembled) ?: format.contentLength,
+                url = rewritten,
+                contentLength = contentLengthOf(rewritten) ?: format.contentLength,
             )
         }
     return updated.takeIf { solvedAny }
@@ -105,7 +137,18 @@ internal fun decodeFormatWithBatch(
     parsedByKey: Map<String, SignatureCipherParts>,
     batch: DecodedCipherBatch,
 ): PlayerResponse.StreamingData.Format? {
-    if (!format.isAudio || !format.url.isNullOrEmpty()) return null
+    if (!format.isAudio) return null
+    val directUrl = format.url?.takeIf { it.isNotBlank() }
+    if (directUrl != null) {
+        val rawN = extractNParameter(directUrl) ?: return null
+        val solvedN = batch.nParameters[rawN] ?: return null
+        if (solvedN == rawN) return null
+        val rewritten = replaceNParameter(directUrl, solvedN)
+        return format.copy(
+            url = rewritten,
+            contentLength = contentLengthOf(rewritten) ?: format.contentLength,
+        )
+    }
     val cipher = format.signatureCipher ?: return null
     val parts = parsedByKey[cipher] ?: return null
     val solvedSig = batch.signatures[parts.signature] ?: return null
@@ -135,10 +178,16 @@ internal inline fun applyDecodedCiphersToPlayerResponse(
             val cipher = format.signatureCipher?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             parseSignatureCipher(cipher)?.let { cipher to it }
         }.toMap()
-    if (parsedByKey.isEmpty()) return null
+    val directNParams =
+        allFormats.mapNotNull { format ->
+            if (!format.isAudio) return@mapNotNull null
+            val directUrl = format.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            extractNParameter(directUrl)
+        }
+    if (parsedByKey.isEmpty() && directNParams.isEmpty()) return null
 
     val signatures = parsedByKey.values.map { it.signature }.distinct()
-    val nParameters = parsedByKey.values.mapNotNull { it.nParameter }.distinct()
+    val nParameters = (parsedByKey.values.mapNotNull { it.nParameter } + directNParams).distinct()
     val batch = decode(signatures, nParameters) ?: return null
 
     var solvedAny = false

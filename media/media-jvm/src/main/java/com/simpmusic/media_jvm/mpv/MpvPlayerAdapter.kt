@@ -1,6 +1,7 @@
 package com.simpmusic.media_jvm.mpv
 
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
@@ -1813,7 +1814,7 @@ class MpvPlayerAdapter(
                                 retryVideoId = currentVideoId
                                 retryCount = 0
                             }
-                            if (retryCount < maxRetryCount) {
+                            if (NetworkCoordinator.isOnline && retryCount < maxRetryCount) {
                                 retryCount++
                                 Logger.w(TAG, "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId")
                                 try {

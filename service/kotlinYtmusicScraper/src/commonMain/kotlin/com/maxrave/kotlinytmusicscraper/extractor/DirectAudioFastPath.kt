@@ -312,6 +312,7 @@ internal class DirectAudioFastPathState(
                 "confirme sua idade",
                 "restrição de idade",
                 "restricao de idade",
+                "inappropriate for some users",
             )
 
         private val EXTRACTOR_SIGN_IN_UNAVAILABLE_PATTERNS =
@@ -483,6 +484,20 @@ internal class DirectAudioFastPathState(
             if (normalized.isEmpty()) return false
             if (BOT_CHECK_REASON_PATTERNS.any { it in normalized }) return false
             return EXPLICIT_PRIVATE_OR_REMOVED_PATTERNS.any { it in normalized }
+        }
+
+        /**
+         * Returns true only when an authenticated (`setLogin = true`) client returns
+         * `LOGIN_REQUIRED` with an explicit private/removed or age-restriction reason (never on
+         * generic expired-cookie prompts or anti-bot challenges).
+         */
+        fun isAuthenticatedPermanentLoginRefusal(
+            status: String?,
+            reason: String?,
+        ): Boolean {
+            if (status?.uppercase() != "LOGIN_REQUIRED") return false
+            if (isBotCheck(status, reason)) return false
+            return isExplicitPrivateOrRemovedReason(reason) || isAgeRestricted(status, reason)
         }
 
         /**
