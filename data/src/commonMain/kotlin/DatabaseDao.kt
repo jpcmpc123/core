@@ -595,6 +595,24 @@ interface DatabaseDao {
         browseId: String,
     )
 
+    @Query(
+        "UPDATE album SET title = :title, description = :description, duration = :duration, " +
+            "thumbnails = :thumbnails, year = :year, artistId = :artistId, artistName = :artistName, " +
+            "trackCount = :trackCount, tracks = :tracks WHERE browseId = :browseId",
+    )
+    suspend fun updateAlbumMetadata(
+        browseId: String,
+        title: String,
+        description: String,
+        duration: String?,
+        thumbnails: String?,
+        year: String?,
+        artistId: List<String?>?,
+        artistName: List<String>?,
+        trackCount: Int,
+        tracks: List<String>?,
+    )
+
     @Query("UPDATE album SET downloadState = :downloadState, downloadedAt = :downloadedAt WHERE browseId = :browseId")
     suspend fun updateAlbumDownloadState(
         downloadState: Int,
@@ -661,6 +679,38 @@ interface DatabaseDao {
         tracks: List<String>?,
         trackCount: Int,
         playlistId: String,
+    )
+
+    @Query(
+        "UPDATE playlist SET title = CASE WHEN :title != '' THEN :title ELSE title END, " +
+            "author = CASE WHEN :author IS NOT NULL AND :author != '' THEN :author ELSE author END, " +
+            "description = CASE WHEN :description != '' THEN :description ELSE description END, " +
+            "thumbnails = CASE WHEN :thumbnails != '' THEN :thumbnails ELSE thumbnails END, " +
+            "year = CASE WHEN :year IS NOT NULL AND :year != '' THEN :year ELSE year END, " +
+            "tracks = :tracks, trackCount = :trackCount WHERE id = :playlistId",
+    )
+    suspend fun updatePlaylistMetadata(
+        playlistId: String,
+        title: String,
+        author: String?,
+        description: String,
+        thumbnails: String,
+        year: String?,
+        tracks: List<String>?,
+        trackCount: Int,
+    )
+
+    @Query(
+        "UPDATE playlist SET title = CASE WHEN :title != '' THEN :title ELSE title END, " +
+            "author = CASE WHEN :author IS NOT NULL AND :author != '' THEN :author ELSE author END, " +
+            "thumbnails = CASE WHEN :thumbnails != '' THEN :thumbnails ELSE thumbnails END " +
+            "WHERE id = :playlistId",
+    )
+    suspend fun updatePlaylistSummary(
+        playlistId: String,
+        title: String,
+        author: String?,
+        thumbnails: String,
     )
 
     @Query("SELECT * FROM playlist WHERE downloadState = 3 ORDER BY downloadedAt DESC LIMIT :limit OFFSET :offset")

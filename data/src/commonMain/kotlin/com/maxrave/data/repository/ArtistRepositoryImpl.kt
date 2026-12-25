@@ -161,6 +161,7 @@ internal class ArtistRepositoryImpl(
                 return@flow
             }
             runCatching {
+                ensureYouTubeAuthReady(dataStoreManager, youTube)
                 var lastError: Throwable? = null
                 for (attempt in 0..1) {
                     var succeeded = false

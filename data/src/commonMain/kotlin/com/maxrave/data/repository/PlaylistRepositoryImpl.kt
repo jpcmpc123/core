@@ -146,6 +146,42 @@ internal class PlaylistRepositoryImpl(
         )
     }
 
+    override suspend fun updatePlaylistMetadata(
+        playlistId: String,
+        title: String,
+        author: String?,
+        description: String,
+        thumbnails: String,
+        year: String?,
+        tracks: List<String>?,
+        trackCount: Int,
+    ) = withContext(Dispatchers.IO) {
+        localDataSource.updatePlaylistMetadata(
+            playlistId = playlistId,
+            title = title,
+            author = author,
+            description = description,
+            thumbnails = thumbnails,
+            year = year,
+            tracks = tracks,
+            trackCount = trackCount,
+        )
+    }
+
+    override suspend fun updatePlaylistSummary(
+        playlistId: String,
+        title: String,
+        author: String?,
+        thumbnails: String,
+    ) = withContext(Dispatchers.IO) {
+        localDataSource.updatePlaylistSummary(
+            playlistId = playlistId,
+            title = title,
+            author = author,
+            thumbnails = thumbnails,
+        )
+    }
+
     override fun getAllDownloadedPlaylist(): Flow<List<PlaylistType>> =
         flow { emit(localDataSource.getAllDownloadedPlaylist()) }.flowOn(Dispatchers.IO)
 
@@ -488,6 +524,7 @@ internal class PlaylistRepositoryImpl(
                 return@flow
             }
             runCatching {
+                ensureYouTubeAuthReady(dataStoreManager, youTube)
                 var id = ""
                 id +=
                     if (!playlistId.startsWith("VL")) {

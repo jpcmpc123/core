@@ -48,6 +48,24 @@ interface PlaylistRepository {
         trackCount: Int,
     ) {}
 
+    suspend fun updatePlaylistMetadata(
+        playlistId: String,
+        title: String,
+        author: String?,
+        description: String,
+        thumbnails: String,
+        year: String?,
+        tracks: List<String>?,
+        trackCount: Int,
+    ) {}
+
+    suspend fun updatePlaylistSummary(
+        playlistId: String,
+        title: String,
+        author: String?,
+        thumbnails: String,
+    ) {}
+
     fun getAllDownloadedPlaylist(): Flow<List<PlaylistType>>
 
     fun getAllDownloadingPlaylist(): Flow<List<PlaylistType>>

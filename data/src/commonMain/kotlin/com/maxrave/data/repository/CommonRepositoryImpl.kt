@@ -49,6 +49,20 @@ internal class CommonRepositoryImpl(
     @kotlin.concurrent.Volatile
     private var remoteConfigFetched = false
 
+    override suspend fun syncYouTubeLocale(
+        language: String,
+        location: String?,
+    ) {
+        val targetLocation = location?.takeIf { it.isNotBlank() } ?: youTube.locale.gl
+        val langCode =
+            try {
+                language.substring(0..1)
+            } catch (_: Exception) {
+                "en"
+            }
+        youTube.locale = YouTubeLocale(targetLocation, langCode)
+    }
+
     @OptIn(ExperimentalTime::class)
     override fun init(
         cookiePath: String,

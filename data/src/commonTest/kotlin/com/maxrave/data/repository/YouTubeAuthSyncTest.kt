@@ -68,4 +68,32 @@ class YouTubeAuthSyncTest {
         assertNotEquals(brandKey, secondAuthUserKey)
         assertEquals("signed_out", computeHomeAccountKey("", pageId = "1029384756", authUser = 1))
     }
+
+    @Test
+    fun `syncYouTubeAuthState updates locale from en-US to pt-BR on language change`() {
+        val youTube = YouTube()
+        syncYouTubeAuthState(
+            youTube = youTube,
+            cookie = "SAPISID=abc",
+            pageId = "",
+            authUser = 0,
+            dataSyncId = "",
+            visitorData = "",
+            location = "BR",
+            language = "en-US",
+        )
+        assertEquals(YouTubeLocale("BR", "en"), youTube.locale)
+
+        syncYouTubeAuthState(
+            youTube = youTube,
+            cookie = "SAPISID=abc",
+            pageId = "",
+            authUser = 0,
+            dataSyncId = "",
+            visitorData = "",
+            location = "BR",
+            language = "pt-BR",
+        )
+        assertEquals(YouTubeLocale("BR", "pt"), youTube.locale)
+    }
 }

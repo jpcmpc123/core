@@ -9,6 +9,7 @@ import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
 import com.maxrave.domain.data.model.browse.album.AlbumBrowse
 import com.maxrave.domain.data.model.searchResult.albums.AlbumsResult
+import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.AlbumRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
@@ -27,6 +28,7 @@ private const val TAG = "AlbumRepositoryImpl"
 internal class AlbumRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
+    private val dataStoreManager: DataStoreManager? = null,
 ) : AlbumRepository {
     override fun getAllAlbums(limit: Int): Flow<List<AlbumEntity>> =
         flow {
@@ -76,6 +78,32 @@ internal class AlbumRepositoryImpl(
         localDataSource.updateAlbumTracks(tracks, albumId)
     }
 
+    override suspend fun updateAlbumMetadata(
+        browseId: String,
+        title: String,
+        description: String,
+        duration: String?,
+        thumbnails: String?,
+        year: String?,
+        artistId: List<String?>?,
+        artistName: List<String>?,
+        trackCount: Int,
+        tracks: List<String>?,
+    ) = withContext(Dispatchers.IO) {
+        localDataSource.updateAlbumMetadata(
+            browseId = browseId,
+            title = title,
+            description = description,
+            duration = duration,
+            thumbnails = thumbnails,
+            year = year,
+            artistId = artistId,
+            artistName = artistName,
+            trackCount = trackCount,
+            tracks = tracks,
+        )
+    }
+
     override suspend fun updateAlbumDownloadState(
         albumId: String,
         downloadState: Int,
@@ -118,6 +146,7 @@ internal class AlbumRepositoryImpl(
                 return@flow
             }
             runCatching {
+                dataStoreManager?.let { ensureYouTubeAuthReady(it, youTube) }
                 youTube
                     .album(browseId, withSongs = true)
                     .onSuccess { result ->

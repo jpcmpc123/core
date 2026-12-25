@@ -531,6 +531,7 @@ internal class HomeRepositoryImpl(
     override fun getMoodData(params: String): Flow<Resource<MoodsMomentObject>> =
         flow {
             runCatching {
+                ensureYouTubeAuthReady(dataStoreManager, youTube)
                 youTube
                     .customQuery(
                         browseId = "FEmusic_moods_and_genres_category",
@@ -555,6 +556,7 @@ internal class HomeRepositoryImpl(
     override fun getGenreData(params: String): Flow<Resource<GenreObject>> =
         flow {
             runCatching {
+                ensureYouTubeAuthReady(dataStoreManager, youTube)
                 youTube
                     .customQuery(
                         browseId = "FEmusic_moods_and_genres_category",

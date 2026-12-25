@@ -34,6 +34,19 @@ interface AlbumRepository {
         tracks: List<String>?,
     ) {}
 
+    suspend fun updateAlbumMetadata(
+        browseId: String,
+        title: String,
+        description: String,
+        duration: String?,
+        thumbnails: String?,
+        year: String?,
+        artistId: List<String?>?,
+        artistName: List<String>?,
+        trackCount: Int,
+        tracks: List<String>?,
+    ) {}
+
     suspend fun updateAlbumDownloadState(
         albumId: String,
         downloadState: Int,

@@ -51,7 +51,7 @@ val repositoryModule =
         }
 
         single<AlbumRepository> {
-            AlbumRepositoryImpl(get(), get())
+            AlbumRepositoryImpl(get(), get(), get())
         }
 
         single<ArtistRepository> {

@@ -417,6 +417,30 @@ internal class LocalDataSource(
         albumId: String,
     ) = databaseDao.updateAlbumTracks(tracks, albumId)
 
+    suspend fun updateAlbumMetadata(
+        browseId: String,
+        title: String,
+        description: String,
+        duration: String?,
+        thumbnails: String?,
+        year: String?,
+        artistId: List<String?>?,
+        artistName: List<String>?,
+        trackCount: Int,
+        tracks: List<String>?,
+    ) = databaseDao.updateAlbumMetadata(
+        browseId = browseId,
+        title = title,
+        description = description,
+        duration = duration,
+        thumbnails = thumbnails,
+        year = year,
+        artistId = artistId,
+        artistName = artistName,
+        trackCount = trackCount,
+        tracks = tracks,
+    )
+
     suspend fun updateAlbumDownloadState(
         downloadState: Int,
         albumId: String,
@@ -463,6 +487,38 @@ internal class LocalDataSource(
         trackCount: Int,
         playlistId: String,
     ) = databaseDao.updatePlaylistTracks(tracks, trackCount, playlistId)
+
+    suspend fun updatePlaylistMetadata(
+        playlistId: String,
+        title: String,
+        author: String?,
+        description: String,
+        thumbnails: String,
+        year: String?,
+        tracks: List<String>?,
+        trackCount: Int,
+    ) = databaseDao.updatePlaylistMetadata(
+        playlistId = playlistId,
+        title = title,
+        author = author,
+        description = description,
+        thumbnails = thumbnails,
+        year = year,
+        tracks = tracks,
+        trackCount = trackCount,
+    )
+
+    suspend fun updatePlaylistSummary(
+        playlistId: String,
+        title: String,
+        author: String?,
+        thumbnails: String,
+    ) = databaseDao.updatePlaylistSummary(
+        playlistId = playlistId,
+        title = title,
+        author = author,
+        thumbnails = thumbnails,
+    )
 
     suspend fun getAllLocalPlaylists(
         limit: Int,
