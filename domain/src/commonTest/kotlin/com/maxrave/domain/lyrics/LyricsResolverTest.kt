@@ -4,6 +4,7 @@ import com.maxrave.domain.data.model.metadata.Line
 import com.maxrave.domain.data.model.metadata.Lyrics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
@@ -1125,5 +1126,71 @@ class LyricsResolverTest {
             assertEquals(0, fetchCalls)
             val exhausted = events.single() as LyricsResolutionEvent.Exhausted
             assertFalse(exhausted.definitiveNotFound)
+        }
+
+    @Test
+    fun cacheHitEmitsImmediatelyAndCancellingDuringDebounceSkipsNetwork() =
+        runBlocking {
+            var fetchCalls = 0
+            val cached = lineSynced("cached instant line")
+            val resolver =
+                LyricsResolver(
+                    readCache = { cached },
+                    fetchSource = { _, _ ->
+                        fetchCalls++
+                        ProviderFetchOutcome.Success(richSynced("online upgrade"))
+                    },
+                    providerTimeoutMs = 500L,
+                    hedgeDelayMs = 20L,
+                )
+
+            val received = mutableListOf<LyricsResolutionEvent>()
+            val job =
+                launch {
+                    resolver
+                        .resolve(request(allowUpgradeScan = true).copy(networkFetchDelayMs = 500L))
+                        .collect { received.add(it) }
+                }
+
+            withTimeout(250L) {
+                while (received.isEmpty()) {
+                    delay(10L)
+                }
+            }
+            job.cancel()
+            job.join()
+
+            assertEquals(1, received.size)
+            val found = received.single() as LyricsResolutionEvent.Found
+            assertTrue(found.resolution.fromCache)
+            assertEquals(0, fetchCalls)
+        }
+
+    @Test
+    fun cancelingDuringNetworkDebounceNeverQueriesProviders() =
+        runBlocking {
+            var fetchCalls = 0
+            val resolver =
+                LyricsResolver(
+                    readCache = { null },
+                    fetchSource = { _, _ ->
+                        fetchCalls++
+                        ProviderFetchOutcome.DefinitiveNotFound
+                    },
+                    providerTimeoutMs = 500L,
+                    hedgeDelayMs = 20L,
+                )
+
+            val job =
+                launch {
+                    resolver
+                        .resolve(request().copy(networkFetchDelayMs = 500L))
+                        .collect {}
+                }
+            delay(50L)
+            job.cancel()
+            job.join()
+
+            assertEquals(0, fetchCalls)
         }
 }

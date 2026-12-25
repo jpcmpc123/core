@@ -121,6 +121,9 @@ class LyricsResolver(
                 }
                 return@channelFlow
             }
+            if (request.networkFetchDelayMs > 0L) {
+                delay(request.networkFetchDelayMs)
+            }
 
             val sources = orderedSources(request.preferredSource, request.allowSpotify, request.preferYtmOfficialFirst)
             if (sources.isEmpty()) {

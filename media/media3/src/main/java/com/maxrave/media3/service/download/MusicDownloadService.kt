@@ -42,7 +42,13 @@ internal class MusicDownloadService :
         // runtime budget (API 34+). The service must stop itself promptly; left
         // unanswered, the system stops it ungracefully. Queued downloads live in
         // the DownloadManager's database and resume on the next start.
-        Logger.w("Download", "Download service timed out (startId=$startId); stopping")
+        val manager = downloadManager
+        val active = manager.currentDownloads
+        val firstSummary =
+            active.firstOrNull()?.let {
+                " first=${it.request.id}(state=${it.state},bytes=${it.bytesDownloaded}/${it.contentLength})"
+            }.orEmpty()
+        Logger.w("Download", "Download service timed out (startId=$startId, active=${active.size}$firstSummary); stopping")
         super.onTimeout(startId)
         stopSelf()
     }

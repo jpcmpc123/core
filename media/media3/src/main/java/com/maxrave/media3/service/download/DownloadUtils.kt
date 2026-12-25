@@ -70,7 +70,73 @@ private const val DOWNLOAD_STORED_URL_EXPIRY_MARGIN_SECONDS = 600L
 private const val DOWNLOAD_RESOLVE_TIMEOUT_MS = 25_000L
 private const val DOWNLOAD_NETWORK_RESOLVE_SPACING_MS = 250L
 private const val ORPHAN_PRUNE_DELAY_MS = 2_000L
+private const val DOWNLOAD_STALL_CHECK_INTERVAL_MS = 60_000L
+private const val DOWNLOAD_STALL_MAX_CYCLES = 3
+internal const val MAX_BATCH_DOWNLOAD_DURATION_SECONDS = 3_600
 private val DEAD_DOWNLOAD_HTTP_STATUS_CODES = setOf(403, 404, 410)
+private val INCOMPLETE_STARTUP_STATES =
+    setOf(
+        Download.STATE_QUEUED,
+        Download.STATE_DOWNLOADING,
+        Download.STATE_STOPPED,
+        Download.STATE_RESTARTING,
+    )
+
+internal fun parseDurationSeconds(duration: String?): Int? {
+    val raw = duration?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val parts = raw.split(':')
+    if (parts.size !in 2..3) return null
+    var total = 0L
+    for (part in parts) {
+        val value = part.toLongOrNull() ?: return null
+        if (value < 0L) return null
+        total = total * 60L + value
+    }
+    return total.takeIf { it > 0L && it <= Int.MAX_VALUE }?.toInt()
+}
+
+internal fun shouldCleanupIncompleteDownloadOnStartup(
+    downloadState: Int,
+    durationSeconds: Int?,
+): Boolean {
+    if (downloadState == Download.STATE_COMPLETED) return false
+    if (downloadState == Download.STATE_STOPPED) return true
+    return downloadState in INCOMPLETE_STARTUP_STATES &&
+        durationSeconds != null &&
+        durationSeconds > MAX_BATCH_DOWNLOAD_DURATION_SECONDS
+}
+
+internal class DownloadStallTracker(
+    private val maxStallCycles: Int = DOWNLOAD_STALL_MAX_CYCLES,
+) {
+    private data class ProgressSnapshot(
+        var lastBytes: Long,
+        var stallCycles: Int,
+    )
+
+    private val snapshots = HashMap<String, ProgressSnapshot>()
+
+    fun recordProgress(
+        id: String,
+        bytesDownloaded: Long,
+    ): Boolean {
+        val existing = snapshots[id]
+        if (existing == null || bytesDownloaded > existing.lastBytes) {
+            snapshots[id] = ProgressSnapshot(lastBytes = bytesDownloaded, stallCycles = 0)
+            return false
+        }
+        existing.stallCycles += 1
+        return existing.stallCycles >= maxStallCycles
+    }
+
+    fun retainActive(activeIds: Set<String>) {
+        snapshots.keys.retainAll(activeIds)
+    }
+
+    fun clear(id: String) {
+        snapshots.remove(id)
+    }
+}
 
 /**
  * Returns true when a track already cached in full inside `playerCache` may be copied directly to
@@ -716,21 +782,89 @@ internal class DownloadUtils(
             }
         }
 
-        // Pair Audio and Video
+        // Pair Audio and Video, log pending summary, and drop zombie STATE_STOPPED entries.
         val result = mutableMapOf<String, Pair<DownloadHandler.Download?, DownloadHandler.Download?>>()
+        val stoppedToRemove = mutableListOf<String>()
+        val incompleteToInspect = mutableListOf<Pair<String, String>>()
+        val pendingSummary = mutableListOf<String>()
         downloadManager.downloadIndex.getDownloads().use { cursor ->
             while (cursor.moveToNext()) {
-                val id = cursor.download.request.id
+                val dl = cursor.download
+                val id = dl.request.id
                 val isVideo = id.contains(MERGING_DATA_TYPE.VIDEO)
                 val songId = if (isVideo) id.removePrefix(MERGING_DATA_TYPE.VIDEO) else id
+                if (dl.state == Download.STATE_STOPPED) {
+                    stoppedToRemove += id
+                    continue
+                }
+                if (dl.state in INCOMPLETE_STARTUP_STATES) {
+                    incompleteToInspect += id to songId
+                    if (pendingSummary.size < 5) {
+                        pendingSummary += "$id(state=${dl.state},bytes=${dl.bytesDownloaded}/${dl.contentLength})"
+                    }
+                }
                 result[songId] =
                     if (isVideo) {
-                        result[songId]?.copy(second = DownloadHandler.Download(cursor.download.state))
-                            ?: Pair(null, DownloadHandler.Download(cursor.download.state))
+                        result[songId]?.copy(second = DownloadHandler.Download(dl.state))
+                            ?: Pair(null, DownloadHandler.Download(dl.state))
                     } else {
-                        result[songId]?.copy(first = DownloadHandler.Download(cursor.download.state))
-                            ?: Pair(DownloadHandler.Download(cursor.download.state), null)
+                        result[songId]?.copy(first = DownloadHandler.Download(dl.state))
+                            ?: Pair(DownloadHandler.Download(dl.state), null)
                     }
+            }
+        }
+        if (stoppedToRemove.isNotEmpty()) {
+            Logger.i("Download", "Removing ${stoppedToRemove.size} zombie STATE_STOPPED download(s) on startup: ${stoppedToRemove.take(5).joinToString()}")
+            stoppedToRemove.forEach { id -> runCatching { downloadManager.removeDownload(id) } }
+        }
+        if (incompleteToInspect.isNotEmpty()) {
+            Logger.i("Download", "Startup pending downloads=${incompleteToInspect.size}: ${pendingSummary.joinToString()}")
+            coroutineScope.launch {
+                for ((id, songId) in incompleteToInspect) {
+                    runCatching {
+                        val current = downloadManager.downloadIndex.getDownload(id) ?: return@runCatching
+                        if (current.state == Download.STATE_COMPLETED) return@runCatching
+                        val song = songRepository.getSongById(songId).lastOrNull() ?: return@runCatching
+                        val durationSec = song.durationSeconds.takeIf { it > 0 } ?: parseDurationSeconds(song.duration)
+                        if (shouldCleanupIncompleteDownloadOnStartup(current.state, durationSec)) {
+                            Logger.w(
+                                "Download",
+                                "Removing incomplete oversized download $id (${durationSec}s > ${MAX_BATCH_DOWNLOAD_DURATION_SECONDS}s) on startup",
+                            )
+                            recordPermanentFailure(songId, "exceeds 60 min batch limit")
+                            downloadManager.removeDownload(id)
+                        }
+                    }
+                }
+            }
+        }
+        // Lightweight stall watchdog: only runs while Media3 reports active downloads.
+        coroutineScope.launch {
+            val tracker = DownloadStallTracker()
+            while (true) {
+                delay(DOWNLOAD_STALL_CHECK_INTERVAL_MS)
+                val active = downloadManager.currentDownloads
+                if (active.isEmpty()) {
+                    tracker.retainActive(emptySet())
+                    continue
+                }
+                val activeIds = active.mapTo(HashSet(active.size)) { it.request.id }
+                tracker.retainActive(activeIds)
+                if (!NetworkCoordinator.isOnline) continue
+                for (dl in active) {
+                    if (dl.state != Download.STATE_DOWNLOADING) continue
+                    val stalled = tracker.recordProgress(dl.request.id, dl.bytesDownloaded)
+                    if (stalled) {
+                        val songId = dl.request.id.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                        Logger.w(
+                            "Download",
+                            "Download stalled for ${dl.request.id} at ${dl.bytesDownloaded}/${dl.contentLength} bytes; aborting for session",
+                        )
+                        tracker.clear(dl.request.id)
+                        recordPermanentFailure(songId, "download stalled")
+                        runCatching { downloadManager.removeDownload(dl.request.id) }
+                    }
+                }
             }
         }
         _downloads.value = result

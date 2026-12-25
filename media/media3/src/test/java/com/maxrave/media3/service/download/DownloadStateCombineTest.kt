@@ -3,6 +3,9 @@ package com.maxrave.media3.service.download
 import androidx.media3.exoplayer.offline.Download
 import com.maxrave.domain.data.entities.DownloadState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadStateCombineTest {
@@ -84,5 +87,39 @@ class DownloadStateCombineTest {
             DownloadState.STATE_DOWNLOADING,
             combineDownloadStates(null, Download.STATE_COMPLETED),
         )
+    }
+
+    @Test
+    fun parseDurationSecondsSupportsMmSsAndHhMmSs() {
+        assertEquals(42_254, parseDurationSeconds("704:14"))
+        assertEquals(42_254, parseDurationSeconds("11:44:14"))
+        assertEquals(225, parseDurationSeconds("3:45"))
+        assertNull(parseDurationSeconds("invalid"))
+        assertNull(parseDurationSeconds(""))
+        assertNull(parseDurationSeconds(null))
+    }
+
+    @Test
+    fun startupCleanupRemovesStoppedAndOversizedIncompleteButPreservesCompleted() {
+        assertTrue(shouldCleanupIncompleteDownloadOnStartup(Download.STATE_STOPPED, 180))
+        assertTrue(shouldCleanupIncompleteDownloadOnStartup(Download.STATE_QUEUED, 42_255))
+        assertTrue(shouldCleanupIncompleteDownloadOnStartup(Download.STATE_DOWNLOADING, 42_255))
+        assertFalse(shouldCleanupIncompleteDownloadOnStartup(Download.STATE_DOWNLOADING, 3_600))
+        assertFalse(shouldCleanupIncompleteDownloadOnStartup(Download.STATE_DOWNLOADING, null))
+        assertFalse(shouldCleanupIncompleteDownloadOnStartup(Download.STATE_COMPLETED, 42_255))
+    }
+
+    @Test
+    fun stallTrackerTriggersAfterThreeStalledCyclesAndResetsOnProgress() {
+        val tracker = DownloadStallTracker(maxStallCycles = 3)
+        assertFalse(tracker.recordProgress("ta2fO9EeoJ0", 1_000L))
+        assertFalse(tracker.recordProgress("ta2fO9EeoJ0", 1_000L))
+        assertFalse(tracker.recordProgress("ta2fO9EeoJ0", 1_000L))
+        assertTrue(tracker.recordProgress("ta2fO9EeoJ0", 1_000L))
+
+        assertFalse(tracker.recordProgress("ta2fO9EeoJ0", 2_000L))
+        assertFalse(tracker.recordProgress("ta2fO9EeoJ0", 2_000L))
+        tracker.clear("ta2fO9EeoJ0")
+        assertFalse(tracker.recordProgress("ta2fO9EeoJ0", 2_000L))
     }
 }

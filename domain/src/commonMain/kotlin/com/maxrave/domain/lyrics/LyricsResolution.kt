@@ -42,6 +42,7 @@ data class LyricsLookupRequest(
     val userProtectedSignatures: Set<Int> = emptySet(),
     val revalidateStaleCache: Boolean = false,
     val preferYtmOfficialFirst: Boolean = false,
+    val networkFetchDelayMs: Long = 0L,
 )
 
 data class LyricsResolution(

@@ -12,10 +12,13 @@ import com.maxrave.logger.Logger
 import io.ktor.client.call.body
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlin.time.Clock
+import kotlin.time.ExperimentalTime
 import org.simpmusic.lyrics.am.AMAlbumResource
 import org.simpmusic.lyrics.am.AMArtistResource
 import org.simpmusic.lyrics.am.AMSearchResponse
@@ -49,6 +52,44 @@ import kotlin.math.abs
 
 private const val TAG = "SimpMusicLyricsClient"
 private const val MAX_DEDUPE_CACHE_ENTRIES = 256
+internal const val DEFAULT_RATE_LIMIT_COOLDOWN_MS = 45_000L
+internal const val MIN_RATE_LIMIT_COOLDOWN_MS = 10_000L
+internal const val MAX_RATE_LIMIT_COOLDOWN_MS = 120_000L
+
+@OptIn(ExperimentalTime::class)
+internal fun defaultNowMs(): Long = Clock.System.now().toEpochMilliseconds()
+
+internal fun parseRetryAfterCooldownMs(
+    retryAfterHeader: String?,
+    defaultMs: Long = DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+    minMs: Long = MIN_RATE_LIMIT_COOLDOWN_MS,
+    maxMs: Long = MAX_RATE_LIMIT_COOLDOWN_MS,
+): Long {
+    val seconds = retryAfterHeader?.trim()?.toLongOrNull() ?: return defaultMs
+    if (seconds <= 0L) return defaultMs
+    return (seconds * 1_000L).coerceIn(minMs, maxMs)
+}
+
+internal class RateLimitCooldown(
+    private val clockMs: () -> Long = ::defaultNowMs,
+) {
+    private var rateLimitedUntilMs: Long = 0L
+
+    fun isCoolingDown(): Boolean = clockMs() < rateLimitedUntilMs
+
+    fun remainingMs(): Long = (rateLimitedUntilMs - clockMs()).coerceAtLeast(0L)
+
+    fun activate(retryAfterHeader: String? = null): Long {
+        val cooldownMs = parseRetryAfterCooldownMs(retryAfterHeader)
+        rateLimitedUntilMs = clockMs() + cooldownMs
+        return cooldownMs
+    }
+
+    fun clear() {
+        rateLimitedUntilMs = 0L
+    }
+}
+
 private val CLIENT_TOLERANT_JSON =
     Json {
         ignoreUnknownKeys = true
@@ -114,6 +155,7 @@ private inline fun <T> suspendRunCatching(block: () -> T): Result<T> =
 
 class SimpMusicLyricsClient(
     private val lyricsService: SimpMusicLyrics = SimpMusicLyrics(),
+    clockMs: () -> Long = ::defaultNowMs,
 ) {
     private val algorithm = ""
 
@@ -125,13 +167,22 @@ class SimpMusicLyricsClient(
     private val inFlightLyricsInserts = mutableSetOf<String>()
     private val submittedLyricsByVideoId = LinkedHashMap<String, Pair<Int, LyricsResponse>>()
 
-    private var tooManyRequest: Boolean = false
+    private val rateLimitCooldown = RateLimitCooldown(clockMs)
 
     private val inFlightTranslatedInserts = mutableSetOf<Pair<String, String>>()
     private val submittedTranslatedByKey = LinkedHashMap<Pair<String, String>, Pair<Int, TranslatedLyricsResponse>>()
 
+    private suspend fun ensureNotRateLimited() {
+        val remainingMs = stateMutex.withLock { rateLimitCooldown.remainingMs() }
+        if (remainingMs > 0L) {
+            val remainingSec = (remainingMs + 999L) / 1_000L
+            throw SimpMusicLyricsApiException(429, "SimpMusic rate-limited (cooldown ${remainingSec}s remaining)")
+        }
+    }
+
     suspend fun getLyrics(videoId: String): Result<List<LyricsResponse>> =
         suspendRunCatching {
+            ensureNotRateLimited()
             lyricsService.findLyricsByVideoId(videoId).bodyOrThrow<List<LyricsResponse>>()
         }
 
@@ -143,6 +194,7 @@ class SimpMusicLyricsClient(
             if (language.length != 2) {
                 throw IllegalArgumentException("Language code must be a 2-letter code")
             }
+            ensureNotRateLimited()
             lyricsService.findTranslatedLyrics(videoId, language).bodyOrThrow<TranslatedLyricsResponse>()
         }
 
@@ -180,8 +232,9 @@ class SimpMusicLyricsClient(
                 arrayOf(lyricsBody.plainLyric, lyricsBody.syncedLyrics, lyricsBody.richSyncLyrics).contentHashCode()
             var claimed = false
             stateMutex.withLock {
-                if (tooManyRequest) {
-                    throw IllegalStateException("Too many requests, please wait before trying again.")
+                if (rateLimitCooldown.isCoolingDown()) {
+                    val remainingSec = (rateLimitCooldown.remainingMs() + 999L) / 1_000L
+                    throw SimpMusicLyricsApiException(429, "SimpMusic rate-limited (cooldown ${remainingSec}s remaining)")
                 }
                 val alreadySubmitted = submittedLyricsByVideoId[lyricsBody.videoId]
                 if (alreadySubmitted != null && alreadySubmitted.first == contentHash) {
@@ -225,8 +278,9 @@ class SimpMusicLyricsClient(
             val contentHash = translatedLyricsBody.translatedLyric.hashCode()
             var claimed = false
             stateMutex.withLock {
-                if (tooManyRequest) {
-                    throw IllegalStateException("Too many requests, please wait before trying again.")
+                if (rateLimitCooldown.isCoolingDown()) {
+                    val remainingSec = (rateLimitCooldown.remainingMs() + 999L) / 1_000L
+                    throw SimpMusicLyricsApiException(429, "SimpMusic rate-limited (cooldown ${remainingSec}s remaining)")
                 }
                 val alreadySubmitted = submittedTranslatedByKey[key]
                 if (alreadySubmitted != null && alreadySubmitted.first == contentHash) {
@@ -887,10 +941,12 @@ class SimpMusicLyricsClient(
 
     private suspend inline fun <reified T> HttpResponse.bodyOrThrow(): T {
         if (this.status.value == 429) {
-            stateMutex.withLock { tooManyRequest = true }
-            Logger.e(TAG, "Too many requests: ${this.status.value}")
-        } else {
-            stateMutex.withLock { tooManyRequest = false }
+            val retryAfter = this.headers[HttpHeaders.RetryAfter]
+            val cooldownMs = stateMutex.withLock { rateLimitCooldown.activate(retryAfter) }
+            Logger.w(TAG, "Too many requests: 429 (cooldown=${cooldownMs / 1_000L}s, retryAfter=$retryAfter)")
+            throw SimpMusicLyricsApiException(429, "Too many requests, please try again later (cooldown ${cooldownMs / 1_000L}s)")
+        } else if (this.status.value in 200..299) {
+            stateMutex.withLock { rateLimitCooldown.clear() }
         }
         try {
             val data = body<BaseResponse<T>>()
@@ -898,7 +954,14 @@ class SimpMusicLyricsClient(
                 val error = data.error
                 val message = "Error response: ${error.reason} (code: ${error.code})"
                 // 404 is the normal answer for a song nobody has added lyrics for, not a failure.
-                if (error.code == 404) Logger.d(TAG, message) else Logger.e(TAG, message)
+                if (error.code == 404) {
+                    Logger.d(TAG, message)
+                } else if (error.code == 429) {
+                    val cooldownMs = stateMutex.withLock { rateLimitCooldown.activate(this.headers[HttpHeaders.RetryAfter]) }
+                    Logger.w(TAG, "$message (cooldown=${cooldownMs / 1_000L}s)")
+                } else {
+                    Logger.e(TAG, message)
+                }
                 throw SimpMusicLyricsApiException(error.code, message)
             }
             return data.data ?: throw Exception("Response data is null")
