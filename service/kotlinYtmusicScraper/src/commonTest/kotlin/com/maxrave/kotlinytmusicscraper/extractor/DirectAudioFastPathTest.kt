@@ -262,7 +262,7 @@ class DirectAudioFastPathTest {
     }
 
     @Test
-    fun fastPathStateEnforcesTrustWindowAnd15MinRejectionCooldown() {
+    fun fastPathStateEnforcesTrustWindowAndTwoStrikeCooldown() {
         val state = DirectAudioFastPathState()
         val t0 = 10_000L
 
@@ -274,14 +274,31 @@ class DirectAudioFastPathTest {
         assertFalse(state.isTrusted(t0 + DirectAudioFastPathState.DEFAULT_TRUST_WINDOW_MS))
 
         state.recordServed("HzYrZoALCCA")
-        assertFalse(state.onStreamRejected("OTHER_ID", t0 + 70_000L))
+        val unrelated = state.recordStreamRejected("OTHER_ID", t0 + 70_000L)
+        assertFalse(unrelated.ownedByVisionOs)
+        assertFalse(unrelated.enteredCooldown)
         assertTrue(state.isTrusted(t0 + 70_000L))
 
-        assertTrue(state.onStreamRejected("HzYrZoALCCA", t0 + 80_000L))
-        assertFalse(state.isAvailable(t0 + 80_000L))
+        // 1st VISIONOS-owned rejection revokes trust but keeps VISIONOS available.
+        val firstStrike = state.recordStreamRejected("HzYrZoALCCA", t0 + 80_000L)
+        assertTrue(firstStrike.ownedByVisionOs)
+        assertFalse(firstStrike.enteredCooldown)
+        assertTrue(state.isAvailable(t0 + 80_000L))
         assertFalse(state.isTrusted(t0 + 80_000L))
-        assertFalse(state.isAvailable(t0 + 80_000L + DirectAudioFastPathState.DEFAULT_COOLDOWN_MS - 1L))
-        assertTrue(state.isAvailable(t0 + 80_000L + DirectAudioFastPathState.DEFAULT_COOLDOWN_MS))
+
+        // Repeating the same track does not trigger a 2nd strike.
+        state.recordServed("HzYrZoALCCA")
+        assertFalse(state.onStreamRejected("HzYrZoALCCA", t0 + 85_000L))
+        assertTrue(state.isAvailable(t0 + 85_000L))
+
+        // 2nd distinct track within 5 min enters 3m cooldown.
+        state.recordServed("SECOND_ID")
+        val secondStrike = state.recordStreamRejected("SECOND_ID", t0 + 90_000L)
+        assertTrue(secondStrike.ownedByVisionOs)
+        assertTrue(secondStrike.enteredCooldown)
+        assertFalse(state.isAvailable(t0 + 90_000L))
+        assertFalse(state.isAvailable(t0 + 90_000L + DirectAudioFastPathState.DEFAULT_COOLDOWN_MS - 1L))
+        assertTrue(state.isAvailable(t0 + 90_000L + DirectAudioFastPathState.DEFAULT_COOLDOWN_MS))
 
         state.markFailedOrRejected(t0 + 2_000_000L)
         assertFalse(state.isAvailable(t0 + 2_000_001L))
@@ -699,33 +716,42 @@ class DirectAudioFastPathTest {
         val min = 60_000L
         val state = DirectAudioFastPathState()
         var now = 0L
-        state.markFailedOrRejected(now)
-        assertFalse(state.isAvailable(now + 15 * min - 1))
-        assertTrue(state.isAvailable(now + 15 * min))
-        now += 15 * min
-        state.markFailedOrRejected(now)
+        state.markFailedOrRejected(now) // 1st: 3m
+        assertFalse(state.isAvailable(now + 3 * min - 1))
+        assertTrue(state.isAvailable(now + 3 * min))
+        now += 3 * min
+        state.markFailedOrRejected(now) // 2nd: 10m
+        assertFalse(state.isAvailable(now + 10 * min - 1))
+        assertTrue(state.isAvailable(now + 10 * min))
+        now += 10 * min
+        state.markFailedOrRejected(now) // 3rd: 30m
         assertFalse(state.isAvailable(now + 30 * min - 1))
         assertTrue(state.isAvailable(now + 30 * min))
         now += 30 * min
-        state.markFailedOrRejected(now)
-        assertFalse(state.isAvailable(now + 60 * min - 1))
-        assertTrue(state.isAvailable(now + 60 * min))
-        now += 60 * min
-        state.markFailedOrRejected(now) // capped at 60m
-        assertFalse(state.isAvailable(now + 60 * min - 1))
-        assertTrue(state.isAvailable(now + 60 * min))
+        state.markFailedOrRejected(now) // capped at 30m
+        assertFalse(state.isAvailable(now + 30 * min - 1))
+        assertTrue(state.isAvailable(now + 30 * min))
     }
 
     @Test
-    fun successfulHeadResetsRejectionBackoff() {
+    fun successfulHeadResetsRejectionBackoffAndPendingStrike() {
         val min = 60_000L
         val state = DirectAudioFastPathState()
-        state.markFailedOrRejected(0L)
-        state.markFailedOrRejected(15 * min) // 2nd: 30m
-        val at = 45 * min
+        state.markFailedOrRejected(0L) // 1st: 3m
+        state.markFailedOrRejected(3 * min) // 2nd: 10m
+        val at = 13 * min
         state.markTrusted(at)
         state.markFailedOrRejected(at + 1)
-        assertTrue(state.isAvailable(at + 1 + 15 * min)) // back to 15m
+        assertTrue(state.isAvailable(at + 1 + 3 * min)) // back to 3m
+
+        // Pending 1st strike is cleared by an intervening successful HEAD probe.
+        val after = 20 * min
+        assertFalse(state.recordHeadRejected("track1", after))
+        assertTrue(state.isAvailable(after))
+        assertFalse(state.isTrusted(after))
+        state.markTrusted(after + 10_000L)
+        assertFalse(state.recordHeadRejected("track2", after + 20_000L))
+        assertTrue(state.isAvailable(after + 20_000L))
     }
 
     @Test
@@ -733,21 +759,40 @@ class DirectAudioFastPathTest {
         val min = 60_000L
         val state = DirectAudioFastPathState()
         state.markFailedOrRejected(0L)
-        state.markFailedOrRejected(15 * min)
+        state.markFailedOrRejected(3 * min)
         state.clear() // network switch / sign-in change
         state.markFailedOrRejected(100 * min)
-        assertTrue(state.isAvailable(115 * min))
+        assertTrue(state.isAvailable(103 * min))
     }
 
     @Test
-    fun streamRejectionOfServedTrackBacksOff() {
+    fun streamRejectionOfDistinctTracksBacksOff() {
         val min = 60_000L
         val state = DirectAudioFastPathState()
         state.recordServed("a")
-        assertTrue(state.onStreamRejected("a", 0L))
         state.recordServed("b")
-        assertTrue(state.onStreamRejected("b", 15 * min))
-        assertFalse(state.isAvailable(15 * min + 30 * min - 1))
-        assertTrue(state.isAvailable(15 * min + 30 * min))
+        assertFalse(state.onStreamRejected("a", 0L)) // 1st strike: keep available
+        assertTrue(state.isAvailable(0L))
+        assertTrue(state.onStreamRejected("b", 1 * min)) // 2nd distinct track: 3m cooldown
+        assertFalse(state.isAvailable(1 * min + 3 * min - 1))
+        assertTrue(state.isAvailable(1 * min + 3 * min))
+
+        state.recordServed("c")
+        state.recordServed("d")
+        assertFalse(state.onStreamRejected("c", 5 * min)) // 1st strike of next cycle
+        assertTrue(state.onStreamRejected("d", 6 * min)) // 2nd cycle: 10m cooldown
+        assertFalse(state.isAvailable(6 * min + 10 * min - 1))
+        assertTrue(state.isAvailable(6 * min + 10 * min))
+    }
+
+    @Test
+    fun headRejectionExpiresAfterStrikeWindow() {
+        val min = 60_000L
+        val state = DirectAudioFastPathState()
+        assertFalse(state.recordHeadRejected("track1", 0L))
+        assertTrue(state.isAvailable(0L))
+        // After > 5m strike window, a different track is again only a 1st strike.
+        assertFalse(state.recordHeadRejected("track2", 5 * min + 1))
+        assertTrue(state.isAvailable(5 * min + 1))
     }
 }

@@ -26,18 +26,25 @@ import kotlinx.serialization.json.longOrNull
  *
  * - After a direct URL passes a real HEAD check, subsequent audio resolutions skip the serial
  *   HEAD probe for [trustWindowMs] (default 5 minutes).
- * - On any rejection (`onStreamRejected` for a `VISIONOS`-served video) or failure/HEAD error,
- *   trust is revoked immediately and `VISIONOS` enters a [cooldownMs] (default 15 minutes)
- *   cooldown so the player falls straight back to `BravePipe` at `t = 0 ms`.
- * - Consecutive rejections back the cooldown off progressively (`15m → 30m → 60m`, capped at
- *   [maxCooldownMs]). A successful HEAD probe ([markTrusted]) or [clear] (network switch / sign-in
- *   change) resets the streak.
+ * - On a single rejection (`onStreamRejected` / `recordHeadRejected`), trust is revoked immediately
+ *   so the next track performs a real probe, while keeping `VISIONOS` available.
+ * - On a second rejection on a **distinct** track within [rejectionStrikeWindowMs] (default
+ *   5 minutes) with no intervening [markTrusted], `VISIONOS` enters a [cooldownMs] (default
+ *   3 minutes) cooldown with progressive backoff (`3m → 10m → 30m`, capped at [maxCooldownMs]).
+ *   A successful HEAD probe ([markTrusted]) or [clear] resets the strike and backoff.
  */
+internal data class StreamRejectionOutcome(
+    val ownedByVisionOs: Boolean,
+    val enteredCooldown: Boolean,
+)
+
 internal class DirectAudioFastPathState(
     private val trustWindowMs: Long = DEFAULT_TRUST_WINDOW_MS,
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
+    private val secondCooldownMs: Long = DEFAULT_SECOND_COOLDOWN_MS,
     private val transportCooldownMs: Long = DEFAULT_TRANSPORT_COOLDOWN_MS,
     private val maxCooldownMs: Long = DEFAULT_MAX_COOLDOWN_MS,
+    private val rejectionStrikeWindowMs: Long = DEFAULT_REJECTION_STRIKE_WINDOW_MS,
     private val maxServedTracks: Int = MAX_SERVED_TRACKS,
 ) {
     private data class Snapshot(
@@ -46,6 +53,8 @@ internal class DirectAudioFastPathState(
         val botCheckUntilMs: Long = 0L,
         val consecutiveTransportFailures: Int = 0,
         val consecutiveRejections: Int = 0,
+        val pendingRejectionVideoId: String? = null,
+        val pendingRejectionAtMs: Long = 0L,
         val servedVideoIds: List<String> = emptyList(),
     )
 
@@ -86,6 +95,8 @@ internal class DirectAudioFastPathState(
                     trustedUntilMs = nowMs + trustWindowMs,
                     consecutiveTransportFailures = 0,
                     consecutiveRejections = 0,
+                    pendingRejectionVideoId = null,
+                    pendingRejectionAtMs = 0L,
                 )
             }
         }
@@ -109,6 +120,53 @@ internal class DirectAudioFastPathState(
         }
     }
 
+    private fun applyRejectionStrike(
+        current: Snapshot,
+        videoId: String,
+        nowMs: Long,
+    ): Pair<Snapshot, Boolean> {
+        val windowActive =
+            current.pendingRejectionVideoId != null &&
+                nowMs >= current.pendingRejectionAtMs &&
+                nowMs - current.pendingRejectionAtMs <= rejectionStrikeWindowMs
+        val isSecondDistinctTrack =
+            windowActive &&
+                videoId.isNotBlank() &&
+                current.pendingRejectionVideoId != videoId
+        return if (isSecondDistinctTrack) {
+            val rejections = (current.consecutiveRejections + 1).coerceAtMost(MAX_REJECTION_STREAK)
+            current.copy(
+                trustedUntilMs = 0L,
+                cooldownUntilMs = nowMs + backoffCooldownMs(rejections),
+                consecutiveTransportFailures = 0,
+                consecutiveRejections = rejections,
+                pendingRejectionVideoId = null,
+                pendingRejectionAtMs = 0L,
+            ) to true
+        } else {
+            current.copy(
+                trustedUntilMs = 0L,
+                consecutiveTransportFailures = 0,
+                pendingRejectionVideoId = videoId.ifBlank { current.pendingRejectionVideoId },
+                pendingRejectionAtMs = nowMs,
+            ) to false
+        }
+    }
+
+    /** Records a direct HEAD/probe rejection for [videoId]. Returns true only if global cooldown started. */
+    fun recordHeadRejected(
+        videoId: String,
+        nowMs: Long,
+    ): Boolean {
+        var enteredCooldown = false
+        state.update { current ->
+            val (next, cooled) = applyRejectionStrike(current, videoId, nowMs)
+            enteredCooldown = cooled
+            next
+        }
+        return enteredCooldown
+    }
+
     fun markFailedOrRejected(nowMs: Long) {
         state.update { current ->
             val rejections = (current.consecutiveRejections + 1).coerceAtMost(MAX_REJECTION_STREAK)
@@ -117,18 +175,24 @@ internal class DirectAudioFastPathState(
                 cooldownUntilMs = nowMs + backoffCooldownMs(rejections),
                 consecutiveTransportFailures = 0,
                 consecutiveRejections = rejections,
+                pendingRejectionVideoId = null,
+                pendingRejectionAtMs = 0L,
             )
         }
     }
 
-    /** `cooldownMs`, doubled per consecutive rejection, capped at [maxCooldownMs]. */
+    /** Backoff schedule: `3m → 10m → 30m`, capped at [maxCooldownMs]. */
     internal fun backoffCooldownMs(rejections: Int): Long =
-        (cooldownMs * (1L shl (rejections - 1).coerceIn(0, MAX_REJECTION_STREAK))).coerceAtMost(maxCooldownMs)
+        when {
+            rejections <= 1 -> cooldownMs
+            rejections == 2 -> secondCooldownMs
+            else -> maxCooldownMs
+        }.coerceAtMost(maxCooldownMs)
 
     /**
      * Records a transient transport/network failure (e.g. mobile 4G timeout). Enters a short
      * [transportCooldownMs] cooldown only after [consecutiveThreshold] consecutive failures so
-     * momentary mobile data congestion does not disable `VISIONOS` for 15 minutes.
+     * momentary mobile data congestion does not disable `VISIONOS`.
      */
     fun recordTransportFailure(
         nowMs: Long,
@@ -152,32 +216,33 @@ internal class DirectAudioFastPathState(
     }
 
     /**
-     * Marks [videoId] as rejected if it was served by the direct fast path. Returns true if it
-     * owned the stream and was placed into cooldown.
+     * Marks [videoId] as rejected if it was served by the direct fast path.
+     * - `ownedByVisionOs`: true if `VISIONOS` served [videoId].
+     * - `enteredCooldown`: true only on the 2nd distinct rejected track inside the strike window.
      */
-    fun onStreamRejected(
+    fun recordStreamRejected(
         videoId: String,
         nowMs: Long,
-    ): Boolean {
-        if (videoId.isBlank()) return false
-        var matched = false
+    ): StreamRejectionOutcome {
+        if (videoId.isBlank()) return StreamRejectionOutcome(ownedByVisionOs = false, enteredCooldown = false)
+        var outcome = StreamRejectionOutcome(ownedByVisionOs = false, enteredCooldown = false)
         state.update { current ->
             if (videoId !in current.servedVideoIds) {
                 current
             } else {
-                matched = true
-                val rejections = (current.consecutiveRejections + 1).coerceAtMost(MAX_REJECTION_STREAK)
-                current.copy(
-                    trustedUntilMs = 0L,
-                    cooldownUntilMs = nowMs + backoffCooldownMs(rejections),
-                    consecutiveTransportFailures = 0,
-                    consecutiveRejections = rejections,
-                    servedVideoIds = current.servedVideoIds.filterNot { it == videoId },
-                )
+                val (next, cooled) = applyRejectionStrike(current, videoId, nowMs)
+                outcome = StreamRejectionOutcome(ownedByVisionOs = true, enteredCooldown = cooled)
+                next.copy(servedVideoIds = current.servedVideoIds.filterNot { it == videoId })
             }
         }
-        return matched
+        return outcome
     }
+
+    /** Returns true if [videoId] was owned by `VISIONOS` and triggered global cooldown. */
+    fun onStreamRejected(
+        videoId: String,
+        nowMs: Long,
+    ): Boolean = recordStreamRejected(videoId, nowMs).enteredCooldown
 
     fun clear() {
         state.value = Snapshot()
@@ -185,8 +250,10 @@ internal class DirectAudioFastPathState(
 
     companion object {
         const val DEFAULT_TRUST_WINDOW_MS = 5 * 60 * 1000L
-        const val DEFAULT_COOLDOWN_MS = 15 * 60 * 1000L
-        const val DEFAULT_MAX_COOLDOWN_MS = 60 * 60 * 1000L
+        const val DEFAULT_COOLDOWN_MS = 3 * 60 * 1000L
+        const val DEFAULT_SECOND_COOLDOWN_MS = 10 * 60 * 1000L
+        const val DEFAULT_MAX_COOLDOWN_MS = 30 * 60 * 1000L
+        const val DEFAULT_REJECTION_STRIKE_WINDOW_MS = 5 * 60 * 1000L
         private const val MAX_REJECTION_STREAK = 8
         const val DEFAULT_TRANSPORT_COOLDOWN_MS = 3 * 60 * 1000L
         const val DEFAULT_BOT_CHECK_COOLDOWN_MS = 90 * 1000L

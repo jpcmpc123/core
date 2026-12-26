@@ -100,4 +100,17 @@ class ExtractorTierPolicyTest {
         assertEquals("reason_39", ExtractRefusal.consume("ref_39"))
         assertNull(ExtractRefusal.peek("ref_39"))
     }
+
+    @Test
+    fun head403ShortCircuitsAndSkipsTierPunishmentForPerTrackRejections() {
+        // Prior stream rejection (e.g. VISIONOS already rejected this track): 1st Brave 403 short-circuits
+        assertTrue(ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected = true, head403Count = 1))
+        assertFalse(ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(priorStreamRejected = true, head403Count = 1))
+
+        // First-time track: 1st 403 tries fallback and may flag an isolated tier; 2nd 403 short-circuits without breaking PipePipe/Faraday
+        assertFalse(ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected = false, head403Count = 1))
+        assertTrue(ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(priorStreamRejected = false, head403Count = 1))
+        assertTrue(ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected = false, head403Count = 2))
+        assertFalse(ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(priorStreamRejected = false, head403Count = 2))
+    }
 }

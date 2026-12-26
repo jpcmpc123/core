@@ -128,6 +128,14 @@ actual class Extractor {
         extractionId: Long,
         requireVideo: Boolean,
         isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> = newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected = false, isCancelled = isCancelled)
+
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> {
         ExtractRefusal.consume(videoId)
         var audioOnlyResult: List<Pair<Int, String>>? = null

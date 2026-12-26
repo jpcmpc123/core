@@ -148,5 +148,23 @@ internal class ExtractorTierPolicy(
             !isTypedContentUnavailable &&
                 !DirectAudioFastPathState.isTransientNetworkError(error) &&
                 !DirectAudioFastPathState.isPerTrackContentError(error)
+
+        /**
+         * Returns true when extractor fallback tiers should abort early after HTTP 403 HEAD
+         * rejections and hand control back to direct InnerTube fallback (`IOS_PRODUCER`, etc.).
+         */
+        fun shouldShortCircuitHead403(
+            priorStreamRejected: Boolean,
+            head403Count: Int,
+        ): Boolean = (priorStreamRejected && head403Count >= 1) || head403Count >= 2
+
+        /**
+         * Returns true only when an HTTP 403 HEAD rejection looks isolated to one extractor tier
+         * rather than a per-track restriction already seen by `VISIONOS` or another extractor tier.
+         */
+        fun shouldMarkTierBrokenAfterHead403(
+            priorStreamRejected: Boolean,
+            head403Count: Int,
+        ): Boolean = !priorStreamRejected && head403Count <= 1
     }
 }

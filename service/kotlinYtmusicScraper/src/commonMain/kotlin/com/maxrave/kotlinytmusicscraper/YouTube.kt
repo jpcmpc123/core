@@ -2252,12 +2252,23 @@ class YouTube {
                         "head=ok"
                     }
                     is StreamProbeResult.Rejected -> {
-                        Logger.w(
-                            TAG,
-                            "VISIONOS direct URL rejected (HTTP ${probe.httpCode}) for $videoId; cooling down (backoff 15m→30m→60m)",
-                        )
-                        invalidateVisionOsVisitorData()
-                        directAudioFastPath.markFailedOrRejected(Clock.System.now().toEpochMilliseconds())
+                        val enteredCooldown =
+                            directAudioFastPath.recordHeadRejected(
+                                videoId = videoId,
+                                nowMs = Clock.System.now().toEpochMilliseconds(),
+                            )
+                        if (enteredCooldown) {
+                            invalidateVisionOsVisitorData()
+                            Logger.w(
+                                TAG,
+                                "VISIONOS direct URL rejected (HTTP ${probe.httpCode}) for $videoId (2nd distinct track); cooling down (backoff 3m→10m→30m)",
+                            )
+                        } else {
+                            Logger.w(
+                                TAG,
+                                "VISIONOS direct URL rejected (HTTP ${probe.httpCode}) for $videoId; revoking trust and keeping VISIONOS available for next track",
+                            )
+                        }
                         return DirectAudioOutcome.Failure(
                             "head_http_${probe.httpCode}",
                             Clock.System.now().toEpochMilliseconds() - startMs,
@@ -2297,6 +2308,7 @@ class YouTube {
         timeoutMs: Long = EXTRACTOR_OVERALL_TIMEOUT_MS,
     ): List<Pair<Int, String>> {
         val cancelFlag = ExtractionCancelFlag()
+        val priorStreamRejected = videoId in directTempRejectedIds.value
         val deferred =
             extractorScope.async {
                 ytMusic.getNewPipePlayer(
@@ -2304,6 +2316,7 @@ class YouTube {
                     extractionId = extractionId,
                     isCancelled = { cancelFlag.cancelled },
                     requireVideo = requireVideo,
+                    priorStreamRejected = priorStreamRejected,
                 )
             }
         return try {
@@ -4053,9 +4066,15 @@ class YouTube {
             (directTempRejectedIds.value + videoId).let { set ->
                 if (set.size > 32) set.drop(set.size - 32).toSet() else set
             }
-        if (directAudioFastPath.onStreamRejected(videoId, Clock.System.now().toEpochMilliseconds())) {
-            invalidateVisionOsVisitorData()
-            Logger.w(TAG, "VISIONOS stream rejected for $videoId; revoking trust and cooling down (backoff 15m→30m→60m)")
+        val rejection = directAudioFastPath.recordStreamRejected(videoId, Clock.System.now().toEpochMilliseconds())
+        if (rejection.ownedByVisionOs) {
+            if (rejection.enteredCooldown) {
+                invalidateVisionOsVisitorData()
+                Logger.w(TAG, "VISIONOS stream rejected for $videoId (2nd distinct track); revoking trust and cooling down (backoff 3m→10m→30m)")
+            } else {
+                Logger.w(TAG, "VISIONOS stream rejected for $videoId; revoking trust and keeping VISIONOS available for next track")
+            }
+            return
         }
         ytMusic.onStreamRejected(videoId)
     }

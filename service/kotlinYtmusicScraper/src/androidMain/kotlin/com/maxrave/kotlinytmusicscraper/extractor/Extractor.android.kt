@@ -26,6 +26,7 @@ import okio.Path.Companion.toPath
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import org.schabi.newpipe.extractor.NewPipe as BraveNewPipe
@@ -268,6 +269,14 @@ actual class Extractor {
         extractionId: Long,
         requireVideo: Boolean,
         isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> = newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected = false, isCancelled = isCancelled)
+
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> =
         ExtractorCallRegistry.runWithToken(extractionId, isCancelled) {
             ExtractRefusal.consume(videoId)
@@ -282,6 +291,8 @@ actual class Extractor {
             val offlineDetected = AtomicBoolean(!com.maxrave.common.NetworkCoordinator.isOnline)
             val definitiveContentRefusal = AtomicReference<String?>(null)
             val tierSawNonContentFailure = AtomicBoolean(false)
+            val headHttp403Count = AtomicInteger(0)
+            val shortCircuitedBy403 = AtomicBoolean(false)
             var winner: TierExtract? = null
 
             try {
@@ -311,6 +322,9 @@ actual class Extractor {
                         definitiveContentRefusal = definitiveContentRefusal,
                         nonContentFailure = tierSawNonContentFailure,
                         offlineDetected = offlineDetected,
+                        priorStreamRejected = priorStreamRejected,
+                        headHttp403Count = headHttp403Count,
+                        shortCircuitedBy403 = shortCircuitedBy403,
                     )?.let {
                         winner = it
                         ExtractSource.record(videoId, it.sourceLabel)
@@ -320,7 +334,7 @@ actual class Extractor {
                     val pipeToken = ExtractorCallRegistry.newChildToken()
                     val braveToken = ExtractorCallRegistry.newChildToken()
                     val raceWon = AtomicBoolean(false)
-                    val isPipeCancelled = { raceWon.get() || offlineDetected.get() || isCancelled() }
+                    val isPipeCancelled = { raceWon.get() || offlineDetected.get() || shortCircuitedBy403.get() || isCancelled() }
                     val isBraveCancelled = { raceWon.get() || offlineDetected.get() || isCancelled() }
                     val onOfflineAbort: () -> Unit = {
                         if (offlineDetected.compareAndSet(false, true)) {
@@ -341,7 +355,9 @@ actual class Extractor {
                                     scope = backgroundScope,
                                     hedgeDelayMs = HEDGE_PIPE_FALLBACK_MS,
                                     isCancelled = { offlineDetected.get() || isCancelled() },
-                                    shouldAbortFallback = { definitiveContentRefusal.get() != null },
+                                    shouldAbortFallback = {
+                                        definitiveContentRefusal.get() != null || shortCircuitedBy403.get()
+                                    },
                                     runPrimary = {
                                         ExtractorCallRegistry.runWithToken(braveToken, isBraveCancelled) {
                                             braveStreams(
@@ -354,6 +370,9 @@ actual class Extractor {
                                                 offlineDetected = offlineDetected,
                                                 onOffline = onOfflineAbort,
                                                 onDefinitiveRefusal = onDefinitiveRefusalAbort,
+                                                priorStreamRejected = priorStreamRejected,
+                                                headHttp403Count = headHttp403Count,
+                                                shortCircuitedBy403 = shortCircuitedBy403,
                                             )
                                         }
                                     },
@@ -373,6 +392,9 @@ actual class Extractor {
                                                         onOffline = onOfflineAbort,
                                                         definitiveContentRefusal = definitiveContentRefusal,
                                                         nonContentFailure = tierSawNonContentFailure,
+                                                        priorStreamRejected = priorStreamRejected,
+                                                        headHttp403Count = headHttp403Count,
+                                                        shortCircuitedBy403 = shortCircuitedBy403,
                                                     )
                                             }
                                             if (fallbackExtract == null &&
@@ -392,6 +414,9 @@ actual class Extractor {
                                                         onOffline = onOfflineAbort,
                                                         definitiveContentRefusal = definitiveContentRefusal,
                                                         nonContentFailure = tierSawNonContentFailure,
+                                                        priorStreamRejected = priorStreamRejected,
+                                                        headHttp403Count = headHttp403Count,
+                                                        shortCircuitedBy403 = shortCircuitedBy403,
                                                     )
                                             }
                                             fallbackExtract
@@ -420,8 +445,9 @@ actual class Extractor {
                 }
 
                 // Do not hammer tiers in cooldown on every track: allow at most one spaced probe
-                // per cooldown tier (>= 60s), and never after a per-track content refusal.
+                // per cooldown tier (>= 60s), and never after a per-track content refusal or 403 short-circuit.
                 if (!bravePerTrackContentRefusal.get() &&
+                    !shortCircuitedBy403.get() &&
                     definitiveContentRefusal.get() == null &&
                     !offlineDetected.get()
                 ) {
@@ -432,11 +458,14 @@ actual class Extractor {
                             useLocalDecoder = false,
                             requireVideo = requireVideo,
                             attempts = attempts,
-                            isCancelled = { offlineDetected.get() || isCancelled() },
+                            isCancelled = { offlineDetected.get() || shortCircuitedBy403.get() || isCancelled() },
                             onAudioOnlyResult = collectAudioOnly,
                             onOffline = { offlineDetected.set(true) },
                             definitiveContentRefusal = definitiveContentRefusal,
                             nonContentFailure = tierSawNonContentFailure,
+                            priorStreamRejected = priorStreamRejected,
+                            headHttp403Count = headHttp403Count,
+                            shortCircuitedBy403 = shortCircuitedBy403,
                         )?.let {
                             remoteTierBrokenUntilMs = 0L
                             remoteConsecutiveFailures = 0
@@ -445,18 +474,21 @@ actual class Extractor {
                             return@runWithToken it.streams
                         }
                     }
-                    if (localSkipped && !offlineDetected.get() && !isCancelled() && tierPolicy.canProbeSkippedTier(LOCAL_TIER)) {
+                    if (localSkipped && !shortCircuitedBy403.get() && !offlineDetected.get() && !isCancelled() && tierPolicy.canProbeSkippedTier(LOCAL_TIER)) {
                         pipePipeStreams(
                             videoId = videoId,
                             tier = LOCAL_TIER,
                             useLocalDecoder = true,
                             requireVideo = requireVideo,
                             attempts = attempts,
-                            isCancelled = { offlineDetected.get() || isCancelled() },
+                            isCancelled = { offlineDetected.get() || shortCircuitedBy403.get() || isCancelled() },
                             onAudioOnlyResult = collectAudioOnly,
                             onOffline = { offlineDetected.set(true) },
                             definitiveContentRefusal = definitiveContentRefusal,
                             nonContentFailure = tierSawNonContentFailure,
+                            priorStreamRejected = priorStreamRejected,
+                            headHttp403Count = headHttp403Count,
+                            shortCircuitedBy403 = shortCircuitedBy403,
                         )?.let {
                             localTierBrokenUntilMs = 0L
                             localConsecutiveFailures = 0
@@ -594,6 +626,9 @@ actual class Extractor {
         onOffline: () -> Unit = {},
         definitiveContentRefusal: AtomicReference<String?>? = null,
         nonContentFailure: AtomicBoolean? = null,
+        priorStreamRejected: Boolean = false,
+        headHttp403Count: AtomicInteger? = null,
+        shortCircuitedBy403: AtomicBoolean? = null,
     ): TierExtract? {
         val startedAtMs = SystemClock.elapsedRealtime()
         try {
@@ -663,18 +698,34 @@ actual class Extractor {
                     is StreamProbeResult.Rejected -> {
                         tierPolicy.onHeadFailed(tier)
                         nonContentFailure?.set(true)
+                        val count403 =
+                            if (probeResult.httpCode == 403) {
+                                headHttp403Count?.incrementAndGet() ?: 1
+                            } else {
+                                0
+                            }
+                        if (probeResult.httpCode == 403 &&
+                            ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected, count403)
+                        ) {
+                            shortCircuitedBy403?.set(true)
+                        }
                         recordAttempt(videoId, attempts, "$tier:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms", isCancelled)
                         Logger.d(
                             TAG,
                             "PipePipe[$tier] ${if (complete) "stream" else "audio-only"} URL rejected (HTTP ${probeResult.httpCode}) for $videoId",
                         )
-                        // A rejected URL is the one symptom of a stale player table / dead client:
-                        // invalidate local decoder or put that tier into temporary skip cooldown.
-                        if (tier == LOCAL_TIER) {
-                            markLocalTierBroken()
-                            faradayDecoder.invalidateAsync()
-                        } else if (tier == REMOTE_TIER) {
-                            markRemoteTierBroken()
+                        // A rejected URL is the one symptom of a stale player table / dead client,
+                        // UNLESS another tier or VISIONOS already got HTTP 403 on this same track.
+                        val shouldBreak =
+                            probeResult.httpCode != 403 ||
+                                ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(priorStreamRejected, count403)
+                        if (shouldBreak) {
+                            if (tier == LOCAL_TIER) {
+                                markLocalTierBroken()
+                                faradayDecoder.invalidateAsync()
+                            } else if (tier == REMOTE_TIER) {
+                                markRemoteTierBroken()
+                            }
                         }
                         return null
                     }
@@ -757,6 +808,9 @@ actual class Extractor {
         offlineDetected: AtomicBoolean? = null,
         onOffline: () -> Unit = {},
         onDefinitiveRefusal: () -> Unit = {},
+        priorStreamRejected: Boolean = false,
+        headHttp403Count: AtomicInteger? = null,
+        shortCircuitedBy403: AtomicBoolean? = null,
     ): TierExtract? {
         if (isCancelled()) return null
         val startedAtMs = SystemClock.elapsedRealtime()
@@ -801,6 +855,13 @@ actual class Extractor {
                     is StreamProbeResult.Rejected -> {
                         tierPolicy.onHeadFailed(BRAVE_TIER)
                         nonContentFailure?.set(true)
+                        if (probeResult.httpCode == 403) {
+                            val count403 = headHttp403Count?.incrementAndGet() ?: 1
+                            if (ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected, count403)) {
+                                shortCircuitedBy403?.set(true)
+                                onDefinitiveRefusal()
+                            }
+                        }
                         recordAttempt(videoId, attempts, "$BRAVE_TIER:headHttp${probeResult.httpCode}=${headMs}ms/${extractMs}ms", isCancelled)
                         Logger.d(TAG, "BravePipe stream URL rejected (HTTP ${probeResult.httpCode}) for $videoId")
                         return@runCatching null
