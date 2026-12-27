@@ -56,8 +56,12 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.lastOrNull
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
+
+private const val PLAYLIST_EXTRAS_CACHE_TTL_MS = 5 * 60 * 1000L
+private const val PLAYLIST_EXTRAS_CACHE_MAX_SIZE = 24
 
 internal class PlaylistRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
@@ -949,6 +953,21 @@ internal class PlaylistRepositoryImpl(
                 }
         }.flowOn(Dispatchers.IO)
 
+    private data class CachedPlaylistExtras(
+        val extras: PlaylistExtras,
+        val expiresAtMs: Long,
+    )
+
+    private val playlistExtrasCache = LinkedHashMap<String, CachedPlaylistExtras>()
+    private val playlistExtrasCacheMutex = kotlinx.coroutines.sync.Mutex()
+
+    private fun playlistExtrasCacheKey(bareId: String): String {
+        val locale = youTube.locale
+        val sessionHash = youTube.cookie?.hashCode() ?: 0
+        return "$bareId|${locale.hl}|${locale.gl}|$sessionHash"
+    }
+
+    @OptIn(kotlin.time.ExperimentalTime::class)
     override fun getPlaylistExtras(
         playlistId: String,
         initialContinuation: String?,
@@ -956,6 +975,10 @@ internal class PlaylistRepositoryImpl(
     ): Flow<Resource<PlaylistExtras>> =
         flow {
             val bareId = playlistId.removePrefix("VL")
+            if (bareId == "LM") {
+                emit(Resource.Success(PlaylistExtras(null, emptyList(), emptyList())))
+                return@flow
+            }
             val hasInitialSuggestions =
                 initialExtras != null &&
                     (!initialExtras.reloadParams.isNullOrEmpty() || initialExtras.suggestions.isNotEmpty())
@@ -974,6 +997,21 @@ internal class PlaylistRepositoryImpl(
                     "id=$bareId inlineOnly=true suggestions=${initialExtras.suggestions.size} related=${initialExtras.relatedPlaylists.size}",
                 )
                 emit(Resource.Success(initialExtras))
+                return@flow
+            }
+
+            val cacheKey = playlistExtrasCacheKey(bareId)
+            val nowMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
+            val cachedExtras =
+                playlistExtrasCacheMutex.withLock {
+                    playlistExtrasCache[cacheKey]?.takeIf { nowMs < it.expiresAtMs }?.extras
+                }
+            if (cachedExtras != null) {
+                Logger.d(
+                    "PlaylistExtras",
+                    "id=$bareId cacheHit=true suggestions=${cachedExtras.suggestions.size} related=${cachedExtras.relatedPlaylists.size}",
+                )
+                emit(Resource.Success(cachedExtras))
                 return@flow
             }
 
@@ -1002,19 +1040,26 @@ internal class PlaylistRepositoryImpl(
                                 if (seen.add(item.browseId)) add(item)
                             }
                         }
+                    val merged =
+                        PlaylistExtras(
+                            reloadParams = mergedReload,
+                            suggestions = mergedSuggestions,
+                            relatedPlaylists = mergedRelated,
+                        )
+                    val expiresAtMs = kotlin.time.Clock.System.now().toEpochMilliseconds() + PLAYLIST_EXTRAS_CACHE_TTL_MS
+                    playlistExtrasCacheMutex.withLock {
+                        playlistExtrasCache.remove(cacheKey)
+                        playlistExtrasCache[cacheKey] = CachedPlaylistExtras(merged, expiresAtMs)
+                        while (playlistExtrasCache.size > PLAYLIST_EXTRAS_CACHE_MAX_SIZE) {
+                            val eldest = playlistExtrasCache.keys.firstOrNull() ?: break
+                            playlistExtrasCache.remove(eldest)
+                        }
+                    }
                     Logger.i(
                         "PlaylistExtras",
                         "id=$bareId reusedCont=${!initialContinuation.isNullOrBlank()} suggestions=${mergedSuggestions.size} related=${mergedRelated.size}",
                     )
-                    emit(
-                        Resource.Success(
-                            PlaylistExtras(
-                                reloadParams = mergedReload,
-                                suggestions = mergedSuggestions,
-                                relatedPlaylists = mergedRelated,
-                            ),
-                        ),
-                    )
+                    emit(Resource.Success(merged))
                 }.onFailure { exception ->
                     if (exception is CancellationException) throw exception
                     if (initialExtras != null) {
@@ -1044,6 +1089,7 @@ internal class PlaylistRepositoryImpl(
 
     override fun reloadPlaylistSuggestions(reloadParams: String): Flow<Resource<Pair<String?, List<Track>>>> =
         flow {
+            playlistExtrasCacheMutex.withLock { playlistExtrasCache.clear() }
             runCatching {
                 youTube
                     .customQuery(browseId = "", continuation = reloadParams, setLogin = true)

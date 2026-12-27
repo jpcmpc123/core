@@ -469,22 +469,32 @@ private fun provideResolvingDataSourceFactory(
                             }
                         }
                     } else {
+                        val firstStartedAtMs = System.currentTimeMillis()
                         val firstUrl = attemptStreamResolve(PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS)
                         if (firstUrl != null || LiveStreamRegistry.isLive(videoId)) {
                             firstUrl
                         } else {
+                            val nowAfterFirstMs = System.currentTimeMillis()
                             val refusal = streamRepository.consumeLastUnrecoverableError(videoId)
                             if (refusal != null) {
                                 unrecoverableRefusal = refusal
                                 null
-                            } else if (streamRepository.consumeLastOfflineError(videoId) || !NetworkCoordinator.isOnline) {
+                            } else if (streamRepository.consumeLastOfflineError(videoId) ||
+                                !NetworkCoordinator.isOnline ||
+                                NetworkCoordinator.isRecentOfflineOrDnsError(nowAfterFirstMs) ||
+                                (
+                                    nowAfterFirstMs - firstStartedAtMs >= PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS - 250L &&
+                                        NetworkCoordinator.isRecentTransportFailure(nowAfterFirstMs)
+                                )
+                            ) {
+                                NetworkCoordinator.evictAllPools()
                                 offlineDetected = true
                                 null
                             } else {
                                 Logger.w("Stream", "Primary stream resolve failed for $mediaId; evicting pools for second chance")
                                 NetworkCoordinator.evictAllPools()
                                 delay(350L)
-                                if (NetworkCoordinator.isOnline) {
+                                if (NetworkCoordinator.isOnline && !NetworkCoordinator.isRecentOfflineOrDnsError(System.currentTimeMillis())) {
                                     attemptStreamResolve(SECONDARY_RESOLVE_ATTEMPT_TIMEOUT_MS).also { url ->
                                         if (url == null && (streamRepository.consumeLastOfflineError(videoId) || !NetworkCoordinator.isOnline)) {
                                             offlineDetected = true
@@ -828,7 +838,8 @@ private fun provideHttpDataSourceFactory(
             }.build()
     return DefaultDataSource.Factory(
         context,
-        OkHttpDataSource.Factory(client),
+        OkHttpDataSource.Factory(client)
+            .setUserAgent(com.maxrave.kotlinytmusicscraper.models.YouTubeClient.USER_AGENT_WEB),
     )
 }
 

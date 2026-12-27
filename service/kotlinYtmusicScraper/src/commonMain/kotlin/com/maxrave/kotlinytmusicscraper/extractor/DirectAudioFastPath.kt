@@ -81,9 +81,16 @@ internal class DirectAudioFastPathState(
         }
     }
 
+    private fun Snapshot.hasActivePendingRejection(nowMs: Long): Boolean =
+        pendingRejectionVideoId != null &&
+            nowMs >= pendingRejectionAtMs &&
+            nowMs - pendingRejectionAtMs <= rejectionStrikeWindowMs
+
     fun isTrusted(nowMs: Long): Boolean {
         val current = state.value
-        return nowMs >= current.cooldownUntilMs && nowMs < current.trustedUntilMs
+        return nowMs >= current.cooldownUntilMs &&
+            nowMs < current.trustedUntilMs &&
+            !current.hasActivePendingRejection(nowMs)
     }
 
     fun markTrusted(nowMs: Long) {
@@ -91,15 +98,51 @@ internal class DirectAudioFastPathState(
             if (nowMs < current.cooldownUntilMs) {
                 current
             } else {
+                // Keep any active pending rejection strike intact until the active player
+                // confirms real playback via [confirmPlayback]; a HEAD probe alone must never
+                // erase the 1st strike or re-enable head=skip while a strike is pending.
+                val hasPending = current.hasActivePendingRejection(nowMs)
                 current.copy(
-                    trustedUntilMs = nowMs + trustWindowMs,
+                    trustedUntilMs = if (hasPending) 0L else nowMs + trustWindowMs,
+                    consecutiveTransportFailures = 0,
+                )
+            }
+        }
+    }
+
+    /**
+     * Confirms real playback on the active main player for [videoId].
+     * Clears pending rejection strikes and backoff ONLY when [videoId] was actually served by
+     * `VISIONOS` (never for cached/local or `BravePipe` tracks). Returns true if owned by `VISIONOS`.
+     */
+    fun confirmPlayback(
+        videoId: String,
+        nowMs: Long,
+    ): Boolean {
+        if (videoId.isBlank()) return false
+        var ownedByVisionOs = false
+        state.update { current ->
+            if (videoId !in current.servedVideoIds) {
+                current
+            } else {
+                ownedByVisionOs = true
+                val nextTrustedUntil =
+                    if (nowMs < current.cooldownUntilMs) {
+                        current.trustedUntilMs
+                    } else {
+                        maxOf(current.trustedUntilMs, nowMs + trustWindowMs)
+                    }
+                current.copy(
+                    trustedUntilMs = nextTrustedUntil,
                     consecutiveTransportFailures = 0,
                     consecutiveRejections = 0,
                     pendingRejectionVideoId = null,
                     pendingRejectionAtMs = 0L,
+                    servedVideoIds = current.servedVideoIds.filterNot { it == videoId },
                 )
             }
         }
+        return ownedByVisionOs
     }
 
     fun recordServed(videoId: String) {
@@ -589,6 +632,120 @@ internal class DirectAudioFastPathState(
             }
             return false
         }
+    }
+}
+
+/**
+ * Tracks direct fallback clients (such as `WEB_CREATOR`) that served a track, preventing retry
+ * loops on the same track after a playback 403 and applying a short global cooldown to
+ * `WEB_CREATOR` without ever throttling `TVHTML5` / `TVHTML5_DOWNGRADED` (COPPA/Uploads).
+ */
+internal class DirectFallbackClientHealth(
+    private val webCreatorCooldownMs: Long = DEFAULT_WEB_CREATOR_COOLDOWN_MS,
+    private val maxTrackedIds: Int = MAX_TRACKED_IDS,
+) {
+    private data class Snapshot(
+        val servedClients: Map<String, String> = emptyMap(),
+        val rejectedTrackClients: Map<String, Set<String>> = emptyMap(),
+        val clientCooldownUntilMs: Map<String, Long> = emptyMap(),
+    )
+
+    private val state = MutableStateFlow(Snapshot())
+
+    fun recordServed(
+        videoId: String,
+        clientName: String,
+    ) {
+        if (videoId.isBlank() || clientName.isBlank()) return
+        state.update { current ->
+            val updated = LinkedHashMap(current.servedClients)
+            updated.remove(videoId)
+            updated[videoId] = clientName
+            while (updated.size > maxTrackedIds) {
+                val eldest = updated.keys.firstOrNull() ?: break
+                updated.remove(eldest)
+            }
+            current.copy(servedClients = updated)
+        }
+    }
+
+    /**
+     * Records a playback rejection for [videoId]. Returns the direct fallback client name if
+     * [videoId] was served by one (so callers do not misattribute the failure to `BravePipe`).
+     */
+    fun recordRejected(
+        videoId: String,
+        nowMs: Long,
+    ): String? {
+        if (videoId.isBlank()) return null
+        var rejectedClient: String? = null
+        state.update { current ->
+            val clientName = current.servedClients[videoId] ?: return@update current
+            rejectedClient = clientName
+            val nextServed = current.servedClients - videoId
+            val nextRejectedTracks = LinkedHashMap(current.rejectedTrackClients)
+            val prevSet = nextRejectedTracks.remove(videoId).orEmpty()
+            nextRejectedTracks[videoId] = prevSet + clientName
+            while (nextRejectedTracks.size > maxTrackedIds) {
+                val eldest = nextRejectedTracks.keys.firstOrNull() ?: break
+                nextRejectedTracks.remove(eldest)
+            }
+            val nextCooldowns =
+                if (clientName == WEB_CREATOR_CLIENT_NAME) {
+                    current.clientCooldownUntilMs + (clientName to maxOf(current.clientCooldownUntilMs[clientName] ?: 0L, nowMs + webCreatorCooldownMs))
+                } else {
+                    current.clientCooldownUntilMs
+                }
+            current.copy(
+                servedClients = nextServed,
+                rejectedTrackClients = nextRejectedTracks,
+                clientCooldownUntilMs = nextCooldowns,
+            )
+        }
+        return rejectedClient
+    }
+
+    fun isClientBlocked(
+        clientName: String,
+        videoId: String,
+        nowMs: Long,
+    ): Boolean {
+        val current = state.value
+        if (videoId.isNotBlank() && current.rejectedTrackClients[videoId]?.contains(clientName) == true) {
+            return true
+        }
+        if (clientName == WEB_CREATOR_CLIENT_NAME) {
+            val until = current.clientCooldownUntilMs[clientName] ?: 0L
+            if (nowMs < until) return true
+        }
+        return false
+    }
+
+    fun confirmPlayback(videoId: String): Boolean {
+        if (videoId.isBlank()) return false
+        var owned = false
+        state.update { current ->
+            if (videoId !in current.servedClients && videoId !in current.rejectedTrackClients) {
+                current
+            } else {
+                owned = videoId in current.servedClients
+                current.copy(
+                    servedClients = current.servedClients - videoId,
+                    rejectedTrackClients = current.rejectedTrackClients - videoId,
+                )
+            }
+        }
+        return owned
+    }
+
+    fun clear() {
+        state.value = Snapshot()
+    }
+
+    companion object {
+        const val WEB_CREATOR_CLIENT_NAME = "WEB_CREATOR"
+        const val DEFAULT_WEB_CREATOR_COOLDOWN_MS = 90_000L
+        private const val MAX_TRACKED_IDS = 32
     }
 }
 

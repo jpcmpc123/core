@@ -73,6 +73,18 @@ actual class Extractor {
     private val faradayDecoder = FaradayJsDecoder()
     private val pipePipeLock = Any()
 
+    @Volatile
+    private var braveBotCooldownUntilMs: Long = 0L
+
+    private fun markBraveBotCheck() {
+        braveBotCooldownUntilMs =
+            maxOf(braveBotCooldownUntilMs, System.currentTimeMillis() + DirectAudioFastPathState.DEFAULT_BOT_CHECK_COOLDOWN_MS)
+        StreamHealthRegistry.markBotCheck()
+    }
+
+    private fun braveBotSkipped(): Boolean =
+        System.currentTimeMillis() < braveBotCooldownUntilMs || StreamHealthRegistry.isBotCheckActive()
+
     actual fun init() {
         NewPipe.init(newPipeDownloader)
         BraveNewPipe.init(braveNewPipeDownloader)
@@ -89,7 +101,9 @@ actual class Extractor {
 
     actual fun onStreamRejected(videoId: String) {}
 
-    actual fun clearHeadTrust() {}
+    actual fun clearHeadTrust() {
+        braveBotCooldownUntilMs = 0L
+    }
 
     actual fun isStreamUrlReachable(url: String): Boolean = com.maxrave.kotlinytmusicscraper.extractor.isStreamUrlReachable(url)
 
@@ -319,8 +333,12 @@ actual class Extractor {
         offlineDetected: AtomicBoolean = AtomicBoolean(false),
         definitiveContentRefusal: AtomicReference<String?>? = null,
         nonContentFailure: AtomicBoolean? = null,
-    ): List<Pair<Int, String>> =
-        runCatching {
+    ): List<Pair<Int, String>> {
+        if (braveBotSkipped()) {
+            Logger.d(TAG, "BravePipe skipped for $videoId (active bot-check cooldown)")
+            return emptyList()
+        }
+        return runCatching {
             val streamInfo =
                 BraveStreamInfo.getInfo(BraveServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
             val streamsList = streamInfo.audioStreams + streamInfo.videoStreams + streamInfo.videoOnlyStreams
@@ -336,7 +354,18 @@ actual class Extractor {
             temp.toList()
         }.onFailure {
             if (!NetworkCoordinator.isOnline || DirectAudioFastPathState.isOfflineNetworkError(it)) {
+                if (DirectAudioFastPathState.isOfflineNetworkError(it)) {
+                    NetworkCoordinator.recordOfflineOrDnsError(
+                        nowMs = System.currentTimeMillis(),
+                        error = it,
+                        knownOfficialYouTubeHost = true,
+                    )
+                }
                 offlineDetected.set(true)
+            } else if (DirectAudioFastPathState.isBotCheck("LOGIN_REQUIRED", it.message)) {
+                markBraveBotCheck()
+                nonContentFailure?.set(true)
+                Logger.w(TAG, "BravePipe hit YouTube bot check for $videoId; cooling down for 90s: ${it.message}")
             } else {
                 val refusal = it.isBraveDefinitiveUnavailable()
                 if (refusal != null) {
@@ -352,6 +381,7 @@ actual class Extractor {
             }
             Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
         }.getOrElse { emptyList() }
+    }
 
     actual fun mergeAudioVideoDownload(filePath: String): DownloadProgress = DownloadProgress.failed("Not supported on JVM")
 

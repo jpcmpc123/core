@@ -1105,13 +1105,7 @@ internal class StreamRepositoryImpl(
                             resolvedUrl =
                                 format?.url?.let { url ->
                                     val cpnSuffix = if (data.first != null && !url.contains("cpn=")) "&cpn=${data.first}" else ""
-                                    val rangeSuffix =
-                                        if (!youTube.isManifestUrl(url) && !url.contains("range=")) {
-                                            format.contentLength?.takeIf { it > 0L }?.let { "&range=0-$it" }.orEmpty()
-                                        } else {
-                                            ""
-                                        }
-                                    url + cpnSuffix + rangeSuffix
+                                    url + cpnSuffix
                                 }
                         }
                     }.onFailure {
@@ -1445,12 +1439,53 @@ internal class StreamRepositoryImpl(
         return wasOffline
     }
 
+    override suspend fun invalidateFormatIfUrlMatches(
+        videoId: String,
+        failedUrl: String?,
+    ) {
+        if (failedUrl.isNullOrBlank()) {
+            invalidateFormat(videoId)
+            return
+        }
+        withContext(Dispatchers.IO) {
+            formatStateMutex.withLock {
+                val format =
+                    formatCache.value[videoId]?.second
+                        ?: localDataSource.getNewFormat(videoId)
+                        ?: return@withLock
+                val storedMatches = format.audioUrl == failedUrl || format.videoUrl == failedUrl
+                if (!storedMatches) {
+                    Logger.d("Stream", "Skipping format invalidation for $videoId (stored URL already replaced)")
+                    return@withLock
+                }
+                Logger.d("Stream", "Invalidating matching cached format for $videoId")
+                val expired = format.copy(expiredTime = now().plusSeconds(-1))
+                val (seq, _) = recordFormatInMemory(expired)
+                formatDbMutex.withLock {
+                    if (formatCache.value[videoId]?.first == seq) {
+                        localDataSource.updateNewFormat(expired)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onStreamRejected(videoId: String) {
         val cleanId = videoId.removePrefix(MERGING_DATA_TYPE.VIDEO)
         youTube.onStreamRejected(cleanId)
         omvAudioTargetResolver.mappedAtvOf(cleanId)?.let { mappedAtvId ->
             if (mappedAtvId != cleanId) {
                 youTube.onStreamRejected(mappedAtvId)
+            }
+        }
+    }
+
+    override fun onStreamPlaybackConfirmed(videoId: String) {
+        val cleanId = videoId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        youTube.onStreamPlaybackConfirmed(cleanId)
+        omvAudioTargetResolver.mappedAtvOf(cleanId)?.let { mappedAtvId ->
+            if (mappedAtvId != cleanId) {
+                youTube.onStreamPlaybackConfirmed(mappedAtvId)
             }
         }
     }

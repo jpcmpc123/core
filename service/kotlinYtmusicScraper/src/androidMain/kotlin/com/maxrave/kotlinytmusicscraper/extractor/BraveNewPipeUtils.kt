@@ -92,7 +92,7 @@ internal fun probeStreamUrl(url: String): StreamProbeResult =
             okhttp3.Request
                 .Builder()
                 .get()
-                .header("Range", "bytes=0-0")
+                .header("Range", "bytes=0-1023")
                 .header("User-Agent", YouTubeClient.USER_AGENT_WEB)
                 .url(url)
                 .build()

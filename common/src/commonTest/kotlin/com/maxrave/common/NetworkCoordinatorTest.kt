@@ -57,4 +57,23 @@ class NetworkCoordinatorTest {
         assertFalse(NetworkCoordinator.isRecentTransportFailure(nowMs = 12_000L))
         assertNull(NetworkCoordinator.activeMediaId)
     }
+
+    @Test
+    fun offlineDnsErrorRecordedOnlyForOfficialYouTubeHosts() {
+        val thirdParty = RuntimeException("Unable to resolve host \"api.pipepipe.dev\": No address associated with hostname")
+        assertFalse(NetworkCoordinator.recordOfflineOrDnsError(nowMs = 10_000L, error = thirdParty, knownOfficialYouTubeHost = true))
+        assertFalse(NetworkCoordinator.isRecentOfflineOrDnsError(nowMs = 11_000L))
+
+        val appleMusic = RuntimeException("Unable to resolve host \"amp-api-edge.music.apple.com\"")
+        assertFalse(NetworkCoordinator.recordOfflineOrDnsError(nowMs = 10_000L, error = appleMusic, knownOfficialYouTubeHost = false))
+        assertFalse(NetworkCoordinator.isRecentOfflineOrDnsError(nowMs = 11_000L))
+
+        val officialYt = RuntimeException("Unable to resolve host \"music.youtube.com\": No address associated with hostname")
+        assertTrue(NetworkCoordinator.recordOfflineOrDnsError(nowMs = 10_000L, error = officialYt, knownOfficialYouTubeHost = false))
+        assertTrue(NetworkCoordinator.isRecentOfflineOrDnsError(nowMs = 24_999L))
+        assertFalse(NetworkCoordinator.isRecentOfflineOrDnsError(nowMs = 25_000L))
+
+        NetworkCoordinator.onNetworkChanged(online = true, switched = false, evictPools = false)
+        assertFalse(NetworkCoordinator.isRecentOfflineOrDnsError(nowMs = 12_000L))
+    }
 }

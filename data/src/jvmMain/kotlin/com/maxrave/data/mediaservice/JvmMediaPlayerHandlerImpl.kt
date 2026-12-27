@@ -3016,6 +3016,10 @@ class JvmMediaPlayerHandlerImpl(
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
             unrecoverableSkipPolicy.reset()
+            nowPlayingState.value.songEntity
+                ?.videoId
+                ?.takeIf { it.isNotBlank() && !com.maxrave.common.isLocalDeviceAudioId(it) }
+                ?.let { streamRepository.onStreamPlaybackConfirmed(it) }
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {

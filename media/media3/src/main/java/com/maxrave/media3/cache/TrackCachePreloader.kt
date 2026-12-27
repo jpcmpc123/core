@@ -123,6 +123,20 @@ internal class TrackCachePreloader(
                         Logger.d(TAG, "Full-track cache giving up on $mediaId: ${e.message}")
                         return
                     }
+                    val httpFailure = findHttpInvalidResponse(e)
+                    if (httpFailure != null && isTerminalHttpStatus(httpFailure.responseCode)) {
+                        val code = httpFailure.responseCode
+                        val failedUrl = httpFailure.dataSpec.uri.toString().takeIf { it.isNotBlank() }
+                        Logger.w(
+                            TAG,
+                            "Full-track cache aborting $mediaId on HTTP $code (pass $attempt); invalidating matching format",
+                        )
+                        if (code == 403 || code == 401) {
+                            streamRepository.onStreamRejected(mediaId)
+                            runCatching { streamRepository.invalidateFormatIfUrlMatches(mediaId, failedUrl) }
+                        }
+                        return
+                    }
                     if (!NetworkCoordinator.isOnline) {
                         Logger.d(TAG, "Full-track cache paused for $mediaId: device is offline")
                         return
@@ -189,6 +203,22 @@ internal class TrackCachePreloader(
         }
         return false
     }
+
+    private fun findHttpInvalidResponse(error: Throwable): androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException? {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 8) {
+            if (current is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                return current
+            }
+            current = current.cause
+            depth++
+        }
+        return null
+    }
+
+    private fun isTerminalHttpStatus(responseCode: Int): Boolean =
+        responseCode == 400 || responseCode == 401 || responseCode == 403 || responseCode == 404 || responseCode == 410
 
     private fun isResolveOrNetworkFailure(error: Throwable): Boolean {
         var current: Throwable? = error

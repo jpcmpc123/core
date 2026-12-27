@@ -167,6 +167,9 @@ actual class Extractor {
     @Volatile
     private var remoteConsecutiveFailures: Int = 0
 
+    @Volatile
+    private var braveBotCooldownUntilMs: Long = 0L
+
     private fun markLocalTierBroken() {
         val streak = (++localConsecutiveFailures).coerceAtMost(3)
         val cooldownMs = (LOCAL_TIER_SKIP_MS * (1L shl (streak - 1))).coerceAtMost(MAX_TIER_SKIP_MS)
@@ -179,9 +182,18 @@ actual class Extractor {
         remoteTierBrokenUntilMs = SystemClock.elapsedRealtime() + cooldownMs
     }
 
+    private fun markBraveBotCheck() {
+        braveBotCooldownUntilMs =
+            maxOf(braveBotCooldownUntilMs, SystemClock.elapsedRealtime() + DirectAudioFastPathState.DEFAULT_BOT_CHECK_COOLDOWN_MS)
+        StreamHealthRegistry.markBotCheck()
+    }
+
     private fun localTierSkipped(): Boolean = SystemClock.elapsedRealtime() < localTierBrokenUntilMs
 
     private fun remoteTierSkipped(): Boolean = SystemClock.elapsedRealtime() < remoteTierBrokenUntilMs
+
+    private fun braveBotSkipped(): Boolean =
+        SystemClock.elapsedRealtime() < braveBotCooldownUntilMs || StreamHealthRegistry.isBotCheckActive()
 
     actual fun init() {
         NewPipe.init(newPipeDownloader)
@@ -222,6 +234,7 @@ actual class Extractor {
         tierPolicy.reset()
         localTierBrokenUntilMs = 0L
         remoteTierBrokenUntilMs = 0L
+        braveBotCooldownUntilMs = 0L
         localConsecutiveFailures = 0
         remoteConsecutiveFailures = 0
     }
@@ -813,6 +826,11 @@ actual class Extractor {
         shortCircuitedBy403: AtomicBoolean? = null,
     ): TierExtract? {
         if (isCancelled()) return null
+        if (braveBotSkipped()) {
+            recordAttempt(videoId, attempts, "$BRAVE_TIER:bot_skipped", isCancelled)
+            Logger.d(TAG, "BravePipe skipped for $videoId (active bot-check cooldown)")
+            return null
+        }
         val startedAtMs = SystemClock.elapsedRealtime()
         publishProgress(videoId, attempts, isCancelled, activeTier = BRAVE_TIER)
         return runCatching {
@@ -893,12 +911,24 @@ actual class Extractor {
                 !com.maxrave.common.NetworkCoordinator.isOnline ||
                     DirectAudioFastPathState.isOfflineNetworkError(it)
             if (isOffline) {
+                if (DirectAudioFastPathState.isOfflineNetworkError(it)) {
+                    com.maxrave.common.NetworkCoordinator.recordOfflineOrDnsError(
+                        nowMs = System.currentTimeMillis(),
+                        error = it,
+                        knownOfficialYouTubeHost = true,
+                    )
+                }
                 offlineDetected?.set(true)
                 onOffline()
                 recordAttempt(videoId, attempts, "$BRAVE_TIER:offline/${extractMs}ms", isCancelled)
                 Logger.d(TAG, "BravePipe aborted while offline for $videoId: ${it.message}")
             } else if (isCancelled()) {
                 attempts.add("$BRAVE_TIER:cancelled/${extractMs}ms")
+            } else if (DirectAudioFastPathState.isBotCheck("LOGIN_REQUIRED", it.message)) {
+                markBraveBotCheck()
+                nonContentFailure?.set(true)
+                recordAttempt(videoId, attempts, "$BRAVE_TIER:bot_cooldown/${extractMs}ms", isCancelled)
+                Logger.w(TAG, "BravePipe hit YouTube bot check for $videoId; cooling down for 90s: ${it.message}")
             } else {
                 val typedContentError = it.isBraveTypedPerTrackContentError()
                 val definitiveReason = it.isBraveDefinitiveUnavailable()

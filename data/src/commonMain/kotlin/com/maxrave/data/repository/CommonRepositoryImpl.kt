@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okio.IOException
 import okio.Path.Companion.toPath
@@ -97,6 +98,17 @@ internal class CommonRepositoryImpl(
                             )
                     }
                 }
+            val cookieWriteMutex = kotlinx.coroutines.sync.Mutex()
+            var lastWrittenNetscapeCookie: String? = null
+            suspend fun writeCookieIfChanged() {
+                val netscape = localDataSource.getUsedGoogleAccount()?.netscapeCookie ?: return
+                cookieWriteMutex.withLock {
+                    if (lastWrittenNetscapeCookie == netscape) return
+                    writeTextToFile(netscape, cookiePath)
+                    lastWrittenNetscapeCookie = netscape
+                    Logger.d("YouTube", "Wrote cookie to file")
+                }
+            }
             val ytCookieJob =
                 launch {
                     dataStoreManager.cookie.distinctUntilChanged().collectLatest { cookie ->
@@ -109,10 +121,7 @@ internal class CommonRepositoryImpl(
                             youTube.cookie = null
                         }
                         Logger.d("YouTube", "New cookie")
-                        localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
-                            writeTextToFile(it, cookiePath)
-                            Logger.w("YouTube", "Wrote cookie to file")
-                        }
+                        writeCookieIfChanged()
                     }
                 }
             val pageIdJob =
@@ -120,10 +129,7 @@ internal class CommonRepositoryImpl(
                     dataStoreManager.pageId.distinctUntilChanged().collectLatest { pageId ->
                         youTube.pageId = pageId.ifEmpty { null }
                         Logger.d("YouTube", "New pageId")
-                        localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
-                            writeTextToFile(it, cookiePath)
-                            Logger.w("YouTube", "Wrote cookie to file")
-                        }
+                        writeCookieIfChanged()
                     }
                 }
             val authUserJob =

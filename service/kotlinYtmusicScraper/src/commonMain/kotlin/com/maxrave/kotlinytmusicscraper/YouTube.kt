@@ -237,6 +237,8 @@ class YouTube {
     private val ytMusic = Ytmusic()
     private val directTempRejectedIds = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
     private val directAudioFastPath = DirectAudioFastPathState()
+    private val directFallbackClientHealth = com.maxrave.kotlinytmusicscraper.extractor.DirectFallbackClientHealth()
+    private val inFlightAlbumAtvUpgrades = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
     private val visionOsVisitorMutex = Mutex()
     private val warmUpScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val extractorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -495,7 +497,32 @@ class YouTube {
                                 ?.contents,
                             albumItem,
                         ).getOrThrow()
-                    resolveAlbumVideoSongs(playlistId, rawSongs)
+                    val nowMs = Clock.System.now().toEpochMilliseconds()
+                    val afterCache = applyCachedAlbumAtvUpgrades(rawSongs, nowMs)
+                    if (afterCache.any { MusicVideoType.isVideoSong(it.musicVideoType) }) {
+                        var shouldLaunch = false
+                        inFlightAlbumAtvUpgrades.update { current ->
+                            if (browseId in current) {
+                                current
+                            } else {
+                                shouldLaunch = true
+                                current + browseId
+                            }
+                        }
+                        if (shouldLaunch) {
+                            warmUpScope.launch {
+                                try {
+                                    resolveAlbumVideoSongs(playlistId, afterCache)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                } finally {
+                                    inFlightAlbumAtvUpgrades.update { it - browseId }
+                                }
+                            }
+                        }
+                    }
+                    afterCache
                 } else {
                     emptyList()
                 }
@@ -662,6 +689,27 @@ class YouTube {
         }
     }
 
+    private fun applyCachedAlbumAtvUpgrades(
+        songs: List<SongItem>,
+        nowMs: Long,
+    ): List<SongItem> =
+        songs.map { song ->
+            if (!MusicVideoType.isVideoSong(song.musicVideoType)) {
+                song
+            } else {
+                val cached = getCachedAlbumAtvUpgrade(song.id, nowMs)
+                if (cached != null) {
+                    song.copy(
+                        id = cached.audioId,
+                        duration = cached.duration ?: song.duration,
+                        musicVideoType = cached.musicVideoType,
+                    )
+                } else {
+                    song
+                }
+            }
+        }
+
     @OptIn(ExperimentalTime::class)
     private suspend fun resolveAlbumVideoSongs(
         playlistId: String,
@@ -669,23 +717,7 @@ class YouTube {
     ): List<SongItem> {
         if (songs.none { MusicVideoType.isVideoSong(it.musicVideoType) }) return songs
         val nowMs = Clock.System.now().toEpochMilliseconds()
-        val afterCache =
-            songs.map { song ->
-                if (!MusicVideoType.isVideoSong(song.musicVideoType)) {
-                    song
-                } else {
-                    val cached = getCachedAlbumAtvUpgrade(song.id, nowMs)
-                    if (cached != null) {
-                        song.copy(
-                            id = cached.audioId,
-                            duration = cached.duration ?: song.duration,
-                            musicVideoType = cached.musicVideoType,
-                        )
-                    } else {
-                        song
-                    }
-                }
-            }
+        val afterCache = applyCachedAlbumAtvUpgrades(songs, nowMs)
         if (afterCache.none { MusicVideoType.isVideoSong(it.musicVideoType) }) return afterCache
 
         val nextItems =
@@ -2199,6 +2231,11 @@ class YouTube {
             } catch (e: Exception) {
                 val elapsed = Clock.System.now().toEpochMilliseconds() - startMs
                 if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                    NetworkCoordinator.recordOfflineOrDnsError(
+                        nowMs = Clock.System.now().toEpochMilliseconds(),
+                        error = e,
+                        knownOfficialYouTubeHost = true,
+                    )
                     Logger.d(TAG, "VISIONOS player request skipped while offline for $videoId")
                     return DirectAudioOutcome.Failure("offline", elapsed)
                 }
@@ -2517,7 +2554,6 @@ class YouTube {
                             webRemixStatusDeferred.complete(null)
                             streamsDeferred.cancel()
                             directAudioFastPath.recordServed(videoId)
-                            StreamHealthRegistry.clearBotCheck()
                             NetworkCoordinator.clearTransportFailure()
                             ExtractSource.record(videoId, "VISIONOS")
                             ExtractTiming.consume(videoId)
@@ -2590,6 +2626,11 @@ class YouTube {
                     } catch (e: Exception) {
                         webRemixStatusDeferred.complete(null)
                         if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                            NetworkCoordinator.recordOfflineOrDnsError(
+                                nowMs = Clock.System.now().toEpochMilliseconds(),
+                                error = e,
+                                knownOfficialYouTubeHost = true,
+                            )
                             Logger.d(TAG, "WEB_REMIX player request offline for $videoId (${e.message}); skipping ANDROID fallback")
                             directDeferred?.cancel()
                             bgWebRemixDeferred?.cancel()
@@ -2807,13 +2848,24 @@ class YouTube {
                 )
             }
             if (response == null && streams.isEmpty()) {
-                fun firstDirectAudioFormat(res: PlayerResponse): PlayerResponse.StreamingData.Format? =
-                    res.streamingData
-                        ?.adaptiveFormats
-                        ?.firstOrNull { it.isAudio && !it.url.isNullOrEmpty() }
-                        ?: res.streamingData
-                            ?.formats
-                            ?.firstOrNull { !it.url.isNullOrEmpty() }
+                fun firstDirectAudioFormat(res: PlayerResponse): PlayerResponse.StreamingData.Format? {
+                    val audioFormats =
+                        res.streamingData
+                            ?.adaptiveFormats
+                            ?.filter { it.isAudio && !it.url.isNullOrEmpty() }
+                            .orEmpty()
+                    if (audioFormats.isNotEmpty()) {
+                        val nonDrc = audioFormats.filterNot { it.isDrc == true }
+                        val pool = nonDrc.ifEmpty { audioFormats }
+                        com.maxrave.common.ITAG.AUDIO_PLAYABLE.firstNotNullOfOrNull { target ->
+                            pool.firstOrNull { it.itag == target }
+                        }?.let { return it }
+                        return pool.firstOrNull()
+                    }
+                    return res.streamingData
+                        ?.formats
+                        ?.firstOrNull { !it.url.isNullOrEmpty() }
+                }
 
                 fun firstDirectAudioUrl(res: PlayerResponse): String? = firstDirectAudioFormat(res)?.url
 
@@ -2822,6 +2874,7 @@ class YouTube {
                     clientLabel: String,
                     allowDirectNDecode: Boolean = false,
                     stsUsed: Int = signatureTimestamp,
+                    requireVerifiedProbe: Boolean = false,
                 ): PlayerResponse? {
                     if (candidate.playabilityStatus.status != "OK") return null
                     val hasDirectUrl = firstDirectAudioUrl(candidate) != null
@@ -2850,11 +2903,19 @@ class YouTube {
                     return when (val probe = ytMusic.probeStreamUrl(sample)) {
                         StreamProbeResult.Reachable -> resolved
                         is StreamProbeResult.TransportError -> {
-                            Logger.d(
-                                TAG,
-                                "$clientLabel direct HEAD probe errored (${probe.reason}) for $videoId; allowing stream",
-                            )
-                            resolved
+                            if (requireVerifiedProbe) {
+                                Logger.w(
+                                    TAG,
+                                    "$clientLabel direct HEAD probe errored (${probe.reason}) for $videoId; rejecting unverified fallback",
+                                )
+                                null
+                            } else {
+                                Logger.d(
+                                    TAG,
+                                    "$clientLabel direct HEAD probe errored (${probe.reason}) for $videoId; allowing stream",
+                                )
+                                resolved
+                            }
                         }
                         is StreamProbeResult.Rejected -> {
                             Logger.w(
@@ -2938,9 +2999,14 @@ class YouTube {
                     val fallbackStartedMs = Clock.System.now().toEpochMilliseconds()
                     var consecutiveTransportErrors = 0
                     for ((client, withLogin) in fallbackClients) {
-                        if (Clock.System.now().toEpochMilliseconds() - fallbackStartedMs >= DIRECT_FALLBACK_BUDGET_MS) {
+                        val loopNowMs = Clock.System.now().toEpochMilliseconds()
+                        if (loopNowMs - fallbackStartedMs >= DIRECT_FALLBACK_BUDGET_MS) {
                             Logger.w(TAG, "Direct fallback budget (${DIRECT_FALLBACK_BUDGET_MS}ms) exhausted for $videoId")
                             break
+                        }
+                        if (directFallbackClientHealth.isClientBlocked(client.clientName, videoId, loopNowMs)) {
+                            Logger.d(TAG, "${client.clientName} direct fallback skipped for $videoId (recent rejection/cooldown)")
+                            continue
                         }
                         altClientTried = true
                         stage = "direct_fallback:${client.clientName}"
@@ -2979,6 +3045,13 @@ class YouTube {
                                     "${client.clientName} direct fallback request failed for $videoId (${summarizeDirectFallbackError(e)})",
                                 )
                                 offlineFailure = DirectAudioFastPathState.isOfflineNetworkError(e)
+                                if (offlineFailure) {
+                                    NetworkCoordinator.recordOfflineOrDnsError(
+                                        nowMs = Clock.System.now().toEpochMilliseconds(),
+                                        error = e,
+                                        knownOfficialYouTubeHost = true,
+                                    )
+                                }
                                 transportFailure = DirectAudioFastPathState.isTransientNetworkError(e)
                                 null
                             }
@@ -3012,8 +3085,10 @@ class YouTube {
                                         client.clientName,
                                         allowDirectNDecode = needsSignatureTimestamp,
                                         stsUsed = requestSignatureTimestamp,
+                                        requireVerifiedProbe = client == WEB_CREATOR && botCheckDetected,
                                     )
                                 if (resolved != null) {
+                                    directFallbackClientHealth.recordServed(videoId, client.clientName)
                                     Logger.i(TAG, "${client.clientName} direct fallback resolved $videoId")
                                     response = resolved.copy(playbackTracking = tempRes.playbackTracking)
                                     break
@@ -3128,7 +3203,6 @@ class YouTube {
             }
             if (response != null) {
                 decodedSigResponse = response
-                StreamHealthRegistry.clearBotCheck()
                 NetworkCoordinator.clearTransportFailure()
                 Logger.d(TAG, "YouTube Player found URL")
             } else {
@@ -4062,11 +4136,12 @@ class YouTube {
 
     @OptIn(ExperimentalTime::class)
     fun onStreamRejected(videoId: String) {
+        val nowMs = Clock.System.now().toEpochMilliseconds()
         directTempRejectedIds.value =
             (directTempRejectedIds.value + videoId).let { set ->
                 if (set.size > 32) set.drop(set.size - 32).toSet() else set
             }
-        val rejection = directAudioFastPath.recordStreamRejected(videoId, Clock.System.now().toEpochMilliseconds())
+        val rejection = directAudioFastPath.recordStreamRejected(videoId, nowMs)
         if (rejection.ownedByVisionOs) {
             if (rejection.enteredCooldown) {
                 invalidateVisionOsVisitorData()
@@ -4076,12 +4151,31 @@ class YouTube {
             }
             return
         }
+        val fallbackClient = directFallbackClientHealth.recordRejected(videoId, nowMs)
+        if (fallbackClient != null) {
+            Logger.w(TAG, "$fallbackClient direct fallback stream rejected for $videoId; skipping on retry")
+            return
+        }
         ytMusic.onStreamRejected(videoId)
+    }
+
+    @OptIn(ExperimentalTime::class)
+    fun onStreamPlaybackConfirmed(videoId: String) {
+        if (videoId.isBlank()) return
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        val ownedByVisionOs = directAudioFastPath.confirmPlayback(videoId, nowMs)
+        directFallbackClientHealth.confirmPlayback(videoId)
+        if (ownedByVisionOs) {
+            StreamHealthRegistry.clearBotCheck()
+            NetworkCoordinator.clearOfflineOrDnsError()
+        }
     }
 
     fun clearExtractorTrust() {
         directTempRejectedIds.value = emptySet()
         directAudioFastPath.clear()
+        directFallbackClientHealth.clear()
+        StreamHealthRegistry.clearBotCheck()
         invalidateVisionOsVisitorData()
         ytMusic.clearExtractorTrust()
     }

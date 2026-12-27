@@ -82,8 +82,26 @@ interface StreamRepository {
      */
     fun consumeLastOfflineError(videoId: String): Boolean = false
 
+    /**
+     * Invalidates the stored format URL for [videoId] only if its currently stored URL matches
+     * [failedUrl] (or [failedUrl] is null/blank), avoiding race conditions where a background
+     * preloader fails on an old URL after the main player already resolved a fresher one.
+     */
+    suspend fun invalidateFormatIfUrlMatches(
+        videoId: String,
+        failedUrl: String?,
+    ) {
+        invalidateFormat(videoId)
+    }
+
     /** Notifies the extractor that a resolved stream for [videoId] failed playback, revoking HEAD trust. */
     fun onStreamRejected(videoId: String) {}
+
+    /**
+     * Notifies the extractor that the active main player confirmed real playback for [videoId],
+     * allowing pending VISIONOS rejection strikes (and anonymous bot checks) to clear safely.
+     */
+    fun onStreamPlaybackConfirmed(videoId: String) {}
 
     /**
      * Warm the stream decipher pipeline (current player id, remote player table, player

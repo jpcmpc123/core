@@ -734,24 +734,70 @@ class DirectAudioFastPathTest {
     }
 
     @Test
-    fun successfulHeadResetsRejectionBackoffAndPendingStrike() {
+    fun headProbeAloneDoesNotErasePendingStrikeOrBackoffUntilPlaybackConfirmed() {
+        val min = 60_000L
+        val state = DirectAudioFastPathState()
+
+        // 1st rejection on track1, followed by head=ok (markTrusted) on track2 WITHOUT confirmed playback:
+        // a 2nd rejection on track2 inside the 5-min window MUST trigger the 3m global cooldown.
+        state.recordServed("track1")
+        assertFalse(state.onStreamRejected("track1", 0L))
+        assertTrue(state.isAvailable(0L))
+        assertFalse(state.isTrusted(0L))
+
+        state.markTrusted(10_000L) // head=ok on track2
+        assertFalse(state.isTrusted(10_000L)) // must NOT re-enable head=skip while strike is pending
+        state.recordServed("track2")
+        assertTrue(state.onStreamRejected("track2", 20_000L)) // 2nd distinct track -> 3m cooldown!
+        assertFalse(state.isAvailable(20_000L + 3 * min - 1))
+        assertTrue(state.isAvailable(20_000L + 3 * min))
+    }
+
+    @Test
+    fun confirmPlaybackResetsStrikeAndBackoffOnlyForVisionOsServedTracks() {
         val min = 60_000L
         val state = DirectAudioFastPathState()
         state.markFailedOrRejected(0L) // 1st: 3m
         state.markFailedOrRejected(3 * min) // 2nd: 10m
         val at = 13 * min
-        state.markTrusted(at)
-        state.markFailedOrRejected(at + 1)
-        assertTrue(state.isAvailable(at + 1 + 3 * min)) // back to 3m
 
-        // Pending 1st strike is cleared by an intervening successful HEAD probe.
-        val after = 20 * min
-        assertFalse(state.recordHeadRejected("track1", after))
-        assertTrue(state.isAvailable(after))
-        assertFalse(state.isTrusted(after))
-        state.markTrusted(after + 10_000L)
-        assertFalse(state.recordHeadRejected("track2", after + 20_000L))
-        assertTrue(state.isAvailable(after + 20_000L))
+        // Unowned (cached or BravePipe) track cannot reset VISIONOS backoff or pending strike.
+        assertFalse(state.confirmPlayback("cachedTrack", at))
+        assertFalse(state.recordHeadRejected("track1", at + 1_000L))
+        assertFalse(state.confirmPlayback("braveTrack", at + 2_000L))
+        assertFalse(state.isTrusted(at + 2_000L))
+
+        // Real playback confirmed for a track actually served by VISIONOS resets strike & backoff.
+        state.recordServed("visionTrack")
+        assertTrue(state.confirmPlayback("visionTrack", at + 5_000L))
+        assertTrue(state.isTrusted(at + 6_000L))
+        state.markFailedOrRejected(at + 10_000L)
+        assertTrue(state.isAvailable(at + 10_000L + 3 * min)) // reset back to 3m
+    }
+
+    @Test
+    fun directFallbackClientHealthPreventsWebCreatorLoopWithoutCoolingDownTvHtml5() {
+        val health = DirectFallbackClientHealth(webCreatorCooldownMs = 90_000L)
+        val start = 1_000_000L
+
+        health.recordServed("x4QGG5qgkTI", "WEB_CREATOR")
+        assertEquals("WEB_CREATOR", health.recordRejected("x4QGG5qgkTI", start))
+        // Immediate skip on retry of same track AND short global cooldown on WEB_CREATOR.
+        assertTrue(health.isClientBlocked("WEB_CREATOR", "x4QGG5qgkTI", start + 1_000L))
+        assertTrue(health.isClientBlocked("WEB_CREATOR", "otherTrack", start + 30_000L))
+        assertFalse(health.isClientBlocked("WEB_CREATOR", "otherTrack", start + 91_000L))
+        // Same track remains skipped until confirmed or cleared.
+        assertTrue(health.isClientBlocked("WEB_CREATOR", "x4QGG5qgkTI", start + 95_000L))
+
+        // TVHTML5 / TVHTML5_DOWNGRADED must NEVER enter global cooldown for other tracks.
+        health.recordServed("coppaTrack1", "TVHTML5")
+        assertEquals("TVHTML5", health.recordRejected("coppaTrack1", start + 2_000L))
+        assertTrue(health.isClientBlocked("TVHTML5", "coppaTrack1", start + 3_000L))
+        assertFalse(health.isClientBlocked("TVHTML5", "coppaTrack2", start + 3_000L))
+
+        health.clear()
+        assertFalse(health.isClientBlocked("WEB_CREATOR", "x4QGG5qgkTI", start + 10_000L))
+        assertFalse(health.isClientBlocked("TVHTML5", "coppaTrack1", start + 10_000L))
     }
 
     @Test

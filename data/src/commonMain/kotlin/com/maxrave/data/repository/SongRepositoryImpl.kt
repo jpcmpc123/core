@@ -59,15 +59,26 @@ import kotlinx.datetime.minus
 import kotlinx.datetime.toInstant
 import org.koin.mp.KoinPlatform.getKoin
 import kotlin.math.pow
+import kotlin.time.Clock
+import kotlin.time.ExperimentalTime
 
 private const val TAG = "SongRepositoryImpl"
 private const val COMMENTS_TAG = "Comments"
+private const val SONG_INFO_CIRCUIT_TTL_MS = 30_000L
 
 internal class SongRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
 ) : SongRepository {
+    init {
+        NetworkCoordinator.registerNetworkListener { online, switched ->
+            if (online || switched) {
+                songInfoConsecutiveTimeouts = 0
+                songInfoCircuitOpenUntilMs = 0L
+            }
+        }
+    }
     override fun getAllSongs(limit: Int): Flow<List<SongEntity>> =
         flow {
             emit(localDataSource.getAllSongs(limit))
@@ -531,6 +542,38 @@ internal class SongRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
+    @kotlin.concurrent.Volatile
+    private var songInfoConsecutiveTimeouts: Int = 0
+
+    @kotlin.concurrent.Volatile
+    private var songInfoCircuitOpenUntilMs: Long = 0L
+
+    private fun isSongInfoCircuitOpen(nowMs: Long): Boolean = nowMs < songInfoCircuitOpenUntilMs
+
+    private fun recordSongInfoSuccess() {
+        songInfoConsecutiveTimeouts = 0
+        songInfoCircuitOpenUntilMs = 0L
+        NetworkCoordinator.clearOfflineOrDnsError()
+    }
+
+    private fun recordSongInfoFailure(
+        error: Throwable,
+        nowMs: Long,
+    ) {
+        if (NetworkCoordinator.isOfflineNetworkError(error)) {
+            if (NetworkCoordinator.recordOfflineOrDnsError(nowMs, error, knownOfficialYouTubeHost = true)) {
+                songInfoCircuitOpenUntilMs = maxOf(songInfoCircuitOpenUntilMs, nowMs + SONG_INFO_CIRCUIT_TTL_MS)
+            }
+        } else if (NetworkCoordinator.isTransientNetworkError(error)) {
+            val count = ++songInfoConsecutiveTimeouts
+            if (count >= 2) {
+                songInfoConsecutiveTimeouts = 0
+                songInfoCircuitOpenUntilMs = maxOf(songInfoCircuitOpenUntilMs, nowMs + SONG_INFO_CIRCUIT_TTL_MS)
+            }
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
     override fun getSongInfo(videoId: String): Flow<SongInfoEntity?> =
         flow {
             val id =
@@ -543,8 +586,12 @@ internal class SongRepositoryImpl(
             if (cached != null) {
                 emit(cached)
             }
-            if (!NetworkCoordinator.isOnline) {
-                Logger.d(TAG, "getSongInfo skipped for $id while offline")
+            val nowMs = Clock.System.now().toEpochMilliseconds()
+            if (!NetworkCoordinator.isOnline ||
+                NetworkCoordinator.isRecentOfflineOrDnsError(nowMs) ||
+                isSongInfoCircuitOpen(nowMs)
+            ) {
+                Logger.d(TAG, "getSongInfo skipped for $id (offline/DNS circuit open)")
                 if (cached == null) {
                     emit(null)
                 }
@@ -554,6 +601,7 @@ internal class SongRepositoryImpl(
                 youTube
                     .getSongInfo(id)
                     .onSuccess { songInfo ->
+                        recordSongInfoSuccess()
                         val song =
                             SongInfoEntity(
                                 videoId = songInfo.videoId,
@@ -571,6 +619,7 @@ internal class SongRepositoryImpl(
                         insertSongInfo(song)
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
+                        recordSongInfoFailure(error, Clock.System.now().toEpochMilliseconds())
                         if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(error)) {
                             Logger.d(TAG, "getSongInfo offline/DNS error for $id: ${error.message}")
                         } else {

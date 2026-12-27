@@ -2627,6 +2627,9 @@ internal class CrossfadeExoPlayerAdapter(
                         return
                     }
                     if (isPlaying) {
+                        currentMediaItem?.mediaId
+                            ?.takeIf { it.isNotBlank() && !com.maxrave.common.isLocalDeviceAudioId(it) }
+                            ?.let { streamRepository.onStreamPlaybackConfirmed(it) }
                         if (cachedIsLoading) {
                             cachedIsLoading = false
                             listeners.forEach { it.onIsLoadingChanged(false) }
@@ -4696,6 +4699,20 @@ internal class CrossfadeExoPlayerAdapter(
             ) {
                 Logger.d(TAG, "TrimMemory level=$level (paused): clearing all ${precachedPlayers.size} precached players")
                 clearAllPrecacheInternal()
+            } else if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+                // Under severe background memory pressure, keep at most the immediate next track.
+                val nextIdx = getNextMediaItemIndex(localCurrentMediaItemIndex)
+                val keepNextId = playlist.getOrNull(nextIdx)?.mediaId
+                val currentId = currentMediaItem?.mediaId
+                val iterator = precachedPlayers.entries.iterator()
+                while (iterator.hasNext()) {
+                    val (id, cached) = iterator.next()
+                    if (id != keepNextId && id != currentId) {
+                        streamResolveCoordinator?.cancel(id)
+                        cleanupPrecachedEntryInternal(cached)
+                        iterator.remove()
+                    }
+                }
             } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
                 // Keep at most the immediate next track under low memory, freeing extra ExoPlayer instances.
                 val nextIdx = getNextMediaItemIndex(localCurrentMediaItemIndex)

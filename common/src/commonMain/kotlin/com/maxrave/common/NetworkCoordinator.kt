@@ -37,6 +37,9 @@ object NetworkCoordinator {
     @Volatile
     private var lastTransportFailureMs: Long = 0L
 
+    @Volatile
+    private var lastOfflineDnsErrorMs: Long = 0L
+
     fun registerEvictHandler(handler: () -> Unit) {
         lock.withLock {
             if (handler !in evictHandlers) {
@@ -76,6 +79,7 @@ object NetworkCoordinator {
         isOnline = online
         if (online || switched) {
             lastTransportFailureMs = 0L
+            lastOfflineDnsErrorMs = 0L
         }
         if (evictPools) {
             evictAllPools()
@@ -92,6 +96,7 @@ object NetworkCoordinator {
 
     fun clearTransportFailure() {
         lastTransportFailureMs = 0L
+        lastOfflineDnsErrorMs = 0L
     }
 
     fun isRecentTransportFailure(
@@ -100,6 +105,63 @@ object NetworkCoordinator {
     ): Boolean {
         val last = lastTransportFailureMs
         return last > 0L && nowMs >= last && (nowMs - last) < windowMs
+    }
+
+    /**
+     * Records a DNS/offline error ONLY when it occurred against official YouTube hosts
+     * (`youtube.com` / `music.youtube.com` / `googlevideo.com`) — never for third-party mirrors
+     * such as `pipepipe.dev`.
+     */
+    fun recordOfflineOrDnsError(
+        nowMs: Long,
+        error: Throwable? = null,
+        knownOfficialYouTubeHost: Boolean = false,
+    ): Boolean {
+        if (!isOfficialYouTubeHostError(error, knownOfficialYouTubeHost)) return false
+        lastOfflineDnsErrorMs = nowMs
+        return true
+    }
+
+    fun clearOfflineOrDnsError() {
+        lastOfflineDnsErrorMs = 0L
+    }
+
+    fun isRecentOfflineOrDnsError(
+        nowMs: Long,
+        windowMs: Long = 15_000L,
+    ): Boolean {
+        val last = lastOfflineDnsErrorMs
+        return last > 0L && nowMs >= last && (nowMs - last) < windowMs
+    }
+
+    fun isOfficialYouTubeHostError(
+        error: Throwable?,
+        knownOfficialYouTubeHost: Boolean = false,
+    ): Boolean {
+        var current = error
+        var depth = 0
+        var sawOfficialHost = false
+        while (current != null && depth < 8) {
+            val msg = current.message.orEmpty().lowercase()
+            if (msg.contains("pipepipe.dev") ||
+                msg.contains("returnyoutubedislikeapi") ||
+                msg.contains("music.apple.com") ||
+                msg.contains("lrclib") ||
+                msg.contains("sponsor.ajay.app")
+            ) {
+                return false
+            }
+            if (msg.contains("music.youtube.com") ||
+                msg.contains("www.youtube.com") ||
+                msg.contains("youtube.com") ||
+                msg.contains("googlevideo.com")
+            ) {
+                sawOfficialHost = true
+            }
+            current = current.cause
+            depth++
+        }
+        return sawOfficialHost || knownOfficialYouTubeHost
     }
 
     fun isOfflineNetworkError(error: Throwable?): Boolean {
@@ -170,5 +232,6 @@ object NetworkCoordinator {
         isOnline = true
         _activeMediaId = null
         lastTransportFailureMs = 0L
+        lastOfflineDnsErrorMs = 0L
     }
 }

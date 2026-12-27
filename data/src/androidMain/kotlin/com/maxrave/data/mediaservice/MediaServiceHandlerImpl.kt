@@ -4123,6 +4123,10 @@ internal class MediaServiceHandlerImpl(
             Logger.e(TAG, "Radio trim: the ${removedIds.size} tracks the player dropped no longer lead the queue")
         }
     }
+
+    override fun onTrimMemory(level: Int) {
+        player.onTrimMemory(level)
+    }
 }
 
 private fun isAppInForeground(): Boolean {
