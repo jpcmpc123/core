@@ -2553,8 +2553,8 @@ internal class MediaServiceHandlerImpl(
                     )
             if (track.artists.isNullOrEmpty()) {
                 songRepository
-                    .getSongInfo(track.videoId)
-                    .lastOrNull()
+                    .getSongInfoEntity(track.videoId)
+                    .firstOrNull()
                     .let { songInfo ->
                         if (songInfo != null) {
                             catalogMetadata.add(
@@ -2696,7 +2696,7 @@ internal class MediaServiceHandlerImpl(
                         )
                 if (downloaded == 1) {
                     if (track.artists.isNullOrEmpty()) {
-                        songRepository.getSongInfo(track.videoId).lastOrNull().let { songInfo ->
+                        songRepository.getSongInfoEntity(track.videoId).firstOrNull().let { songInfo ->
                             if (songInfo != null) {
                                 val mediaItem =
                                     GenericMediaItem(
@@ -2770,9 +2770,9 @@ internal class MediaServiceHandlerImpl(
                     val artistName: String = track.artists.toListName().connectArtists()
                     if (track.artists.isNullOrEmpty()) {
                         songRepository
-                            .getSongInfo(track.videoId)
+                            .getSongInfoEntity(track.videoId)
                             .cancellable()
-                            .lastOrNull()
+                            .firstOrNull()
                             .let { songInfo ->
                                 if (songInfo != null) {
                                     catalogMetadata.add(
@@ -2924,7 +2924,7 @@ internal class MediaServiceHandlerImpl(
             val resolvedTrack: Track
             val displayArtist: String
             if (track.artists.isNullOrEmpty()) {
-                val songInfo = songRepository.getSongInfo(track.videoId).cancellable().lastOrNull()
+                val songInfo = songRepository.getSongInfoEntity(track.videoId).cancellable().firstOrNull()
                 if (songInfo != null) {
                     displayArtist = songInfo.author ?: ""
                     resolvedTrack =
@@ -3117,7 +3117,15 @@ internal class MediaServiceHandlerImpl(
         equalizerLivePreview.value = config
     }
 
+    @Volatile
+    private var isServiceDestroyed: Boolean = false
+
     override fun mayBeNormalizeVolume() {
+        if (isServiceDestroyed) {
+            volumeNormalizationJob?.cancel()
+            volumeNormalizationJob = null
+            return
+        }
         val activeMediaId = player.currentMediaItem?.mediaId
         if (isLocalDeviceAudioId(activeMediaId)) {
             volumeNormalizationJob?.cancel()
@@ -3288,8 +3296,34 @@ internal class MediaServiceHandlerImpl(
             dataStoreManager.killServiceOnExit.first() == TRUE
         }
 
+    override fun onServiceCreated() {
+        isServiceDestroyed = false
+        if (normalizeVolume && player.currentMediaItem != null) {
+            coroutineScope.launch(Dispatchers.Main) {
+                if (!isServiceDestroyed) {
+                    mayBeNormalizeVolume()
+                }
+            }
+        }
+    }
+
     override fun onServiceDestroyed() {
         Logger.d("ServiceHandler", "Handling service destroyed")
+        isServiceDestroyed = true
+        // Cancel only per-track / on-demand jobs (all recreated on next track or service create);
+        // permanent singleton preference collectors remain active for future service recreation.
+        volumeNormalizationJob?.cancel()
+        volumeNormalizationJob = null
+        restoreQueueJob?.cancel()
+        restoreQueueJob = null
+        getFormatJob?.cancel()
+        getFormatJob = null
+        getSkipSegmentsJob?.cancel()
+        getSkipSegmentsJob = null
+        songEntityJob?.cancel()
+        songEntityJob = null
+        getDataOfNowPlayingTrackStateJob?.cancel()
+        getDataOfNowPlayingTrackStateJob = null
         streamRecoveryJob?.cancel()
         streamRecoveryJob = null
         unrecoverableSkipJob?.cancel()

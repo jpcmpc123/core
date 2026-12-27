@@ -1649,16 +1649,18 @@ class YouTube {
     suspend fun getLikedInfo(videoId: String): Result<LikeStatus> =
         runCatching {
             val response =
-                ytMusic
-                    .next(
-                        WEB_REMIX,
-                        videoId,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                    ).body<NextAndroidMusicResponse>()
+                withTimeoutOrNull(6_000L) {
+                    ytMusic
+                        .next(
+                            WEB_REMIX,
+                            videoId,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                        ).body<NextAndroidMusicResponse>()
+                } ?: error("Timed out fetching like status for $videoId")
             val likeStatus =
                 response.playerOverlays
                     ?.playerOverlayRenderer
@@ -2186,6 +2188,7 @@ class YouTube {
         videoId: String,
         cpn: String,
         preferredAudioLanguage: String?,
+        preferredItag: Int? = null,
     ): DirectAudioOutcome {
         val startMs = Clock.System.now().toEpochMilliseconds()
         if (!NetworkCoordinator.isOnline) {
@@ -2273,17 +2276,23 @@ class YouTube {
             return DirectAudioOutcome.Failure(parsed.status.lowercase(), elapsed, message = parsed.reason)
         }
         val directStreams = DirectAudioFastPathParser.extractDirectAudioStreams(parsed)
-        val probeUrl = DirectAudioFastPathParser.pickHeadProbeUrl(directStreams, preferredAudioLanguage)
+        val probeUrl = DirectAudioFastPathParser.pickHeadProbeUrl(directStreams, preferredAudioLanguage, preferredItag)
         if (probeUrl == null) {
             directAudioFastPath.markFailedOrRejected(Clock.System.now().toEpochMilliseconds())
             return DirectAudioOutcome.Failure("no_audio", elapsed)
         }
+        val effectiveProbeUrl =
+            if (cpn.isNotBlank() && !probeUrl.contains("cpn=")) {
+                "$probeUrl&cpn=$cpn"
+            } else {
+                probeUrl
+            }
         val nowMs = Clock.System.now().toEpochMilliseconds()
         val headLabel =
             if (directAudioFastPath.isTrusted(nowMs)) {
                 "head=skip"
             } else {
-                when (val probe = ytMusic.probeStreamUrl(probeUrl)) {
+                when (val probe = ytMusic.probeStreamUrl(effectiveProbeUrl)) {
                     StreamProbeResult.Reachable -> {
                         directAudioFastPath.markTrusted(Clock.System.now().toEpochMilliseconds())
                         "head=ok"
@@ -2342,6 +2351,7 @@ class YouTube {
         videoId: String,
         extractionId: Long,
         requireVideo: Boolean,
+        fastFailOnHead403: Boolean = false,
         timeoutMs: Long = EXTRACTOR_OVERALL_TIMEOUT_MS,
     ): List<Pair<Int, String>> {
         val cancelFlag = ExtractionCancelFlag()
@@ -2354,6 +2364,7 @@ class YouTube {
                     isCancelled = { cancelFlag.cancelled },
                     requireVideo = requireVideo,
                     priorStreamRejected = priorStreamRejected,
+                    fastFailOnHead403 = fastFailOnHead403,
                 )
             }
         return try {
@@ -2397,6 +2408,7 @@ class YouTube {
         backgroundScope: CoroutineScope? = null,
         registerBackgroundJob: ((Job) -> Unit)? = null,
         onBackgroundTrackingUpdate: (suspend (cpn: String, res: PlayerResponse) -> Unit)? = null,
+        preferredItag: Int? = null,
     ): Result<Triple<String?, PlayerResponse, MediaType>> =
         runCatching {
             val cpn =
@@ -2421,11 +2433,15 @@ class YouTube {
                             .date
                     epoch.daysUntil(today)
                 }
-            val signatureTimestamp = ytMusic.cachedSignatureTimestamp() ?: fallbackDailySignatureTimestamp
+            val cachedSts = ytMusic.cachedSignatureTimestamp()
+            val hadCachedSts = cachedSts != null
+            val signatureTimestamp = cachedSts ?: fallbackDailySignatureTimestamp
             // PlayTiming marks: when the player response landed and when the extractor landed,
             // against the start of this resolution, so a slow start can be split into its
             // stages and tiers in both debug and release app logs.
             val resolveStartMs = Clock.System.now().toEpochMilliseconds()
+            val hadRecentTransportFailure = NetworkCoordinator.isRecentTransportFailure(resolveStartMs)
+            val hasLoginCookie = !noLogIn && !cookie.isNullOrBlank()
             ExtractTiming.consume(videoId)
             ExtractRefusal.consume(videoId)
             var playerResponseMs = 0L
@@ -2439,7 +2455,14 @@ class YouTube {
             var bgWebRemixDeferred: Deferred<PlayerResponse>? = null
             var streamsDeferred: Deferred<List<Pair<Int, String>>>? = null
             val webRemixStatusDeferred = CompletableDeferred<PlayerResponse?>()
+            val extractorOfflineDeferred = CompletableDeferred<Unit>()
             try {
+                if (!NetworkCoordinator.isOnline || NetworkCoordinator.isRecentOfflineOrDnsError(resolveStartMs)) {
+                    throw StreamResolutionException(
+                        reason = StreamResolutionException.Reason.NO_NETWORK,
+                        message = "Offline/DNS error active before resolving $videoId",
+                    )
+                }
                 // On audio-only tracks, race the anonymous VISIONOS 1.04 fast path alongside
                 // WEB_REMIX and delay BravePipe by 700ms (or wake BravePipe immediately if VISIONOS
                 // fails earlier). When preferImmediateDirect is enabled, return the standalone
@@ -2447,12 +2470,13 @@ class YouTube {
                 // in the background.
                 val fastPathEligible = !isVideo && videoId !in directTempRejectedIds.value
                 val fastPathCooldown = fastPathEligible && !directAudioFastPath.isAvailable(resolveStartMs)
+                val fastFailOnHead403 = fastPathCooldown && hasLoginCookie
                 val useDirectFastPath = fastPathEligible && !fastPathCooldown
                 val immediateDirectActive = useDirectFastPath && preferImmediateDirect
                 directDeferred =
                     if (useDirectFastPath) {
                         CoroutineScope(coroutineContext).async(Dispatchers.IO) {
-                            fetchVisionOsAudio(videoId, cpn, preferredAudioLanguage)
+                            fetchVisionOsAudio(videoId, cpn, preferredAudioLanguage, preferredItag)
                         }
                     } else {
                         null
@@ -2526,7 +2550,17 @@ class YouTube {
                             videoId = videoId,
                             extractionId = extractionId,
                             requireVideo = isVideo,
-                        )
+                            fastFailOnHead403 = fastFailOnHead403,
+                        ).also { extracted ->
+                            // Complete offline signal ONLY on real offline state or official YouTube DNS error
+                            // (never on an isolated pipepipe.dev outage).
+                            if (extracted.isEmpty() &&
+                                (!NetworkCoordinator.isOnline ||
+                                    NetworkCoordinator.isRecentOfflineOrDnsError(Clock.System.now().toEpochMilliseconds()))
+                            ) {
+                                extractorOfflineDeferred.complete(Unit)
+                            }
+                        }
                     }
 
                 var streams: List<Pair<Int, String>> = emptyList()
@@ -2625,21 +2659,39 @@ class YouTube {
                         throw e
                     } catch (e: Exception) {
                         webRemixStatusDeferred.complete(null)
-                        if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                        val catchNowMs = Clock.System.now().toEpochMilliseconds()
+                        val isOfflineErr = DirectAudioFastPathState.isOfflineNetworkError(e)
+                        if (isOfflineErr) {
                             NetworkCoordinator.recordOfflineOrDnsError(
-                                nowMs = Clock.System.now().toEpochMilliseconds(),
+                                nowMs = catchNowMs,
                                 error = e,
                                 knownOfficialYouTubeHost = true,
                             )
-                            Logger.d(TAG, "WEB_REMIX player request offline for $videoId (${e.message}); skipping ANDROID fallback")
+                        }
+                        val isTransientErr = DirectAudioFastPathState.isTransientNetworkError(e)
+                        if (isTransientErr) {
+                            NetworkCoordinator.recordTransportFailure(catchNowMs)
+                            NetworkCoordinator.evictAllPools()
+                        }
+                        val shouldSkipAndroidFallback =
+                            isOfflineErr ||
+                                !NetworkCoordinator.isOnline ||
+                                NetworkCoordinator.isRecentOfflineOrDnsError(catchNowMs) ||
+                                extractorOfflineDeferred.isCompleted ||
+                                (isTransientErr && hadRecentTransportFailure)
+                        if (shouldSkipAndroidFallback) {
+                            Logger.d(
+                                TAG,
+                                "WEB_REMIX player request offline/blackhole for $videoId (${e.message}); skipping ANDROID fallback",
+                            )
                             directDeferred?.cancel()
                             bgWebRemixDeferred?.cancel()
                             streamsDeferred.cancel()
-                            throw playerRequestFailure(videoId, e)
-                        }
-                        if (DirectAudioFastPathState.isTransientNetworkError(e)) {
-                            NetworkCoordinator.recordTransportFailure(Clock.System.now().toEpochMilliseconds())
-                            NetworkCoordinator.evictAllPools()
+                            throw StreamResolutionException(
+                                reason = StreamResolutionException.Reason.NO_NETWORK,
+                                message = "Offline/network failure resolving $videoId: ${e.message}",
+                                cause = e,
+                            )
                         }
                         // The WEB_REMIX request itself failed (an HTTP error status, or no answer
                         // at all). One attempt with the ANDROID client before giving up: a refusal
@@ -2857,7 +2909,13 @@ class YouTube {
                     if (audioFormats.isNotEmpty()) {
                         val nonDrc = audioFormats.filterNot { it.isDrc == true }
                         val pool = nonDrc.ifEmpty { audioFormats }
-                        com.maxrave.common.ITAG.AUDIO_PLAYABLE.firstNotNullOfOrNull { target ->
+                        if (preferredItag != null) {
+                            pool.firstOrNull { it.itag == preferredItag }?.let { return it }
+                            com.maxrave.common.ITAG.highQualityTwinOf(preferredItag)?.let { twin ->
+                                pool.firstOrNull { it.itag == twin }?.let { return it }
+                            }
+                        }
+                        com.maxrave.common.ITAG.AUDIO_PROBE_ORDER.firstNotNullOfOrNull { target ->
                             pool.firstOrNull { it.itag == target }
                         }?.let { return it }
                         return pool.firstOrNull()
@@ -2900,7 +2958,13 @@ class YouTube {
                     resolved ?: return null
                     val sampleFormat = firstDirectAudioFormat(resolved)
                     val sample = sampleFormat?.url ?: return null
-                    return when (val probe = ytMusic.probeStreamUrl(sample)) {
+                    val effectiveSample =
+                        if (cpn.isNotBlank() && !sample.contains("cpn=")) {
+                            "$sample&cpn=$cpn"
+                        } else {
+                            sample
+                        }
+                    return when (val probe = ytMusic.probeStreamUrl(effectiveSample)) {
                         StreamProbeResult.Reachable -> resolved
                         is StreamProbeResult.TransportError -> {
                             if (requireVerifiedProbe) {
@@ -2929,26 +2993,68 @@ class YouTube {
                     }
                 }
 
-                val hasLoginCookie = !noLogIn && !cookie.isNullOrBlank()
                 val directRejected = videoId in directTempRejectedIds.value
                 stage = "direct_web_remix"
                 var fallbackSignatureTimestamp: Int? = null
-                var directFromTemp =
-                    if (!directRejected) {
+                var stsRetriedBeforeTemp = false
+                var directFromTemp: PlayerResponse? = null
+                if (!directRejected && !hadCachedSts && webPlayableOk && hasLoginCookie) {
+                    val realSts =
+                        withTimeoutOrNull(3_500L) {
+                            ytMusic.currentSignatureTimestamp()
+                        }?.also {
+                            fallbackSignatureTimestamp = it
+                        }
+                    if (realSts != null && realSts != signatureTimestamp) {
+                        stsRetriedBeforeTemp = true
+                        stage = "direct_web_remix_sts_retry"
+                        val retriedTemp =
+                            try {
+                                fetchPlayerResponse(
+                                    WEB_REMIX,
+                                    videoId,
+                                    playlistId,
+                                    cpn,
+                                    realSts,
+                                    setLogin = true,
+                                    timeoutMs = FALLBACK_PLAYER_REQUEST_TIMEOUT_MS,
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Logger.w(TAG, "WEB_REMIX sts retry failed for $videoId (${summarizeDirectFallbackError(e)})")
+                                null
+                            }
+                        if (retriedTemp != null && retriedTemp.playabilityStatus.status == "OK") {
+                            directFromTemp =
+                                resolveDirectOrDeciphered(
+                                    retriedTemp,
+                                    "WEB_REMIX(sts=$realSts)",
+                                    allowDirectNDecode = true,
+                                    stsUsed = realSts,
+                                )?.also {
+                                    Logger.i(TAG, "WEB_REMIX(sts=$realSts) resolved $videoId")
+                                }
+                        }
+                    }
+                }
+                if (directFromTemp == null && !directRejected) {
+                    directFromTemp =
                         resolveDirectOrDeciphered(
                             tempRes,
                             "WEB_REMIX",
                             allowDirectNDecode = true,
                             stsUsed = signatureTimestamp,
                         )
-                    } else {
-                        null
-                    }
-                if (directFromTemp == null && !directRejected && webPlayableOk && hasLoginCookie) {
+                }
+                if (directFromTemp == null && !stsRetriedBeforeTemp && !directRejected && webPlayableOk && hasLoginCookie) {
                     val realSts =
-                        ytMusic.currentSignatureTimestamp()?.also {
-                            fallbackSignatureTimestamp = it
-                        }
+                        fallbackSignatureTimestamp
+                            ?: withTimeoutOrNull(3_500L) {
+                                ytMusic.currentSignatureTimestamp()
+                            }?.also {
+                                fallbackSignatureTimestamp = it
+                            }
                     if (realSts != null && realSts != signatureTimestamp) {
                         stage = "direct_web_remix_sts_retry"
                         val retriedTemp =

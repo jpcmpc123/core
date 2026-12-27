@@ -150,6 +150,16 @@ actual class Extractor {
         requireVideo: Boolean,
         priorStreamRejected: Boolean,
         isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> =
+        newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected, fastFailOnHead403 = false, isCancelled = isCancelled)
+
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> {
         ExtractRefusal.consume(videoId)
         var audioOnlyResult: List<Pair<Int, String>>? = null
@@ -309,6 +319,13 @@ actual class Extractor {
             return pipeResult
         } catch (e: Throwable) {
             if (!NetworkCoordinator.isOnline || DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                    NetworkCoordinator.recordOfflineOrDnsError(
+                        nowMs = System.currentTimeMillis(),
+                        error = e,
+                        knownOfficialYouTubeHost = false,
+                    )
+                }
                 offlineDetected.set(true)
             } else {
                 val refusal = e.isPipeDefinitiveUnavailable()

@@ -291,6 +291,16 @@ actual class Extractor {
         priorStreamRejected: Boolean,
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> =
+        newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected, fastFailOnHead403 = false, isCancelled = isCancelled)
+
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> =
         ExtractorCallRegistry.runWithToken(extractionId, isCancelled) {
             ExtractRefusal.consume(videoId)
             val resultLock = Any()
@@ -336,6 +346,7 @@ actual class Extractor {
                         nonContentFailure = tierSawNonContentFailure,
                         offlineDetected = offlineDetected,
                         priorStreamRejected = priorStreamRejected,
+                        fastFailOnHead403 = fastFailOnHead403,
                         headHttp403Count = headHttp403Count,
                         shortCircuitedBy403 = shortCircuitedBy403,
                     )?.let {
@@ -384,6 +395,7 @@ actual class Extractor {
                                                 onOffline = onOfflineAbort,
                                                 onDefinitiveRefusal = onDefinitiveRefusalAbort,
                                                 priorStreamRejected = priorStreamRejected,
+                                                fastFailOnHead403 = fastFailOnHead403,
                                                 headHttp403Count = headHttp403Count,
                                                 shortCircuitedBy403 = shortCircuitedBy403,
                                             )
@@ -406,6 +418,7 @@ actual class Extractor {
                                                         definitiveContentRefusal = definitiveContentRefusal,
                                                         nonContentFailure = tierSawNonContentFailure,
                                                         priorStreamRejected = priorStreamRejected,
+                                                        fastFailOnHead403 = fastFailOnHead403,
                                                         headHttp403Count = headHttp403Count,
                                                         shortCircuitedBy403 = shortCircuitedBy403,
                                                     )
@@ -428,6 +441,7 @@ actual class Extractor {
                                                         definitiveContentRefusal = definitiveContentRefusal,
                                                         nonContentFailure = tierSawNonContentFailure,
                                                         priorStreamRejected = priorStreamRejected,
+                                                        fastFailOnHead403 = fastFailOnHead403,
                                                         headHttp403Count = headHttp403Count,
                                                         shortCircuitedBy403 = shortCircuitedBy403,
                                                     )
@@ -477,6 +491,7 @@ actual class Extractor {
                             definitiveContentRefusal = definitiveContentRefusal,
                             nonContentFailure = tierSawNonContentFailure,
                             priorStreamRejected = priorStreamRejected,
+                            fastFailOnHead403 = fastFailOnHead403,
                             headHttp403Count = headHttp403Count,
                             shortCircuitedBy403 = shortCircuitedBy403,
                         )?.let {
@@ -500,6 +515,7 @@ actual class Extractor {
                             definitiveContentRefusal = definitiveContentRefusal,
                             nonContentFailure = tierSawNonContentFailure,
                             priorStreamRejected = priorStreamRejected,
+                            fastFailOnHead403 = fastFailOnHead403,
                             headHttp403Count = headHttp403Count,
                             shortCircuitedBy403 = shortCircuitedBy403,
                         )?.let {
@@ -640,6 +656,7 @@ actual class Extractor {
         definitiveContentRefusal: AtomicReference<String?>? = null,
         nonContentFailure: AtomicBoolean? = null,
         priorStreamRejected: Boolean = false,
+        fastFailOnHead403: Boolean = false,
         headHttp403Count: AtomicInteger? = null,
         shortCircuitedBy403: AtomicBoolean? = null,
     ): TierExtract? {
@@ -683,7 +700,7 @@ actual class Extractor {
                 }
                 return null
             }
-            val trusted = tierPolicy.canSkipHead(tier, videoId)
+            val trusted = tierPolicy.canSkipHead(tier, videoId, priorStreamRejected)
             val headDetail: String
             val unverifiedTier: String?
             if (trusted) {
@@ -718,7 +735,7 @@ actual class Extractor {
                                 0
                             }
                         if (probeResult.httpCode == 403 &&
-                            ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected, count403)
+                            ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected, count403, fastFailOnHead403)
                         ) {
                             shortCircuitedBy403?.set(true)
                         }
@@ -731,7 +748,7 @@ actual class Extractor {
                         // UNLESS another tier or VISIONOS already got HTTP 403 on this same track.
                         val shouldBreak =
                             probeResult.httpCode != 403 ||
-                                ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(priorStreamRejected, count403)
+                                ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(priorStreamRejected, count403, fastFailOnHead403)
                         if (shouldBreak) {
                             if (tier == LOCAL_TIER) {
                                 markLocalTierBroken()
@@ -777,6 +794,13 @@ actual class Extractor {
                 !com.maxrave.common.NetworkCoordinator.isOnline ||
                     DirectAudioFastPathState.isOfflineNetworkError(e)
             if (isOffline) {
+                if (DirectAudioFastPathState.isOfflineNetworkError(e)) {
+                    com.maxrave.common.NetworkCoordinator.recordOfflineOrDnsError(
+                        nowMs = System.currentTimeMillis(),
+                        error = e,
+                        knownOfficialYouTubeHost = false,
+                    )
+                }
                 recordAttempt(videoId, attempts, "$tier:offline/${extractMs}ms", isCancelled)
                 onOffline()
                 Logger.d(TAG, "PipePipe[$tier] aborted while offline for $videoId: ${e.message}")
@@ -822,6 +846,7 @@ actual class Extractor {
         onOffline: () -> Unit = {},
         onDefinitiveRefusal: () -> Unit = {},
         priorStreamRejected: Boolean = false,
+        fastFailOnHead403: Boolean = false,
         headHttp403Count: AtomicInteger? = null,
         shortCircuitedBy403: AtomicBoolean? = null,
     ): TierExtract? {
@@ -853,7 +878,7 @@ actual class Extractor {
             }
             val headDetail: String
             val unverifiedTier: String?
-            if (tierPolicy.canSkipHead(BRAVE_TIER, videoId)) {
+            if (tierPolicy.canSkipHead(BRAVE_TIER, videoId, priorStreamRejected)) {
                 headDetail = "head=skip"
                 unverifiedTier = BRAVE_TIER
             } else {
@@ -875,7 +900,7 @@ actual class Extractor {
                         nonContentFailure?.set(true)
                         if (probeResult.httpCode == 403) {
                             val count403 = headHttp403Count?.incrementAndGet() ?: 1
-                            if (ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected, count403)) {
+                            if (ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected, count403, fastFailOnHead403)) {
                                 shortCircuitedBy403?.set(true)
                                 onDefinitiveRefusal()
                             }
@@ -930,6 +955,9 @@ actual class Extractor {
                 recordAttempt(videoId, attempts, "$BRAVE_TIER:bot_cooldown/${extractMs}ms", isCancelled)
                 Logger.w(TAG, "BravePipe hit YouTube bot check for $videoId; cooling down for 90s: ${it.message}")
             } else {
+                if (DirectAudioFastPathState.isTransientNetworkError(it)) {
+                    com.maxrave.common.NetworkCoordinator.recordTransportFailure(System.currentTimeMillis())
+                }
                 val typedContentError = it.isBraveTypedPerTrackContentError()
                 val definitiveReason = it.isBraveDefinitiveUnavailable()
                 if (typedContentError || DirectAudioFastPathState.isPerTrackContentError(it)) {

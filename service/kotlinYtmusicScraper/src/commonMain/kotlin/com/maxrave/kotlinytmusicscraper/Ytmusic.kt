@@ -337,7 +337,9 @@ class Ytmusic {
         isCancelled: () -> Boolean = { false },
         requireVideo: Boolean = true,
         priorStreamRejected: Boolean = false,
-    ): List<Pair<Int, String>> = extractor.newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected, isCancelled)
+        fastFailOnHead403: Boolean = false,
+    ): List<Pair<Int, String>> =
+        extractor.newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected, fastFailOnHead403, isCancelled)
 
     fun cancelExtraction(extractionId: Long) = extractor.cancelExtraction(extractionId)
 

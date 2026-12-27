@@ -982,16 +982,23 @@ internal object DirectAudioFastPathParser {
     }
 
     /**
-     * Picks the highest-priority playable audio URL for a HEAD health probe, respecting
-     * [preferredAudioLanguage] track ordering.
+     * Picks the highest-priority playable audio URL for a reachability probe, aligning with the
+     * player's [preferredItag] (and [ITAG.AUDIO_PROBE_ORDER] fallback) plus [preferredAudioLanguage].
      */
     fun pickHeadProbeUrl(
         streams: List<Pair<Int, String>>,
         preferredAudioLanguage: String? = null,
+        preferredItag: Int? = null,
     ): String? {
         if (streams.isEmpty()) return null
         val ordered = streams.orderByAudioTrack(preferredAudioLanguage)
-        return ITAG.AUDIO_PLAYABLE.firstNotNullOfOrNull { target ->
+        if (preferredItag != null) {
+            ordered.firstOrNull { it.first == preferredItag }?.second?.let { return it }
+            ITAG.highQualityTwinOf(preferredItag)?.let { twin ->
+                ordered.firstOrNull { it.first == twin }?.second?.let { return it }
+            }
+        }
+        return ITAG.AUDIO_PROBE_ORDER.firstNotNullOfOrNull { target ->
             ordered.firstOrNull { it.first == target }?.second
         } ?: ordered.firstOrNull()?.second
     }

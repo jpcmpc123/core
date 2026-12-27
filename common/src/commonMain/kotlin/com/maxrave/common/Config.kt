@@ -325,6 +325,20 @@ object ITAG {
     /** Broad playable set for extractors so fallback audio (e.g. itag 140 M4A) is not discarded. */
     val AUDIO_PLAYABLE: Set<Int> = AUDIO + setOf(AUDIO_AAC_LOW, AUDIO_AAC_MEDIUM, AUDIO_OPUS_ALT)
 
+    /**
+     * Preferred probe order aligned with `selectBestAudioFormat` (251/140 before 250/139) so
+     * stream reachability probes validate the same itag tier the player actually selects.
+     */
+    val AUDIO_PROBE_ORDER: List<Int> =
+        listOf(
+            AUDIO_OPUS_MEDIUM,
+            AUDIO_AAC_MEDIUM,
+            AUDIO_OPUS_HIGH,
+            AUDIO_AAC_HIGH,
+            AUDIO_OPUS_LOW,
+            AUDIO_AAC_LOW,
+        )
+
     /** Every adaptive video itag the app knows how to play. */
     val VIDEO: Set<Int> = setOf(VIDEO_1080P, VIDEO_720P, VIDEO_360P)
 

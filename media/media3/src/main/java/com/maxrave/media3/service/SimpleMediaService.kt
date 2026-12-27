@@ -72,6 +72,7 @@ internal class SimpleMediaService :
     override fun onCreate() {
         super.onCreate()
         Logger.w("Service", "Simple Media Service Created")
+        simpleMediaServiceHandler.onServiceCreated()
         castHandoffManager
 
         setMediaNotificationProvider(

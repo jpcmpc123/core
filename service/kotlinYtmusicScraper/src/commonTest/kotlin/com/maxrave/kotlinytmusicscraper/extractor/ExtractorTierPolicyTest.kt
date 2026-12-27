@@ -113,4 +113,31 @@ class ExtractorTierPolicyTest {
         assertTrue(ExtractorTierPolicy.shouldShortCircuitHead403(priorStreamRejected = false, head403Count = 2))
         assertFalse(ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(priorStreamRejected = false, head403Count = 2))
     }
+
+    @Test
+    fun canSkipHeadReturnsFalseWhenPriorStreamRejectedEvenIfTierTrusted() {
+        var now = 1_000L
+        val policy = ExtractorTierPolicy(nowMs = { now })
+        policy.onHeadOk("brave")
+        assertTrue(policy.canSkipHead("brave", "0CS5G7lhg8c", priorStreamRejected = false))
+        assertFalse(policy.canSkipHead("brave", "0CS5G7lhg8c", priorStreamRejected = true))
+    }
+
+    @Test
+    fun fastFailOnHead403ShortCircuitsFirst403WithoutMarkingTierBroken() {
+        assertTrue(
+            ExtractorTierPolicy.shouldShortCircuitHead403(
+                priorStreamRejected = false,
+                head403Count = 1,
+                fastFailOnHead403 = true,
+            ),
+        )
+        assertFalse(
+            ExtractorTierPolicy.shouldMarkTierBrokenAfterHead403(
+                priorStreamRejected = false,
+                head403Count = 1,
+                fastFailOnHead403 = true,
+            ),
+        )
+    }
 }

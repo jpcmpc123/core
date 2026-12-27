@@ -457,13 +457,25 @@ private fun provideResolvingDataSourceFactory(
                 val resolvedUrl =
                     if (isBackgroundPreResolve) {
                         transportRecoveryMutex.withLock {
-                            if (!NetworkCoordinator.isOnline) {
+                            val bgStartMs = System.currentTimeMillis()
+                            if (!NetworkCoordinator.isOnline || NetworkCoordinator.isRecentOfflineOrDnsError(bgStartMs)) {
                                 offlineDetected = true
                                 null
                             } else {
                                 attemptStreamResolve(PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS).also { url ->
-                                    if (url == null && streamRepository.consumeLastOfflineError(videoId)) {
-                                        offlineDetected = true
+                                    if (url == null) {
+                                        val nowAfterBgMs = System.currentTimeMillis()
+                                        if (streamRepository.consumeLastOfflineError(videoId) ||
+                                            !NetworkCoordinator.isOnline ||
+                                            NetworkCoordinator.isRecentOfflineOrDnsError(nowAfterBgMs) ||
+                                            (
+                                                nowAfterBgMs - bgStartMs >= PRIMARY_RESOLVE_ATTEMPT_TIMEOUT_MS - 250L &&
+                                                    NetworkCoordinator.isRecentTransportFailure(nowAfterBgMs)
+                                            )
+                                        ) {
+                                            NetworkCoordinator.evictAllPools()
+                                            offlineDetected = true
+                                        }
                                     }
                                 }
                             }

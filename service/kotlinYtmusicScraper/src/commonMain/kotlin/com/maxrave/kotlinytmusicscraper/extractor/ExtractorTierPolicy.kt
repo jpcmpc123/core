@@ -37,7 +37,8 @@ internal class ExtractorTierPolicy(
     fun canSkipHead(
         tier: String,
         videoId: String,
-    ): Boolean = policyFor(tier).canSkipHead(videoId)
+        priorStreamRejected: Boolean = false,
+    ): Boolean = !priorStreamRejected && policyFor(tier).canSkipHead(videoId)
 
     fun onHeadOk(tier: String) {
         policyFor(tier).onHeadOk()
@@ -151,20 +152,24 @@ internal class ExtractorTierPolicy(
 
         /**
          * Returns true when extractor fallback tiers should abort early after HTTP 403 HEAD
-         * rejections and hand control back to direct InnerTube fallback (`IOS_PRODUCER`, etc.).
+         * rejections and hand control back to direct InnerTube fallback (`WEB_REMIX`/`IOS_PRODUCER`).
+         * [fastFailOnHead403] is set when `VISIONOS` is already in cooldown and an authenticated
+         * direct fallback is available, cutting wasted `pipepipe.dev` round-trips.
          */
         fun shouldShortCircuitHead403(
             priorStreamRejected: Boolean,
             head403Count: Int,
-        ): Boolean = (priorStreamRejected && head403Count >= 1) || head403Count >= 2
+            fastFailOnHead403: Boolean = false,
+        ): Boolean = ((priorStreamRejected || fastFailOnHead403) && head403Count >= 1) || head403Count >= 2
 
         /**
          * Returns true only when an HTTP 403 HEAD rejection looks isolated to one extractor tier
-         * rather than a per-track restriction already seen by `VISIONOS` or another extractor tier.
+         * rather than a per-track/session restriction already seen by `VISIONOS` or another tier.
          */
         fun shouldMarkTierBrokenAfterHead403(
             priorStreamRejected: Boolean,
             head403Count: Int,
-        ): Boolean = !priorStreamRejected && head403Count <= 1
+            fastFailOnHead403: Boolean = false,
+        ): Boolean = !priorStreamRejected && !fastFailOnHead403 && head403Count <= 1
     }
 }

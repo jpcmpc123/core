@@ -841,4 +841,35 @@ class DirectAudioFastPathTest {
         assertFalse(state.recordHeadRejected("track2", 5 * min + 1))
         assertTrue(state.isAvailable(5 * min + 1))
     }
+
+    @Test
+    fun pickHeadProbeUrlPrefersRequestedItagAndHighQualityOrderOverItag250() {
+        val streams =
+            listOf(
+                250 to "https://rr1.googlevideo.com/videoplayback?itag=250",
+                140 to "https://rr1.googlevideo.com/videoplayback?itag=140",
+                251 to "https://rr1.googlevideo.com/videoplayback?itag=251",
+            )
+        // Without explicit preferredItag, AUDIO_PROBE_ORDER picks 251 before 140 and 250.
+        assertEquals(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            DirectAudioFastPathParser.pickHeadProbeUrl(streams, preferredAudioLanguage = null),
+        )
+        // Explicit preferredItag=140 probes 140 directly.
+        assertEquals(
+            "https://rr1.googlevideo.com/videoplayback?itag=140",
+            DirectAudioFastPathParser.pickHeadProbeUrl(streams, preferredAudioLanguage = null, preferredItag = 140),
+        )
+        // Explicit high-quality twin fallback (774 -> 141) when present.
+        val premiumStreams =
+            listOf(
+                250 to "https://rr1.googlevideo.com/videoplayback?itag=250",
+                141 to "https://rr1.googlevideo.com/videoplayback?itag=141",
+                251 to "https://rr1.googlevideo.com/videoplayback?itag=251",
+            )
+        assertEquals(
+            "https://rr1.googlevideo.com/videoplayback?itag=141",
+            DirectAudioFastPathParser.pickHeadProbeUrl(premiumStreams, preferredAudioLanguage = null, preferredItag = 774),
+        )
+    }
 }

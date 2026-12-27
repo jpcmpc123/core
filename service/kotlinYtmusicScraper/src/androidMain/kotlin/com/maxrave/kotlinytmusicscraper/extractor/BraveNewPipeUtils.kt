@@ -39,7 +39,8 @@ internal fun updateStreamHealthCheckProxy(proxy: Proxy?) {
  * [StreamProbeResult] differentiating genuine HTTP rejections from transient 4G timeouts.
  */
 internal fun List<Pair<Int, String>>.headCheckTarget(): Pair<Int, String>? =
-    ITAG.AUDIO_PLAYABLE.firstNotNullOfOrNull { target -> firstOrNull { it.first == target } }
+    ITAG.AUDIO_PROBE_ORDER.firstNotNullOfOrNull { target -> firstOrNull { it.first == target } }
+        ?: firstOrNull { it.first in ITAG.AUDIO_PLAYABLE }
         ?: firstOrNull { it.first in ITAG.VIDEO }
 
 internal fun List<Pair<Int, String>>.probeRandomStream(trackRegistry: Boolean = true): StreamProbeResult {
@@ -49,7 +50,9 @@ internal fun List<Pair<Int, String>>.probeRandomStream(trackRegistry: Boolean = 
     val request =
         okhttp3.Request
             .Builder()
-            .head()
+            .get()
+            .header("Range", "bytes=0-1023")
+            .header("User-Agent", YouTubeClient.USER_AGENT_WEB)
             .url(candidate.second)
             .build()
     val call = streamHealthCheckClient.newCall(request)

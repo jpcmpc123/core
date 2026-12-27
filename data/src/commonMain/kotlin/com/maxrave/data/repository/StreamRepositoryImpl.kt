@@ -772,6 +772,7 @@ internal class StreamRepositoryImpl(
                         backgroundScope = backgroundScope,
                         registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
                         onBackgroundTrackingUpdate = onBgTrackingUpdate,
+                        preferredItag = itag,
                     )
                 val effectivePlayerResult =
                     if (primaryPlayerResult.isFailure && initialResolveId != videoId) {
@@ -816,6 +817,7 @@ internal class StreamRepositoryImpl(
                                 backgroundScope = backgroundScope,
                                 registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
                                 onBackgroundTrackingUpdate = onBgTrackingUpdate,
+                                preferredItag = itag,
                             )
                         }
                     } else {
@@ -888,6 +890,7 @@ internal class StreamRepositoryImpl(
                                                     backgroundScope = backgroundScope,
                                                     registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
                                                     onBackgroundTrackingUpdate = onBgTrackingUpdate,
+                                                    preferredItag = itag,
                                                 ).onSuccess { atvData ->
                                                     val atvDur = atvData.second.videoDetails?.lengthSeconds?.toIntOrNull()
                                                     Logger.i(

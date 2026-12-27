@@ -46,6 +46,15 @@ expect class Extractor() {
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>>
 
+    fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>>
+
     fun cancelExtraction(extractionId: Long)
 
     /**

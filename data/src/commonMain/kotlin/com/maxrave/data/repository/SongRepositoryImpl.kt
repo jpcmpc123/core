@@ -57,6 +57,8 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.minus
 import kotlinx.datetime.toInstant
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import org.koin.mp.KoinPlatform.getKoin
 import kotlin.math.pow
 import kotlin.time.Clock
@@ -65,17 +67,102 @@ import kotlin.time.ExperimentalTime
 private const val TAG = "SongRepositoryImpl"
 private const val COMMENTS_TAG = "Comments"
 private const val SONG_INFO_CIRCUIT_TTL_MS = 30_000L
+private const val SONG_INFO_NEGATIVE_CACHE_TTL_MS = 15 * 60 * 1000L
+private const val SONG_INFO_NEGATIVE_CACHE_MAX = 128
+
+internal class SongInfoHealthGuard(
+    private val circuitTtlMs: Long = SONG_INFO_CIRCUIT_TTL_MS,
+    private val negativeCacheTtlMs: Long = SONG_INFO_NEGATIVE_CACHE_TTL_MS,
+    private val maxNegativeEntries: Int = SONG_INFO_NEGATIVE_CACHE_MAX,
+) {
+    private val lock = Any()
+    private var consecutiveTimeouts: Int = 0
+    private var circuitOpenUntilMs: Long = 0L
+    private val negativeCacheUntilMs = LinkedHashMap<String, Long>()
+
+    fun isCircuitOpen(nowMs: Long): Boolean =
+        synchronized(lock) { nowMs < circuitOpenUntilMs }
+
+    fun isTrackNegativelyCached(
+        videoId: String,
+        nowMs: Long,
+    ): Boolean {
+        if (videoId.isBlank()) return false
+        return synchronized(lock) {
+            val until = negativeCacheUntilMs[videoId] ?: return false
+            if (nowMs < until) {
+                true
+            } else {
+                negativeCacheUntilMs.remove(videoId)
+                false
+            }
+        }
+    }
+
+    fun recordSuccess(videoId: String) {
+        synchronized(lock) {
+            consecutiveTimeouts = 0
+            circuitOpenUntilMs = 0L
+            negativeCacheUntilMs.remove(videoId)
+        }
+    }
+
+    fun recordFailure(
+        videoId: String,
+        isOfflineOrDns: Boolean,
+        isTransient: Boolean,
+        recordedOfficialDns: Boolean,
+        nowMs: Long,
+    ) {
+        synchronized(lock) {
+            if (isOfflineOrDns) {
+                if (recordedOfficialDns) {
+                    circuitOpenUntilMs = maxOf(circuitOpenUntilMs, nowMs + circuitTtlMs)
+                }
+                return
+            }
+            if (isTransient) {
+                val count = ++consecutiveTimeouts
+                if (count >= 2) {
+                    consecutiveTimeouts = 0
+                    circuitOpenUntilMs = maxOf(circuitOpenUntilMs, nowMs + circuitTtlMs)
+                }
+            }
+            if (videoId.isNotBlank()) {
+                negativeCacheUntilMs.remove(videoId)
+                negativeCacheUntilMs[videoId] = nowMs + negativeCacheTtlMs
+                while (negativeCacheUntilMs.size > maxNegativeEntries) {
+                    val eldest = negativeCacheUntilMs.keys.firstOrNull() ?: break
+                    negativeCacheUntilMs.remove(eldest)
+                }
+            }
+        }
+    }
+
+    /** Clears circuit breaker and all negative entries when network is restored or switched. */
+    fun onNetworkRestoredOrSwitched() {
+        synchronized(lock) {
+            consecutiveTimeouts = 0
+            circuitOpenUntilMs = 0L
+            negativeCacheUntilMs.clear()
+        }
+    }
+}
 
 internal class SongRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
 ) : SongRepository {
+    private val songInfoHealthGuard = SongInfoHealthGuard()
+    private val songInfoSemaphore = kotlinx.coroutines.sync.Semaphore(2)
+    private val songInfoInFlightMutex = kotlinx.coroutines.sync.Mutex()
+    private val songInfoInFlight = HashMap<String, kotlinx.coroutines.CompletableDeferred<SongInfoEntity?>>()
+
     init {
         NetworkCoordinator.registerNetworkListener { online, switched ->
             if (online || switched) {
-                songInfoConsecutiveTimeouts = 0
-                songInfoCircuitOpenUntilMs = 0L
+                songInfoHealthGuard.onNetworkRestoredOrSwitched()
             }
         }
     }
@@ -542,35 +629,30 @@ internal class SongRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
-    @kotlin.concurrent.Volatile
-    private var songInfoConsecutiveTimeouts: Int = 0
-
-    @kotlin.concurrent.Volatile
-    private var songInfoCircuitOpenUntilMs: Long = 0L
-
-    private fun isSongInfoCircuitOpen(nowMs: Long): Boolean = nowMs < songInfoCircuitOpenUntilMs
-
-    private fun recordSongInfoSuccess() {
-        songInfoConsecutiveTimeouts = 0
-        songInfoCircuitOpenUntilMs = 0L
+    private fun recordSongInfoSuccess(videoId: String) {
+        songInfoHealthGuard.recordSuccess(videoId)
         NetworkCoordinator.clearOfflineOrDnsError()
     }
 
     private fun recordSongInfoFailure(
+        videoId: String,
         error: Throwable,
         nowMs: Long,
     ) {
-        if (NetworkCoordinator.isOfflineNetworkError(error)) {
-            if (NetworkCoordinator.recordOfflineOrDnsError(nowMs, error, knownOfficialYouTubeHost = true)) {
-                songInfoCircuitOpenUntilMs = maxOf(songInfoCircuitOpenUntilMs, nowMs + SONG_INFO_CIRCUIT_TTL_MS)
+        val isOfflineOrDns = NetworkCoordinator.isOfflineNetworkError(error)
+        val recordedOfficialDns =
+            if (isOfflineOrDns) {
+                NetworkCoordinator.recordOfflineOrDnsError(nowMs, error, knownOfficialYouTubeHost = true)
+            } else {
+                false
             }
-        } else if (NetworkCoordinator.isTransientNetworkError(error)) {
-            val count = ++songInfoConsecutiveTimeouts
-            if (count >= 2) {
-                songInfoConsecutiveTimeouts = 0
-                songInfoCircuitOpenUntilMs = maxOf(songInfoCircuitOpenUntilMs, nowMs + SONG_INFO_CIRCUIT_TTL_MS)
-            }
-        }
+        songInfoHealthGuard.recordFailure(
+            videoId = videoId,
+            isOfflineOrDns = isOfflineOrDns,
+            isTransient = NetworkCoordinator.isTransientNetworkError(error),
+            recordedOfficialDns = recordedOfficialDns,
+            nowMs = nowMs,
+        )
     }
 
     @OptIn(ExperimentalTime::class)
@@ -589,55 +671,97 @@ internal class SongRepositoryImpl(
             val nowMs = Clock.System.now().toEpochMilliseconds()
             if (!NetworkCoordinator.isOnline ||
                 NetworkCoordinator.isRecentOfflineOrDnsError(nowMs) ||
-                isSongInfoCircuitOpen(nowMs)
+                songInfoHealthGuard.isCircuitOpen(nowMs) ||
+                songInfoHealthGuard.isTrackNegativelyCached(id, nowMs)
             ) {
-                Logger.d(TAG, "getSongInfo skipped for $id (offline/DNS circuit open)")
+                Logger.d(TAG, "getSongInfo skipped for $id (offline/circuit/negative-cache)")
                 if (cached == null) {
                     emit(null)
                 }
                 return@flow
             }
-            runCatching {
-                youTube
-                    .getSongInfo(id)
-                    .onSuccess { songInfo ->
-                        recordSongInfoSuccess()
-                        val song =
-                            SongInfoEntity(
-                                videoId = songInfo.videoId,
-                                author = songInfo.author,
-                                authorId = songInfo.authorId,
-                                authorThumbnail = songInfo.authorThumbnail,
-                                description = songInfo.description,
-                                uploadDate = songInfo.uploadDate,
-                                subscribers = songInfo.subscribers,
-                                viewCount = songInfo.viewCount,
-                                like = songInfo.like,
-                                dislike = songInfo.dislike,
-                            )
-                        emit(song)
-                        insertSongInfo(song)
-                    }.onFailure { error ->
-                        if (error is CancellationException) throw error
-                        recordSongInfoFailure(error, Clock.System.now().toEpochMilliseconds())
-                        if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(error)) {
-                            Logger.d(TAG, "getSongInfo offline/DNS error for $id: ${error.message}")
-                        } else {
-                            Logger.w(TAG, "getSongInfo failed for $id: ${error.message}")
-                        }
-                        if (cached == null) {
-                            emit(getSongInfoEntity(videoId).lastOrNull())
-                        }
+            var ownerDeferred: kotlinx.coroutines.CompletableDeferred<SongInfoEntity?>? = null
+            val existingDeferred =
+                songInfoInFlightMutex.withLock {
+                    songInfoInFlight[id] ?: kotlinx.coroutines.CompletableDeferred<SongInfoEntity?>().also { created ->
+                        songInfoInFlight[id] = created
+                        ownerDeferred = created
                     }
-            }.onFailure { error ->
-                if (error is CancellationException) throw error
+                }
+            val owner = ownerDeferred
+            if (owner == null) {
+                val sharedResult = runCatching { existingDeferred.await() }.getOrNull()
+                if (sharedResult != null) {
+                    emit(sharedResult)
+                } else if (cached == null) {
+                    emit(null)
+                }
+                return@flow
+            }
+            var fetched: SongInfoEntity? = null
+            try {
+                songInfoSemaphore.withPermit {
+                    youTube
+                        .getSongInfo(id)
+                        .onSuccess { songInfo ->
+                            recordSongInfoSuccess(id)
+                            val song =
+                                SongInfoEntity(
+                                    videoId = songInfo.videoId,
+                                    author = songInfo.author,
+                                    authorId = songInfo.authorId,
+                                    authorThumbnail = songInfo.authorThumbnail,
+                                    description = songInfo.description,
+                                    uploadDate = songInfo.uploadDate,
+                                    subscribers = songInfo.subscribers,
+                                    viewCount = songInfo.viewCount,
+                                    like = songInfo.like,
+                                    dislike = songInfo.dislike,
+                                )
+                            fetched = song
+                            insertSongInfo(song)
+                        }.onFailure { error ->
+                            if (error is CancellationException) throw error
+                            recordSongInfoFailure(id, error, Clock.System.now().toEpochMilliseconds())
+                            if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(error)) {
+                                Logger.d(TAG, "getSongInfo offline/DNS error for $id: ${error.message}")
+                            } else {
+                                Logger.w(TAG, "getSongInfo failed for $id: ${error.message}")
+                            }
+                        }
+                }
+                owner.complete(fetched)
+                if (fetched != null) {
+                    emit(fetched)
+                } else if (cached == null) {
+                    emit(getSongInfoEntity(videoId).lastOrNull())
+                }
+            } catch (e: CancellationException) {
+                owner.cancel(e)
+                throw e
+            } catch (e: Exception) {
+                owner.complete(null)
+                if (cached == null) {
+                    emit(null)
+                }
+            } finally {
+                songInfoInFlightMutex.withLock {
+                    if (songInfoInFlight[id] === owner) {
+                        songInfoInFlight.remove(id)
+                    }
+                }
             }
         }.flowOn(Dispatchers.IO)
 
+    @OptIn(ExperimentalTime::class)
     override suspend fun getLikeStatus(videoId: String): Flow<YouTubeLikeStatus> =
         flow {
-            if (!NetworkCoordinator.isOnline) {
-                Logger.d(TAG, "getLikeStatus skipped for $videoId while offline")
+            val nowMs = Clock.System.now().toEpochMilliseconds()
+            if (!NetworkCoordinator.isOnline ||
+                NetworkCoordinator.isRecentOfflineOrDnsError(nowMs) ||
+                songInfoHealthGuard.isCircuitOpen(nowMs)
+            ) {
+                Logger.d(TAG, "getLikeStatus skipped for $videoId (offline/DNS/circuit open)")
                 emit(YouTubeLikeStatus.INDIFFERENT)
                 return@flow
             }
@@ -654,6 +778,13 @@ internal class SongRepositoryImpl(
                         )
                     }.onFailure {
                         if (it is CancellationException) throw it
+                        if (NetworkCoordinator.isOfflineNetworkError(it)) {
+                            NetworkCoordinator.recordOfflineOrDnsError(
+                                nowMs = Clock.System.now().toEpochMilliseconds(),
+                                error = it,
+                                knownOfficialYouTubeHost = true,
+                            )
+                        }
                         if (!NetworkCoordinator.isOnline || NetworkCoordinator.isOfflineNetworkError(it)) {
                             Logger.d(TAG, "getLikeStatus offline/DNS error for $videoId: ${it.message}")
                         } else {

@@ -2182,8 +2182,8 @@ class JvmMediaPlayerHandlerImpl(
                     )
             if (track.artists.isNullOrEmpty()) {
                 songRepository
-                    .getSongInfo(track.videoId)
-                    .lastOrNull()
+                    .getSongInfoEntity(track.videoId)
+                    .firstOrNull()
                     .let { songInfo ->
                         if (songInfo != null) {
                             catalogMetadata.add(
@@ -2327,7 +2327,7 @@ class JvmMediaPlayerHandlerImpl(
                         )
                 if (downloaded == 1) {
                     if (track.artists.isNullOrEmpty()) {
-                        songRepository.getSongInfo(track.videoId).lastOrNull().let { songInfo ->
+                        songRepository.getSongInfoEntity(track.videoId).firstOrNull().let { songInfo ->
                             if (songInfo != null) {
                                 val mediaItem =
                                     GenericMediaItem(
@@ -2401,9 +2401,9 @@ class JvmMediaPlayerHandlerImpl(
                     val artistName: String = track.artists.toListName().connectArtists()
                     if (track.artists.isNullOrEmpty()) {
                         songRepository
-                            .getSongInfo(track.videoId)
+                            .getSongInfoEntity(track.videoId)
                             .cancellable()
-                            .lastOrNull()
+                            .firstOrNull()
                             .let { songInfo ->
                                 if (songInfo != null) {
                                     catalogMetadata.add(
@@ -2544,7 +2544,7 @@ class JvmMediaPlayerHandlerImpl(
                 )
         if ((player.currentMediaItemIndex + 1 in 0..queueData.value.data.listTracks.size)) {
             if (track.artists.isNullOrEmpty()) {
-                songRepository.getSongInfo(track.videoId).cancellable().lastOrNull().let { songInfo ->
+                songRepository.getSongInfoEntity(track.videoId).cancellable().firstOrNull().let { songInfo ->
                     if (songInfo != null) {
                         val withArtist =
                             track.copy(

@@ -1142,6 +1142,9 @@ internal class CrossfadeExoPlayerAdapter(
                     val errorVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
                     if (errorVideoId != null) {
                         Logger.w(TAG, "Play: reloading current track from ERROR state")
+                        if (NetworkCoordinator.isOnline && isNetworkConnected()) {
+                            NetworkCoordinator.clearOfflineOrDnsError()
+                        }
                         internalPlayWhenReady = true
                         retryCount = 0
                         retryVideoId = null
@@ -4604,8 +4607,12 @@ internal class CrossfadeExoPlayerAdapter(
                 if (com.maxrave.common.isLocalDeviceAudioId(videoId)) return
                 if (error.isUnrecoverableStreamFailure() || !error.isRetryableSourceError() || attempts >= maxRetryCount) return
                 if (precachedPlayers[videoId]?.player !== player) return
-                if (!isNetworkConnected()) {
-                    Logger.d(TAG, "Skipping precache retry for $videoId while offline")
+                if (error.isOfflineStreamFailure() ||
+                    !NetworkCoordinator.isOnline ||
+                    NetworkCoordinator.isRecentOfflineOrDnsError(System.currentTimeMillis()) ||
+                    !isNetworkConnected()
+                ) {
+                    Logger.d(TAG, "Skipping precache retry for $videoId while offline/DNS-errored")
                     return
                 }
                 attempts++
