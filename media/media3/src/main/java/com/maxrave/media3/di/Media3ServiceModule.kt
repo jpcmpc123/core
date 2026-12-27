@@ -839,7 +839,10 @@ private fun provideHttpDataSourceFactory(
     return DefaultDataSource.Factory(
         context,
         OkHttpDataSource.Factory(client)
-            .setUserAgent(com.maxrave.kotlinytmusicscraper.models.YouTubeClient.USER_AGENT_WEB),
+            // Keep in sync with YouTubeClient.USER_AGENT_WEB (:media3 does not depend on :kotlinYtmusicScraper)
+            .setUserAgent(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+            ),
     )
 }
 
