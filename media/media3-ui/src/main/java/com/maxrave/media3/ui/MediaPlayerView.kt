@@ -107,8 +107,10 @@ fun MediaPlayerView(
 
     val currentOnDefinitiveFailure by rememberUpdatedState(onDefinitiveUrlFailure)
     val currentOnFirstFrame by rememberUpdatedState(onFirstFrame)
+    val currentUrl by rememberUpdatedState(url)
 
     val resolvedUrl = remember(url, preloader) { preloader?.resolvePlaybackUrl(url) ?: url }
+    val currentResolvedUrl by rememberUpdatedState(resolvedUrl)
 
     val exoPlayer =
         if (useSharedHost) {
@@ -131,8 +133,18 @@ fun MediaPlayerView(
                         .setCacheReadDataSourceFactory(downStreamFactory)
                         .setUpstreamDataSourceFactory(upstreamFactory)
                         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                val trackSelector =
+                    androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).apply {
+                        parameters =
+                            buildUponParameters()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                                .setMaxVideoSize(1080, 1920)
+                                .build()
+                    }
                 ExoPlayer
                     .Builder(context)
+                    .setWakeMode(C.WAKE_MODE_NONE)
+                    .setTrackSelector(trackSelector)
                     .setLoadControl(
                         DefaultLoadControl
                             .Builder()
@@ -189,16 +201,25 @@ fun MediaPlayerView(
         }
     }
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+
     // Bind media and lifecycle for shared host vs standalone view.
+    // Guarded by Lifecycle.State.STARTED so background track changes while the screen is off
+    // never re-arm or start a hardware video MediaCodec; ON_START below re-attaches currentUrl.
     if (useSharedHost) {
         LaunchedEffect(url) {
-            AnimatedArtworkPlayerHost.attach(
-                context = context,
-                canvasCache = canvasCache,
-                preloader = preloader,
-                url = url,
-                onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
-            )
+            val isStarted =
+                lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            if (isStarted) {
+                AnimatedArtworkPlayerHost.onAppStarted()
+                AnimatedArtworkPlayerHost.attach(
+                    context = context,
+                    canvasCache = canvasCache,
+                    preloader = preloader,
+                    url = url,
+                    onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
+                )
+            }
         }
         DisposableEffect(Unit) {
             onDispose {
@@ -207,23 +228,28 @@ fun MediaPlayerView(
         }
     } else {
         LaunchedEffect(resolvedUrl) {
-            exoPlayer.setMediaItem(MediaItem.fromUri(resolvedUrl))
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = true
-            exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
+            val isStarted =
+                lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            if (isStarted && resolvedUrl.isNotBlank()) {
+                exoPlayer.setMediaItem(MediaItem.fromUri(resolvedUrl))
+                exoPlayer.prepare()
+                exoPlayer.playWhenReady = true
+                exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
+            }
         }
         DisposableEffect(exoPlayer) {
             onDispose {
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+                exoPlayer.clearVideoSurface()
                 exoPlayer.release()
             }
         }
     }
 
-    // Pause standalone views (e.g. ArtistScreen) on ON_STOP and resume on ON_START;
-    // the shared NowPlaying host observes ON_STOP/ON_START at the root in AnimatedArtworkHostWarmupEffect,
-    // and resumes playback here if the player stayed open across ON_STOP -> ON_START.
-    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, exoPlayer, useSharedHost, url) {
+    // Release video MediaCodec strictly on ON_STOP and re-attach the latest URL on ON_START
+    // (including when the track changed in background while the screen was off).
+    DisposableEffect(lifecycleOwner, exoPlayer, useSharedHost) {
         val observer =
             androidx.lifecycle.LifecycleEventObserver { _, event ->
                 when (event) {
@@ -231,19 +257,35 @@ fun MediaPlayerView(
                         keepScreenOn = false
                         if (!useSharedHost) {
                             exoPlayer.playWhenReady = false
+                            exoPlayer.stop()
+                            exoPlayer.clearMediaItems()
+                            exoPlayer.clearVideoSurface()
                         }
                     }
                     androidx.lifecycle.Lifecycle.Event.ON_START -> {
                         if (useSharedHost) {
-                            AnimatedArtworkPlayerHost.attach(
-                                context = context,
-                                canvasCache = canvasCache,
-                                preloader = preloader,
-                                url = url,
-                                onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
-                            )
+                            AnimatedArtworkPlayerHost.onAppStarted()
+                            val latestUrl = currentUrl
+                            if (com.maxrave.domain.data.player.AnimatedArtworkLifecyclePolicy.shouldReattachOnStart(
+                                    isAppForeground = true,
+                                    url = latestUrl,
+                                )
+                            ) {
+                                AnimatedArtworkPlayerHost.attach(
+                                    context = context,
+                                    canvasCache = canvasCache,
+                                    preloader = preloader,
+                                    url = latestUrl,
+                                    onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
+                                )
+                            }
                         } else {
-                            exoPlayer.playWhenReady = true
+                            val latestResolved = currentResolvedUrl
+                            if (latestResolved.isNotBlank()) {
+                                exoPlayer.setMediaItem(MediaItem.fromUri(latestResolved))
+                                exoPlayer.prepare()
+                                exoPlayer.playWhenReady = true
+                            }
                         }
                     }
                     else -> Unit
@@ -334,6 +376,7 @@ fun AnimatedArtworkHostWarmupEffect(
                     }
                     androidx.lifecycle.Lifecycle.Event.ON_START -> {
                         isForeground = true
+                        AnimatedArtworkPlayerHost.onAppStarted()
                     }
                     else -> Unit
                 }

@@ -838,35 +838,51 @@ internal class DownloadUtils(
                 }
             }
         }
-        // Lightweight stall watchdog: only runs while Media3 reports active downloads.
-        coroutineScope.launch {
-            val tracker = DownloadStallTracker()
-            while (true) {
-                delay(DOWNLOAD_STALL_CHECK_INTERVAL_MS)
-                val active = downloadManager.currentDownloads
-                if (active.isEmpty()) {
-                    tracker.retainActive(emptySet())
-                    continue
-                }
-                val activeIds = active.mapTo(HashSet(active.size)) { it.request.id }
-                tracker.retainActive(activeIds)
-                if (!NetworkCoordinator.isOnline) continue
-                for (dl in active) {
-                    if (dl.state != Download.STATE_DOWNLOADING) continue
-                    val stalled = tracker.recordProgress(dl.request.id, dl.bytesDownloaded)
-                    if (stalled) {
-                        val songId = dl.request.id.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                        Logger.w(
-                            "Download",
-                            "Download stalled for ${dl.request.id} at ${dl.bytesDownloaded}/${dl.contentLength} bytes; aborting for session",
-                        )
-                        tracker.clear(dl.request.id)
-                        recordPermanentFailure(songId, "download stalled")
-                        runCatching { downloadManager.removeDownload(dl.request.id) }
+        // Lightweight stall watchdog: runs ONLY while Media3 has active downloads (0 wakeups when idle).
+        val stallWatchdogLock = Any()
+        var stallWatchdogJob: Job? = null
+        fun ensureStallWatchdogRunning() {
+            synchronized(stallWatchdogLock) {
+                if (downloadManager.currentDownloads.isEmpty()) return
+                if (stallWatchdogJob?.isActive == true) return
+                stallWatchdogJob =
+                    coroutineScope.launch {
+                        val tracker = DownloadStallTracker()
+                        try {
+                            while (true) {
+                                delay(DOWNLOAD_STALL_CHECK_INTERVAL_MS)
+                                val active = downloadManager.currentDownloads
+                                if (active.isEmpty()) {
+                                    tracker.retainActive(emptySet())
+                                    break
+                                }
+                                val activeIds = active.mapTo(HashSet(active.size)) { it.request.id }
+                                tracker.retainActive(activeIds)
+                                if (!NetworkCoordinator.isOnline) continue
+                                for (dl in active) {
+                                    if (dl.state != Download.STATE_DOWNLOADING) continue
+                                    val stalled = tracker.recordProgress(dl.request.id, dl.bytesDownloaded)
+                                    if (stalled) {
+                                        val songId = dl.request.id.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                                        Logger.w(
+                                            "Download",
+                                            "Download stalled for ${dl.request.id} at ${dl.bytesDownloaded}/${dl.contentLength} bytes; aborting for session",
+                                        )
+                                        tracker.clear(dl.request.id)
+                                        recordPermanentFailure(songId, "download stalled")
+                                        runCatching { downloadManager.removeDownload(dl.request.id) }
+                                    }
+                                }
+                            }
+                        } finally {
+                            synchronized(stallWatchdogLock) {
+                                stallWatchdogJob = null
+                            }
+                        }
                     }
-                }
             }
         }
+        ensureStallWatchdogRunning()
         _downloads.value = result
         NetworkCoordinator.registerActiveMediaIdListener { _, newId ->
             coroutineScope.launch {
@@ -875,11 +891,20 @@ internal class DownloadUtils(
         }
         downloadManager.addListener(
             object : DownloadManager.Listener {
+                override fun onInitialized(downloadManager: DownloadManager) {
+                    if (downloadManager.currentDownloads.isNotEmpty()) {
+                        ensureStallWatchdogRunning()
+                    }
+                }
+
                 override fun onDownloadChanged(
                     downloadManager: DownloadManager,
                     download: Download,
                     finalException: Exception?,
                 ) {
+                    if (downloadManager.currentDownloads.isNotEmpty()) {
+                        ensureStallWatchdogRunning()
+                    }
                     val id = download.request.id
                     val isVideo = id.contains(MERGING_DATA_TYPE.VIDEO)
                     val songId = if (isVideo) id.removePrefix(MERGING_DATA_TYPE.VIDEO) else id

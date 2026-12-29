@@ -8,18 +8,29 @@ import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import com.maxrave.common.MEDIA_NOTIFICATION
+import com.maxrave.domain.data.player.PlaybackPowerPolicy
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.logger.Logger
 import com.maxrave.media3.R
 import com.maxrave.media3.extension.toCommandButton
 import com.maxrave.media3.utils.CoilBitmapLoader
 import com.maxrave.media3.utils.sizeLimitedForSession
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -41,6 +52,9 @@ internal class SimpleMediaService :
 
     private val simpleMediaServiceHandler: MediaPlayerHandler by inject<MediaPlayerHandler>()
     private val castHandoffManager: com.maxrave.media3.cast.CastHandoffManager by inject()
+
+    private val serviceLifecycleScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var idlePauseJob: Job? = null
 
     private val binder = MusicBinder()
 
@@ -103,6 +117,41 @@ internal class SimpleMediaService :
                 commandButtonList,
             )
         }
+
+        // Background idle-pause watchdog: if playback stays paused for IDLE_PAUSE_TIMEOUT_MS
+        // while the UI is not actively foregrounded with the screen on, stop pending buffering,
+        // drop precaches/sockets/locks, and detach foreground while keeping MediaSession resumable
+        // from notification, Bluetooth, and Android Auto.
+        serviceLifecycleScope.launch {
+            simpleMediaServiceHandler.controlState
+                .map { it.isPlaying }
+                .distinctUntilChanged()
+                .collect { isPlaying ->
+                    if (isPlaying) {
+                        idlePauseJob?.cancel()
+                        idlePauseJob = null
+                    } else {
+                        scheduleIdlePauseCleanup()
+                    }
+                }
+        }
+    }
+
+    private fun scheduleIdlePauseCleanup() {
+        idlePauseJob?.cancel()
+        idlePauseJob =
+            serviceLifecycleScope.launch {
+                delay(PlaybackPowerPolicy.IDLE_PAUSE_TIMEOUT_MS)
+                if (player.isPlaying || player.playWhenReady) return@launch
+                if (isAppInForeground()) {
+                    // User is actively viewing the app with screen on; re-check later.
+                    scheduleIdlePauseCleanup()
+                    return@launch
+                }
+                Logger.i("Service", "Idle pause timeout reached in background; releasing buffers and detaching foreground")
+                runCatching { simpleMediaServiceHandler.onIdlePauseTimeout() }
+                runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+            }
     }
 
     @UnstableApi
@@ -138,6 +187,8 @@ internal class SimpleMediaService :
     @UnstableApi
     fun release() {
         Logger.w("Service", "Starting release process")
+        idlePauseJob?.cancel()
+        idlePauseJob = null
         simpleMediaServiceHandler.onUpdateNotification = {}
         runBlocking {
             try {
@@ -162,6 +213,9 @@ internal class SimpleMediaService :
     @UnstableApi
     override fun onDestroy() {
         Logger.w("Service", "Simple Media Service Destroyed")
+        idlePauseJob?.cancel()
+        idlePauseJob = null
+        serviceLifecycleScope.cancel()
         simpleMediaServiceHandler.onUpdateNotification = {}
         try {
             simpleMediaServiceHandler.onServiceDestroyed()
@@ -228,6 +282,8 @@ internal class SimpleMediaService :
     private fun isAppInForeground(): Boolean {
         val appProcessInfo = RunningAppProcessInfo()
         ActivityManager.getMyMemoryState(appProcessInfo)
-        return appProcessInfo.importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        val screenInteractive =
+            (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+        return appProcessInfo.importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND && screenInteractive
     }
 }

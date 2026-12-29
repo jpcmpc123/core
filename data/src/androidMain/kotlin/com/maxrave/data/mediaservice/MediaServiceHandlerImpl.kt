@@ -3345,6 +3345,28 @@ internal class MediaServiceHandlerImpl(
         player.onServiceDestroyed()
     }
 
+    override fun onIdlePauseTimeout() {
+        if (player.isPlaying) return
+        Logger.i("ServiceHandler", "Idle pause timeout: stopping progress/buffer jobs, evicting idle HTTP pools, and idling player")
+        stopProgressUpdate()
+        stopBufferedUpdate()
+        try {
+            if (discordRPC?.isRpcRunning() == true) {
+                discordRPC?.closeRPC()
+            }
+        } catch (e: Exception) {
+            Logger.w("ServiceHandler", "Error closing Discord RPC on idle timeout: ${e.message}")
+        }
+        try {
+            mayBeSaveRecentPosition()
+            mayBeSavePlaybackState()
+        } catch (e: Exception) {
+            Logger.w("ServiceHandler", "Error saving playback state on idle timeout: ${e.message}")
+        }
+        NetworkCoordinator.evictAllPools()
+        player.onIdlePauseTimeout()
+    }
+
     override fun release() {
         Logger.d("ServiceHandler", "Starting release process")
         NetworkCoordinator.activeMediaId = null
@@ -3542,6 +3564,9 @@ internal class MediaServiceHandlerImpl(
                 playTimingVideoId = null
             }
             stopProgressUpdate()
+            if (!player.playWhenReady) {
+                stopBufferedUpdate()
+            }
             mayBeSaveRecentSong()
             savePlaybackStateAsync()
             rpcEventSeq.incrementAndGet()

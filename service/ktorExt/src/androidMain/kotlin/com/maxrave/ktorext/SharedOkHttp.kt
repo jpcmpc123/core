@@ -46,8 +46,7 @@ object SharedOkHttp {
         initialized = true
         OkHttpClient
             .Builder()
-            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
-            .pingInterval(15, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(16, 60, TimeUnit.SECONDS))
             .retryOnConnectionFailure(true)
             .dispatcher(
                 Dispatcher(sharedExecutor).apply {

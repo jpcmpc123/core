@@ -830,8 +830,7 @@ internal val sharedMediaOkHttpClient: OkHttpClient by lazy {
     }
     OkHttpClient
         .Builder()
-        .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
-        .pingInterval(15, java.util.concurrent.TimeUnit.SECONDS)
+        .connectionPool(okhttp3.ConnectionPool(8, 60, java.util.concurrent.TimeUnit.SECONDS))
         .retryOnConnectionFailure(true)
         .connectTimeout(8.seconds)
         .readTimeout(15.seconds)

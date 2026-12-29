@@ -23,6 +23,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.maxrave.common.Config
+import com.maxrave.domain.data.player.AnimatedArtworkLifecyclePolicy
 import com.maxrave.domain.data.player.AnimatedArtworkPreloaderPolicy
 import com.maxrave.domain.repository.AnimatedArtworkPreloader
 import com.maxrave.logger.Logger
@@ -42,8 +43,9 @@ private const val TELEMETRY_TAG = "AnimatedArtwork"
  * - Closed `NowPlayingScreen` in foreground (`ON_START`): [pauseAndDetach] detaches the `Surface`
  *   and pauses (`playWhenReady = false`) while keeping `STATE_READY` in RAM (0 FPS decoded,
  *   0 GPU/Home scroll overhead, instant ~16-50 ms resume on reopen).
- * - Background / screen off (`ON_STOP`): [suspendToIdle] calls `stop()` (`STATE_IDLE`) and clears
- *   the video surface so background CPU/MediaCodec/battery overhead is strictly zero.
+ * - Background / screen off (`ON_STOP`): [suspendToIdle] calls `stop()`, `clearMediaItems()`, and
+ *   `clearVideoSurface()` so hardware video `MediaCodec` is strictly released; background track
+ *   changes cannot re-arm or start decoding until [onAppStarted] runs on `ON_START`.
  * - Tab switches inside `NowPlayingScreen` (`MAIN <-> LYRICS <-> QUEUE`): [detach] pauses
  *   without releasing `ExoPlayer` and resets the first-frame gate for reliable re-attach reveal.
  * - Memory pressure (`onTrimMemory`): safely releases `ExoPlayer` and recreates it on demand.
@@ -83,6 +85,9 @@ object AnimatedArtworkPlayerHost {
 
     @Volatile
     private var failureCallback: ((String) -> Unit)? = null
+
+    @Volatile
+    private var isAppForeground: Boolean = true
 
     @Volatile
     var isAttached: Boolean = false
@@ -158,6 +163,7 @@ object AnimatedArtworkPlayerHost {
 
         return ExoPlayer
             .Builder(applicationContext)
+            .setWakeMode(C.WAKE_MODE_NONE)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
@@ -169,6 +175,11 @@ object AnimatedArtworkPlayerHost {
                 addListener(hostListener)
                 player = this
             }
+    }
+
+    /** Called on `ON_START` so `warmup` / `attach` are allowed again in foreground. */
+    fun onAppStarted() {
+        isAppForeground = true
     }
 
     /**
@@ -196,7 +207,7 @@ object AnimatedArtworkPlayerHost {
         url: String,
     ) {
         val trimmed = url.trim()
-        if (trimmed.isEmpty()) return
+        if (!AnimatedArtworkLifecyclePolicy.canPrepareOrPlay(isAppForeground, trimmed)) return
         activePreloader = preloader
         val resolvedUrl = preloader?.resolvePlaybackUrl(trimmed) ?: trimmed
         val exo = getOrCreatePlayer(context, canvasCache)
@@ -230,6 +241,10 @@ object AnimatedArtworkPlayerHost {
     ): ExoPlayer {
         val trimmed = url.trim()
         val exo = getOrCreatePlayer(context, canvasCache)
+        if (!AnimatedArtworkLifecyclePolicy.canPrepareOrPlay(isAppForeground, trimmed)) {
+            exo.playWhenReady = false
+            return exo
+        }
         val wasReady = isReadyForUrl(trimmed, preloader)
         val cacheHit = wasReady || (preloader?.isUrlCached(trimmed) == true)
 
@@ -293,17 +308,21 @@ object AnimatedArtworkPlayerHost {
 
     /**
      * Called when the app enters `ON_STOP` (minimized / screen off): stops decoding completely
-     * (`STATE_IDLE`, detached surface) so background CPU/GPU/battery overhead is strictly zero.
+     * (`STATE_IDLE`, cleared media items, detached surface) so hardware video `MediaCodec` is
+     * strictly released and background CPU/GPU/battery overhead is zero.
      */
     fun suspendToIdle() {
+        isAppForeground = false
         isAttached = false
         firstFrameRenderedForAttach = false
         failureCallback = null
+        currentPlaybackUrl = null
         player?.let { exo ->
             exo.playWhenReady = false
             if (exo.playbackState != Player.STATE_IDLE) {
                 exo.stop()
             }
+            exo.clearMediaItems()
             exo.clearVideoSurface()
         }
     }

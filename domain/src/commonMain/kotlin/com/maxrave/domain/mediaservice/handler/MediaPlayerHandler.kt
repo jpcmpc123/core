@@ -196,6 +196,8 @@ interface MediaPlayerHandler {
 
     fun onServiceDestroyed() {}
 
+    fun onIdlePauseTimeout() {}
+
     fun release()
 }
 

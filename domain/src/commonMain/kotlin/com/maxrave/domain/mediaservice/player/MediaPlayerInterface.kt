@@ -322,6 +322,10 @@ interface MediaPlayerInterface {
     // Service destroyed callback (cancel background work without clearing saved queue)
     fun onServiceDestroyed() {}
 
+    // Background idle-pause timeout callback (release precaches, stop buffering, drop wake locks
+    // while keeping queue/index/position intact for instant user or Android Auto resume)
+    fun onIdlePauseTimeout() {}
+
     // Release resources
     fun release()
 }

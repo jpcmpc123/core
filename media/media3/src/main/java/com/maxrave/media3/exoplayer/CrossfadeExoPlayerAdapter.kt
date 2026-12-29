@@ -43,8 +43,10 @@ import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.automix.TransitionPlanner
+import com.maxrave.domain.data.player.PlaybackPowerPolicy
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
+import com.maxrave.domain.data.player.PlayerWakeMode
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
@@ -196,6 +198,9 @@ internal class CrossfadeExoPlayerAdapter(
             dataStoreManager.watchVideoInsteadOfPlayingAudio.distinctUntilChanged().collect { enabled ->
                 watchVideoEnabled = (enabled == DataStoreManager.TRUE)
                 Logger.d(TAG, "Watch video enabled: $watchVideoEnabled")
+                runOnAdapterMain {
+                    currentPlayer?.let { applyVideoTrackSelection(it, isPrecache = false) }
+                }
             }
         }
         adapterScope.launch {
@@ -1005,13 +1010,15 @@ internal class CrossfadeExoPlayerAdapter(
                 .Builder(context)
                 .setAudioAttributes(audioAttributes, false)
                 .setLoadControl(loadControl)
-                .setWakeMode(C.WAKE_MODE_NETWORK)
+                .setWakeMode(C.WAKE_MODE_NONE)
                 .setHandleAudioBecomingNoisy(true)
                 .setSeekForwardIncrementMs(5000)
                 .setSeekBackIncrementMs(5000)
                 .setMediaSourceFactory(mediaSourceFactory)
                 .setRenderersFactory(perPlayerRenderers)
                 .build()
+
+        applyVideoTrackSelection(player, isPrecache = isPrecache)
 
         playerNormGains[player] = normGain
         val tracker =
@@ -1152,8 +1159,10 @@ internal class CrossfadeExoPlayerAdapter(
                             pausedAtMs = 0L
                             player.volume = currentEffectiveVolume()
                             internalPlayWhenReady = true
+                            applyWakeModeForPlayer(player, activePlayback = true)
                             player.play()
                             transitionToState(InternalState.PLAYING)
+                            startPositionUpdates()
                             syncAudioSessionAndEqualizer(player, notifyEqOpenIfPlaying = true)
                         } ?: Logger.w(TAG, "Play called but currentPlayer is null")
                     }
@@ -1167,11 +1176,14 @@ internal class CrossfadeExoPlayerAdapter(
                             duckState.setResumeOnFocusGain(true)
                             internalPlayWhenReady = false
                             player.pause()
+                            player.setWakeMode(C.WAKE_MODE_NONE)
                         } else {
                             duckState.clearResumeOnFocusGain()
                             player.volume = currentEffectiveVolume()
+                            applyWakeModeForPlayer(player, activePlayback = true)
                             player.play()
                             transitionToState(InternalState.PLAYING)
+                            startPositionUpdates()
                             syncAudioSessionAndEqualizer(player, notifyEqOpenIfPlaying = true)
                         }
                     }
@@ -1180,6 +1192,10 @@ internal class CrossfadeExoPlayerAdapter(
 
                 InternalState.PLAYING -> {
                     internalPlayWhenReady = true
+                    currentPlayer?.let { applyWakeModeForPlayer(it, activePlayback = true) }
+                    if (positionUpdateJob?.isActive != true) {
+                        startPositionUpdates()
+                    }
                     if (currentPlayer?.playbackState != Player.STATE_BUFFERING && cachedIsLoading) {
                         cachedIsLoading = false
                         listeners.forEach { it.onIsLoadingChanged(false) }
@@ -1260,6 +1276,8 @@ internal class CrossfadeExoPlayerAdapter(
                     Logger.d(TAG, "Pause: committing incoming (A+1) and pausing in place")
                     commitIncomingAsCurrentInternal()
                 }
+                cancelPrecaching()
+                stopPositionUpdates()
 
                 when (internalState) {
                     InternalState.PLAYING, InternalState.READY -> {
@@ -1268,6 +1286,7 @@ internal class CrossfadeExoPlayerAdapter(
                             val livePos = player.currentPosition
                             if (livePos >= 0L) cachedPosition = livePos
                             player.pause()
+                            player.setWakeMode(C.WAKE_MODE_NONE)
                         }
                         if (cachedIsLoading) {
                             cachedIsLoading = false
@@ -1282,6 +1301,7 @@ internal class CrossfadeExoPlayerAdapter(
                             val livePos = player.currentPosition
                             if (livePos > 0L) cachedPosition = livePos
                             player.pause()
+                            player.setWakeMode(C.WAKE_MODE_NONE)
                         }
                         if (cachedIsLoading) {
                             cachedIsLoading = false
@@ -1293,9 +1313,12 @@ internal class CrossfadeExoPlayerAdapter(
                     InternalState.PAUSED -> {
                         internalPlayWhenReady = false
                         currentPlayer?.pause()
+                        currentPlayer?.setWakeMode(C.WAKE_MODE_NONE)
                     }
 
                     else -> {
+                        internalPlayWhenReady = false
+                        currentPlayer?.setWakeMode(C.WAKE_MODE_NONE)
                         Logger.w(TAG, "Pause: Called in invalid state: $internalState")
                     }
                 }
@@ -1315,6 +1338,7 @@ internal class CrossfadeExoPlayerAdapter(
             forwardingPlayer.suppressPlaybackEnded = false
             currentLoadJob?.cancel()
             currentLoadJob = null
+            cancelPrecaching()
             loadingMediaId?.let { streamResolveCoordinator?.cancel(it) }
             loadingMediaId = null
             if (isCrossfading || crossfadeTransitionJob?.isActive == true) {
@@ -1324,6 +1348,7 @@ internal class CrossfadeExoPlayerAdapter(
                 Logger.d(TAG, "Stop called")
                 player.currentMediaItem?.mediaId?.let { streamResolveCoordinator?.cancel(it) }
                 player.stop()
+                player.setWakeMode(C.WAKE_MODE_NONE)
                 cachedPosition = 0L
                 cachedBufferedPosition = 0L
                 cachedIsLoading = false
@@ -1347,6 +1372,7 @@ internal class CrossfadeExoPlayerAdapter(
         }
         // Reflected immediately so the progress bar does not snap back while the seek is queued.
         cachedPosition = positionMs
+        bufferingHardTimeoutResetToken++
         runOnAdapterMain {
             val wasCrossfading = isCrossfading || crossfadeTransitionJob?.isActive == true
             if (wasCrossfading) {
@@ -1359,7 +1385,7 @@ internal class CrossfadeExoPlayerAdapter(
                 } catch (e: Exception) {
                     Logger.e(TAG, "Seek exception: ${e.message}", e)
                 }
-                if (wasCrossfading) {
+                if (wasCrossfading || (internalPlayWhenReady && positionUpdateJob?.isActive != true)) {
                     startPositionUpdates()
                 }
             }
@@ -2298,6 +2324,59 @@ internal class CrossfadeExoPlayerAdapter(
                 .build()
     }
 
+    @Volatile
+    private var bufferingHardTimeoutResetToken: Long = 0L
+
+    private fun applyVideoTrackSelection(
+        player: ExoPlayer,
+        isPrecache: Boolean,
+    ) {
+        val disableVideo =
+            PlaybackPowerPolicy.shouldDisableVideoTrack(
+                isPrecache = isPrecache,
+                watchVideoEnabled = watchVideoEnabled,
+            )
+        // Always buildUpon() existing trackSelectionParameters so AudioOffloadPreferences are preserved.
+        player.trackSelectionParameters =
+            player.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disableVideo)
+                .build()
+    }
+
+    private fun toMedia3WakeMode(mode: PlayerWakeMode): Int =
+        when (mode) {
+            PlayerWakeMode.NONE -> C.WAKE_MODE_NONE
+            PlayerWakeMode.LOCAL -> C.WAKE_MODE_LOCAL
+            PlayerWakeMode.NETWORK -> C.WAKE_MODE_NETWORK
+        }
+
+    private fun isItemLocalOrDownloaded(item: GenericMediaItem?): Boolean {
+        val id = item?.mediaId ?: return false
+        return com.maxrave.common.isLocalDeviceAudioId(id) ||
+            mediaSourceFactory.isTrackDownloadedLocally(
+                mediaId = id,
+                description = item.metadata.description,
+            )
+    }
+
+    private fun applyWakeModeForPlayer(
+        player: ExoPlayer,
+        mediaItem: GenericMediaItem? = playlist.getOrNull(localCurrentMediaItemIndex),
+        isPrecache: Boolean = false,
+        isPlaceholder: Boolean = false,
+        activePlayback: Boolean = internalPlayWhenReady,
+    ) {
+        val mode =
+            PlaybackPowerPolicy.resolveWakeMode(
+                isPrecache = isPrecache,
+                isPlaceholder = isPlaceholder,
+                isPlayingOrBuffering = activePlayback,
+                isLocalOrDownloaded = isItemLocalOrDownloaded(mediaItem),
+            )
+        player.setWakeMode(toMedia3WakeMode(mode))
+    }
+
     private fun reconcileActivePlayerAudioPipeline() {
         runOnAdapterMain {
             reconcileActivePlayerAudioPipelineInternal()
@@ -2350,6 +2429,29 @@ internal class CrossfadeExoPlayerAdapter(
 
     // ========== Release Resources ==========
 
+    override fun onIdlePauseTimeout() {
+        runOnAdapterMain {
+            if (internalPlayWhenReady || isPlaying || isCrossfading) return@runOnAdapterMain
+            Logger.i(TAG, "Idle pause timeout: releasing precached players, stopping buffering, and dropping wake locks")
+            currentLoadJob?.cancel()
+            currentLoadJob = null
+            cancelPrecaching()
+            stopPositionUpdates()
+            trackCachePreloader.cancel()
+            streamResolveCoordinator?.cancelAll()
+            clearAllPrecacheInternal()
+            currentPlayer?.let { player ->
+                val livePos = player.currentPosition
+                if (livePos > 0L) cachedPosition = livePos
+                player.playWhenReady = false
+                player.stop()
+                player.setWakeMode(C.WAKE_MODE_NONE)
+            }
+            cachedIsLoading = false
+            transitionToState(InternalState.IDLE)
+        }
+    }
+
     override fun onServiceDestroyed() {
         Logger.d(TAG, "onServiceDestroyed: cancelling active background loads/resolves")
         currentLoadJob?.cancel()
@@ -2374,8 +2476,10 @@ internal class CrossfadeExoPlayerAdapter(
                     currentPlayer?.playWhenReady = false
                     currentPlayer?.pause()
                     currentPlayer?.stop()
+                    currentPlayer?.setWakeMode(C.WAKE_MODE_NONE)
                     secondaryPlayer?.playWhenReady = false
                     secondaryPlayer?.stop()
+                    secondaryPlayer?.setWakeMode(C.WAKE_MODE_NONE)
                 } catch (e: Exception) {
                     Logger.w(TAG, "Error stopping players in onServiceDestroyed: ${e.message}")
                 }
@@ -2430,6 +2534,13 @@ internal class CrossfadeExoPlayerAdapter(
         } else {
             Logger.e(TAG, "Playback error [${error.errorCodeName}/${error.errorCode}]: ${error.message}$causeDetail")
         }
+        // Stop player and release wake/Wi-Fi locks immediately on error so STATE_BUFFERING never holds WakeLockManager.
+        currentPlayer?.let { player ->
+            player.playWhenReady = false
+            player.stop()
+            player.setWakeMode(C.WAKE_MODE_NONE)
+        }
+        stopPositionUpdates()
         // Transition BEFORE notifying listeners so an onPlayerError handler (e.g. pause()) sees ERROR
         // and cannot overwrite internalPlayWhenReady = false for subsequent track skips.
         // notifyError = false avoids emitting a second synthetic 403 alongside the real error.
@@ -2461,12 +2572,16 @@ internal class CrossfadeExoPlayerAdapter(
         when (newState) {
             InternalState.PAUSED -> {
                 pausedAtMs = System.currentTimeMillis()
+                currentPlayer?.setWakeMode(C.WAKE_MODE_NONE)
+                stopPositionUpdates()
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_READY) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
             }
 
             InternalState.IDLE -> {
                 pausedAtMs = 0L
+                currentPlayer?.setWakeMode(C.WAKE_MODE_NONE)
+                stopPositionUpdates()
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
             }
@@ -2623,6 +2738,7 @@ internal class CrossfadeExoPlayerAdapter(
                 Logger.d(TAG, "Using precached player for $videoId (state=${cachedPlayerEntry.player.playbackState}, buf=${cachedPlayerEntry.player.bufferedPosition}ms)")
                 player = cachedPlayerEntry.player
                 playerFilter = cachedPlayerEntry.filter
+                applyVideoTrackSelection(player, isPrecache = false)
             } else {
                 Logger.d(TAG, "Creating new player for $videoId")
                 val pwf = createExoPlayerInstance(mediaItem.mediaId)
@@ -2639,6 +2755,7 @@ internal class CrossfadeExoPlayerAdapter(
             //    (allowing downstream handlers like volume normalization to bind to the new audioSessionId).
             cleanupPlayerListenerInternal()
             stopPositionUpdates()
+            bufferingHardTimeoutResetToken++
             currentPlayer = player
             currentPlayerFilter = playerFilter
             setupPlayerListenerInternal(player)
@@ -2685,30 +2802,37 @@ internal class CrossfadeExoPlayerAdapter(
             // not per-player, so it survives this swap (#2155).
 
             // 5. Auto-play if requested (respecting audio focus grant and any mid-load pause)
+            var startedPlayback = false
             if (shouldPlay && internalPlayWhenReady) {
                 if (!requestAudioFocusInternal()) {
                     Logger.w(TAG, "Load: audio focus denied; pausing until focus is granted")
                     duckState.setResumeOnFocusGain(true)
                     internalPlayWhenReady = false
                     player.pause()
+                    player.setWakeMode(C.WAKE_MODE_NONE)
                     transitionToState(InternalState.READY)
                 } else {
+                    applyWakeModeForPlayer(player, mediaItem = mediaItem, activePlayback = true)
                     player.play()
                     transitionToState(InternalState.PLAYING)
+                    startedPlayback = true
                 }
             } else {
                 player.pause()
+                player.setWakeMode(C.WAKE_MODE_NONE)
                 transitionToState(if (!internalPlayWhenReady) InternalState.PAUSED else InternalState.READY)
             }
             syncAudioSessionAndEqualizer(
                 activePlayer = player,
-                notifyEqOpenIfPlaying = shouldPlay && internalPlayWhenReady,
+                notifyEqOpenIfPlaying = startedPlayback,
             )
 
             forwardingPlayer.suppressPlaybackEnded = false
 
-            // Start position updates
-            startPositionUpdates()
+            // Start position updates only when playback is active (0 CPU wakeups while paused)
+            if (startedPlayback) {
+                startPositionUpdates()
+            }
 
             // Eagerly load audio metadata for auto crossfade calculations
             // so it's available when position updates check the trigger threshold
@@ -2851,10 +2975,15 @@ internal class CrossfadeExoPlayerAdapter(
                             transitionToState(InternalState.PLAYING)
                             notifyEqualizerIntent(true)
                         }
+                        applyWakeModeForPlayer(player, activePlayback = true)
+                        if (positionUpdateJob?.isActive != true) {
+                            startPositionUpdates()
+                        }
                     } else {
                         if (internalState == InternalState.PLAYING) {
                             if (!player.playWhenReady) {
                                 internalPlayWhenReady = false
+                                player.setWakeMode(C.WAKE_MODE_NONE)
                                 transitionToState(InternalState.PAUSED)
                                 notifyEqualizerIntent(false)
                             }
@@ -3555,6 +3684,12 @@ internal class CrossfadeExoPlayerAdapter(
                     forwardingPlayer.swapDelegate(nextPlayer)
 
                     // 2. Now play - MediaSession's listener is attached and receives state change events
+                    applyVideoTrackSelection(nextPlayer, isPrecache = false)
+                    applyWakeModeForPlayer(
+                        nextPlayer,
+                        mediaItem = playlist.getOrNull(confirmedNextIndex),
+                        activePlayback = true,
+                    )
                     requestAudioFocusInternal()
                     nextPlayer.play()
 
@@ -4447,6 +4582,9 @@ internal class CrossfadeExoPlayerAdapter(
         // Reset state
         setCrossfading(false)
         crossfadeFromIndex = -1
+        bufferingHardTimeoutResetToken++
+        applyVideoTrackSelection(nextPlayer, isPrecache = false)
+        applyWakeModeForPlayer(nextPlayer, activePlayback = internalPlayWhenReady)
         transitionToState(InternalState.PLAYING)
         syncAudioSessionAndEqualizer(nextPlayer, notifyEqOpenIfPlaying = true)
 
@@ -4484,6 +4622,8 @@ internal class CrossfadeExoPlayerAdapter(
         var watchdogLastPositionMs = -1L
         var watchdogStallStartMs = 0L
         var watchdogTrackHasPlayed = false
+        var bufferingHardStartMs = 0L
+        var lastBufferingResetToken = bufferingHardTimeoutResetToken
 
         // Cached AutoMix resolution for the active (current, next) pair so the 50ms polling loop
         // does not recompute BPM/Camelot duration or spam logs 40 times per second.
@@ -4655,6 +4795,52 @@ internal class CrossfadeExoPlayerAdapter(
                                         watchdogLastPositionMs = pos
                                     }
                                 }
+
+                                // Hard buffering ceiling: aborts initial-load stalls and post-watchdog
+                                // stalls so STATE_BUFFERING + playWhenReady=true never holds
+                                // ExoPlayer:WakeLockManager or wifi_full_lock indefinitely.
+                                val currentResetToken = bufferingHardTimeoutResetToken
+                                val hardBufferingCandidate =
+                                    internalPlayWhenReady &&
+                                        player.playWhenReady &&
+                                        !player.isPlaying &&
+                                        player.playbackState == Player.STATE_BUFFERING &&
+                                        !isCrossfading &&
+                                        !isCurrentTrackLive() &&
+                                        !watchdogFired
+                                if (hardBufferingCandidate && currentResetToken == lastBufferingResetToken) {
+                                    val nowElapsedMs = SystemClock.elapsedRealtime()
+                                    if (bufferingHardStartMs == 0L) {
+                                        bufferingHardStartMs = nowElapsedMs
+                                    }
+                                    val bufferingElapsedMs = nowElapsedMs - bufferingHardStartMs
+                                    if (PlaybackPowerPolicy.shouldAbortStalledBuffering(
+                                            bufferingElapsedMs = bufferingElapsedMs,
+                                            trackHasPlayed = watchdogTrackHasPlayed,
+                                            watchdogFireCount = watchdogFireCount,
+                                            watchdogMaxFires = STALL_WATCHDOG_MAX_FIRES,
+                                        )
+                                    ) {
+                                        val stalledId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
+                                        Logger.w(
+                                            TAG,
+                                            "Buffering hard timeout (${bufferingElapsedMs}ms) on $stalledId; stopping player and releasing wake locks",
+                                        )
+                                        internalPlayWhenReady = false
+                                        bufferingHardStartMs = 0L
+                                        propagatePlayerError(
+                                            PlaybackException(
+                                                "Buffering timed out after ${bufferingElapsedMs}ms",
+                                                null,
+                                                PlaybackException.ERROR_CODE_TIMEOUT,
+                                            ),
+                                        )
+                                        watchdogFired = true
+                                    }
+                                } else {
+                                    bufferingHardStartMs = 0L
+                                    lastBufferingResetToken = currentResetToken
+                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -4683,7 +4869,7 @@ internal class CrossfadeExoPlayerAdapter(
      * and calls prepare(), which triggers URL resolution and buffering via MediaSourceFactory.
      */
     private fun triggerPrecachingInternal() {
-        if (!precacheEnabled || playlist.isEmpty() || isCastActive) return
+        if (!precacheEnabled || !internalPlayWhenReady || playlist.isEmpty() || isCastActive) return
 
         cancelPrecaching()
         Logger.d(TAG, "Trigger precache")
