@@ -4,6 +4,7 @@ import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import com.maxrave.domain.data.player.AudioPipelinePolicy
 import com.maxrave.domain.data.player.EQUALIZER_ISO_BANDS_HZ
 import com.maxrave.domain.data.player.EqualizerConfig
 import com.maxrave.domain.data.player.EqualizerMeterTelemetry
@@ -19,11 +20,12 @@ val EQUALIZER_BANDS_HZ: IntArray = EQUALIZER_ISO_BANDS_HZ
  * Media3 [AudioProcessor] applying pure linear ReplayGain normalization and the studio equalizer
  * DSP chain ([EqualizerKernel]):
  * - supports both `C.ENCODING_PCM_16BIT` and `C.ENCODING_PCM_FLOAT` inputs
- * - when [promoteToFloat] is enabled, promotes PCM 16-bit inputs cleanly to `C.ENCODING_PCM_FLOAT`
- *   so downstream processors and Android's float AudioTrack preserve full 24-bit+ headroom with
- *   zero intermediate 16-bit quantization
- * - per-buffer reference-checked [EqualizerConfig] supplier and per-player ReplayGain supplier
- *   for instant glitch-free updates and independent crossfade loudness
+ * - when [promoteToFloat] is enabled and EQ or ReplayGain is active at configure time, promotes
+ *   PCM 16-bit inputs cleanly to `C.ENCODING_PCM_FLOAT` so downstream processors and Android's float
+ *   AudioTrack preserve full 24-bit+ headroom with zero intermediate 16-bit quantization
+ * - when EQ/AutoEq are bypassed and ReplayGain is 0 dB, reports [isActive] == false so Media3 skips
+ *   the processor with zero copies and zero software float conversion; enabling EQ/ReplayGain mid-track
+ *   activates cleanly on flush without re-resolving URLs
  */
 @UnstableApi
 class EqualizerAudioProcessor(
@@ -38,6 +40,15 @@ class EqualizerAudioProcessor(
 
     private val kernel = EqualizerKernel()
 
+    private fun isEffectivelyNeeded(): Boolean =
+        AudioPipelinePolicy.isEqualizerOrReplayGainRequired(
+            config = configSupplier(),
+            replayGainDb = normalizationGainDbSupplier(),
+        )
+
+    override fun isActive(): Boolean =
+        super.isActive() && (outputEncoding != inputEncoding || isEffectivelyNeeded() || !kernel.canDirectBypass())
+
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
             inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT
@@ -45,7 +56,12 @@ class EqualizerAudioProcessor(
             return AudioProcessor.AudioFormat.NOT_SET
         }
         inputEncoding = inputAudioFormat.encoding
-        outputEncoding = if (promoteToFloat) C.ENCODING_PCM_FLOAT else inputAudioFormat.encoding
+        outputEncoding =
+            if (promoteToFloat && isEffectivelyNeeded()) {
+                C.ENCODING_PCM_FLOAT
+            } else {
+                inputAudioFormat.encoding
+            }
         sampleRate = inputAudioFormat.sampleRate
         channelCount = inputAudioFormat.channelCount
         kernel.configure(sampleRate = sampleRate, channelCount = channelCount)

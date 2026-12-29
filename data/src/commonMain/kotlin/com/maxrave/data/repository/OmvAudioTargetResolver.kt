@@ -51,6 +51,7 @@ internal class OmvAudioTargetResolver(
         videoId: String,
         localVideoType: String?,
         allowAudioUpgrade: Boolean,
+        allowBlockingLookup: Boolean = true,
         lookupAtv: () -> AudioVariantResolution,
     ): InitialResolution {
         if (!allowAudioUpgrade) {
@@ -68,7 +69,7 @@ internal class OmvAudioTargetResolver(
                 mappedAtvDurationSec = cachedEntry.atvDurationSec,
             )
         }
-        if (localVideoType == MUSIC_VIDEO_TYPE_OMV && !hasNegativeEntry(videoId)) {
+        if (allowBlockingLookup && localVideoType == MUSIC_VIDEO_TYPE_OMV && !hasNegativeEntry(videoId)) {
             return when (val outcome = lookupAtv()) {
                 is AudioVariantResolution.Found -> {
                     val atvId = outcome.videoId

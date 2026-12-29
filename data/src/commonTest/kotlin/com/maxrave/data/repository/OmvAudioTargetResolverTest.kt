@@ -245,4 +245,42 @@ class OmvAudioTargetResolverTest {
         resolver.evictMapping("ukbiRcyzrpc")
         assertNull(resolver.mappedAtvOf("ukbiRcyzrpc"))
     }
+
+    @Test
+    fun activeTrackSkipsBlockingLookupWhenUncachedAndUsesPositiveCacheImmediately() {
+        val resolver = OmvAudioTargetResolver()
+        var lookups = 0
+
+        // Uncached active OMV track must NOT block on lookupAtv when allowBlockingLookup = false.
+        val uncached =
+            resolver.resolveInitialTarget(
+                videoId = "pEn2DGPFMgc",
+                localVideoType = MUSIC_VIDEO_TYPE_OMV,
+                allowAudioUpgrade = true,
+                allowBlockingLookup = false,
+            ) {
+                lookups++
+                AudioVariantResolution.Found("SHOULD_NOT_BLOCK")
+            }
+        assertEquals("pEn2DGPFMgc", uncached.targetId)
+        assertFalse(uncached.upgradedBeforePlayer)
+        assertFalse(uncached.preResolvedAtvAttempted)
+        assertEquals(0, lookups)
+
+        // Once background lookup records positive mapping, active track upgrades immediately at 0 ms.
+        resolver.recordPositive("pEn2DGPFMgc", "ATV_FAST_ID")
+        val cached =
+            resolver.resolveInitialTarget(
+                videoId = "pEn2DGPFMgc",
+                localVideoType = MUSIC_VIDEO_TYPE_OMV,
+                allowAudioUpgrade = true,
+                allowBlockingLookup = false,
+            ) {
+                lookups++
+                AudioVariantResolution.NotFound
+            }
+        assertEquals("ATV_FAST_ID", cached.targetId)
+        assertTrue(cached.upgradedBeforePlayer)
+        assertEquals(0, lookups)
+    }
 }

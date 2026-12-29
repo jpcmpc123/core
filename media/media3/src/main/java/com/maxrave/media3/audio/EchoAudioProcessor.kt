@@ -49,6 +49,10 @@ class EchoAudioProcessor(
         return inputAudioFormat
     }
 
+    override fun isActive(): Boolean =
+        super.isActive() &&
+            (com.maxrave.domain.data.player.AudioPipelinePolicy.isEchoRequired(effects()) || !kernel.isBypassed)
+
     // isActive() is deliberately NOT overridden, for the reason spelled out in
     // EqualizerAudioProcessor: the base class answers it from the format onConfigure just returned,
     // which is exactly the right question — active for PCM 16-bit/float, dropped for anything else.

@@ -60,4 +60,11 @@ class LongPauseResumeTest {
             ),
         )
     }
+
+    @Test
+    fun replacingTrackClearsLongPauseTimestampWhileSameTrackPreservesIt() {
+        assertTrue(shouldClearLongPauseTimestamp(currentMediaId = "OniTNYAn8Is", nextMediaId = "1kHFyMaga7M"))
+        assertTrue(shouldClearLongPauseTimestamp(currentMediaId = null, nextMediaId = "1kHFyMaga7M"))
+        assertFalse(shouldClearLongPauseTimestamp(currentMediaId = "OniTNYAn8Is", nextMediaId = "OniTNYAn8Is"))
+    }
 }

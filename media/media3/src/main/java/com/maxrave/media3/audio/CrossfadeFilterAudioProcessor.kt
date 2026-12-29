@@ -106,7 +106,7 @@ class CrossfadeFilterAudioProcessor : BaseAudioProcessor() {
         return inputAudioFormat
     }
 
-    override fun isActive(): Boolean = super.isActive()
+    override fun isActive(): Boolean = super.isActive() && (config.enabled || wetMix > 0.0)
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()

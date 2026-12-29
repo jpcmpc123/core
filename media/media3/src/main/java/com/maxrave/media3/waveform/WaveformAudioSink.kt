@@ -25,13 +25,28 @@ internal class WaveformAudioSink(
     private var recordedPosition = 0
     private var captureFailed = false
 
-    // A waveform needs decoded samples. Encoded passthrough/offload bypasses PCM entirely.
-    override fun supportsFormat(format: Format): Boolean = format.sampleMimeType == MimeTypes.AUDIO_RAW && super.supportsFormat(format)
+    // Only force decoded PCM (and disable offload) when a UI consumer (SoundCloud waveform) is
+    // actively observing PCM levels; otherwise delegate untouched so Media3 Audio Offload works.
+    override fun supportsFormat(format: Format): Boolean =
+        if (waveforms.hasActiveObservers()) {
+            format.sampleMimeType == MimeTypes.AUDIO_RAW && super.supportsFormat(format)
+        } else {
+            super.supportsFormat(format)
+        }
 
     override fun getFormatSupport(format: Format): Int =
-        if (format.sampleMimeType == MimeTypes.AUDIO_RAW) super.getFormatSupport(format) else AudioSink.SINK_FORMAT_UNSUPPORTED
+        if (waveforms.hasActiveObservers()) {
+            if (format.sampleMimeType == MimeTypes.AUDIO_RAW) super.getFormatSupport(format) else AudioSink.SINK_FORMAT_UNSUPPORTED
+        } else {
+            super.getFormatSupport(format)
+        }
 
-    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport = AudioOffloadSupport.DEFAULT_UNSUPPORTED
+    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport =
+        if (waveforms.hasActiveObservers()) {
+            AudioOffloadSupport.DEFAULT_UNSUPPORTED
+        } else {
+            super.getFormatOffloadSupport(format)
+        }
 
     override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
         super.configure(audioSinkConfig)
@@ -49,6 +64,10 @@ internal class WaveformAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
     ): Boolean {
+        if (!waveforms.hasActiveObservers()) {
+            currentBuffer = null
+            return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        }
         if (buffer !== currentBuffer) {
             currentBuffer = buffer
             bufferStart = buffer.position()

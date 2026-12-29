@@ -12,6 +12,8 @@ interface StreamRepository {
 
     fun getNewFormat(videoId: String): Flow<NewFormatEntity?>
 
+    fun peekCachedLoudnessDb(videoId: String): Float? = null
+
     suspend fun getFormatFlow(videoId: String): Flow<NewFormatEntity?>
 
     suspend fun updateFormat(videoId: String)

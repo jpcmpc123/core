@@ -338,8 +338,23 @@ class Ytmusic {
         requireVideo: Boolean = true,
         priorStreamRejected: Boolean = false,
         fastFailOnHead403: Boolean = false,
+        preferredItag: Int? = null,
+        preferredAudioLanguage: String? = null,
+        cpn: String? = null,
+        allowTrackTierSkip: Boolean = false,
     ): List<Pair<Int, String>> =
-        extractor.newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected, fastFailOnHead403, isCancelled)
+        extractor.newPipePlayer(
+            videoId = videoId,
+            extractionId = extractionId,
+            requireVideo = requireVideo,
+            priorStreamRejected = priorStreamRejected,
+            fastFailOnHead403 = fastFailOnHead403,
+            preferredItag = preferredItag,
+            preferredAudioLanguage = preferredAudioLanguage,
+            cpn = cpn,
+            allowTrackTierSkip = allowTrackTierSkip,
+            isCancelled = isCancelled,
+        )
 
     fun cancelExtraction(extractionId: Long) = extractor.cancelExtraction(extractionId)
 
@@ -347,6 +362,8 @@ class Ytmusic {
     fun warmUpExtractor() = extractor.warmUp()
 
     fun onStreamRejected(videoId: String) = extractor.onStreamRejected(videoId)
+
+    fun onStreamPlaybackConfirmed(videoId: String) = extractor.onStreamPlaybackConfirmed(videoId)
 
     fun clearExtractorTrust() = extractor.clearHeadTrust()
 

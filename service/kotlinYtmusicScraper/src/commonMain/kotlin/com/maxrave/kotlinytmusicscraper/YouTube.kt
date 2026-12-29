@@ -2352,6 +2352,10 @@ class YouTube {
         extractionId: Long,
         requireVideo: Boolean,
         fastFailOnHead403: Boolean = false,
+        preferredItag: Int? = null,
+        preferredAudioLanguage: String? = null,
+        cpn: String? = null,
+        allowTrackTierSkip: Boolean = false,
         timeoutMs: Long = EXTRACTOR_OVERALL_TIMEOUT_MS,
     ): List<Pair<Int, String>> {
         val cancelFlag = ExtractionCancelFlag()
@@ -2365,6 +2369,10 @@ class YouTube {
                     requireVideo = requireVideo,
                     priorStreamRejected = priorStreamRejected,
                     fastFailOnHead403 = fastFailOnHead403,
+                    preferredItag = preferredItag,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    cpn = cpn,
+                    allowTrackTierSkip = allowTrackTierSkip,
                 )
             }
         return try {
@@ -2551,6 +2559,10 @@ class YouTube {
                             extractionId = extractionId,
                             requireVideo = isVideo,
                             fastFailOnHead403 = fastFailOnHead403,
+                            preferredItag = preferredItag,
+                            preferredAudioLanguage = preferredAudioLanguage,
+                            cpn = cpn,
+                            allowTrackTierSkip = hasLoginCookie,
                         ).also { extracted ->
                             // Complete offline signal ONLY on real offline state or official YouTube DNS error
                             // (never on an isolated pipepipe.dev outage).
@@ -2800,7 +2812,17 @@ class YouTube {
             if (immediateFallbackOutcome != null) {
                 streams = streamsDeferred.await()
                 if (streams.isEmpty() && immediateFallbackOutcome is DirectAudioOutcome.Success) {
-                    streams = extractFallbackStreams(videoId, extractionId, requireVideo = isVideo)
+                    streams =
+                        extractFallbackStreams(
+                            videoId = videoId,
+                            extractionId = extractionId,
+                            requireVideo = isVideo,
+                            fastFailOnHead403 = fastFailOnHead403,
+                            preferredItag = preferredItag,
+                            preferredAudioLanguage = preferredAudioLanguage,
+                            cpn = cpn,
+                            allowTrackTierSkip = hasLoginCookie,
+                        )
                 }
             } else if (directDeferred != null) {
                 val directOutcome =
@@ -2838,7 +2860,17 @@ class YouTube {
                         vrFailurePrefix = "visionos:dur_mismatch/${directOutcome.elapsedMs}ms"
                         streams = streamsDeferred.await()
                         if (streams.isEmpty()) {
-                            streams = extractFallbackStreams(videoId, extractionId, requireVideo = isVideo)
+                            streams =
+                                extractFallbackStreams(
+                                    videoId = videoId,
+                                    extractionId = extractionId,
+                                    requireVideo = isVideo,
+                                    fastFailOnHead403 = fastFailOnHead403,
+                                    preferredItag = preferredItag,
+                                    preferredAudioLanguage = preferredAudioLanguage,
+                                    cpn = cpn,
+                                    allowTrackTierSkip = hasLoginCookie,
+                                )
                         }
                     }
                 } else if (directOutcome is DirectAudioOutcome.Failure) {
@@ -4271,6 +4303,7 @@ class YouTube {
         val nowMs = Clock.System.now().toEpochMilliseconds()
         val ownedByVisionOs = directAudioFastPath.confirmPlayback(videoId, nowMs)
         directFallbackClientHealth.confirmPlayback(videoId)
+        ytMusic.onStreamPlaybackConfirmed(videoId)
         if (ownedByVisionOs) {
             StreamHealthRegistry.clearBotCheck()
             NetworkCoordinator.clearOfflineOrDnsError()

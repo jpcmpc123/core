@@ -260,6 +260,10 @@ actual class Extractor {
         }
     }
 
+    actual fun onStreamPlaybackConfirmed(videoId: String) {
+        tierPolicy.onPlaybackConfirmed(videoId)
+    }
+
     actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> = newPipePlayer(videoId, 0L) { false }
 
     actual fun newPipePlayer(
@@ -301,6 +305,31 @@ actual class Extractor {
         fastFailOnHead403: Boolean,
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> =
+        newPipePlayer(
+            videoId = videoId,
+            extractionId = extractionId,
+            requireVideo = requireVideo,
+            priorStreamRejected = priorStreamRejected,
+            fastFailOnHead403 = fastFailOnHead403,
+            preferredItag = null,
+            preferredAudioLanguage = null,
+            cpn = null,
+            allowTrackTierSkip = false,
+            isCancelled = isCancelled,
+        )
+
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        preferredItag: Int?,
+        preferredAudioLanguage: String?,
+        cpn: String?,
+        allowTrackTierSkip: Boolean,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> =
         ExtractorCallRegistry.runWithToken(extractionId, isCancelled) {
             ExtractRefusal.consume(videoId)
             val resultLock = Any()
@@ -326,6 +355,9 @@ actual class Extractor {
 
                 val localSkipped = localTierSkipped()
                 val remoteSkipped = remoteTierSkipped()
+                val canSkipRejectedBrave = !localSkipped || !remoteSkipped || allowTrackTierSkip
+                val canSkipRejectedRemote = !localSkipped || allowTrackTierSkip || !tierPolicy.wasTierRejectedForTrack(BRAVE_TIER, videoId)
+                val canSkipRejectedLocal = !remoteSkipped || allowTrackTierSkip || !tierPolicy.wasTierRejectedForTrack(BRAVE_TIER, videoId)
                 val bravePerTrackContentRefusal = AtomicBoolean(false)
                 if (localSkipped) {
                     recordAttempt(videoId, attempts, "$LOCAL_TIER:skipped", isCancelled)
@@ -349,6 +381,10 @@ actual class Extractor {
                         fastFailOnHead403 = fastFailOnHead403,
                         headHttp403Count = headHttp403Count,
                         shortCircuitedBy403 = shortCircuitedBy403,
+                        preferredItag = preferredItag,
+                        preferredAudioLanguage = preferredAudioLanguage,
+                        cpn = cpn,
+                        skipIfTrackRejected = canSkipRejectedBrave,
                     )?.let {
                         winner = it
                         ExtractSource.record(videoId, it.sourceLabel)
@@ -398,6 +434,10 @@ actual class Extractor {
                                                 fastFailOnHead403 = fastFailOnHead403,
                                                 headHttp403Count = headHttp403Count,
                                                 shortCircuitedBy403 = shortCircuitedBy403,
+                                                preferredItag = preferredItag,
+                                                preferredAudioLanguage = preferredAudioLanguage,
+                                                cpn = cpn,
+                                                skipIfTrackRejected = canSkipRejectedBrave,
                                             )
                                         }
                                     },
@@ -421,6 +461,10 @@ actual class Extractor {
                                                         fastFailOnHead403 = fastFailOnHead403,
                                                         headHttp403Count = headHttp403Count,
                                                         shortCircuitedBy403 = shortCircuitedBy403,
+                                                        preferredItag = preferredItag,
+                                                        preferredAudioLanguage = preferredAudioLanguage,
+                                                        cpn = cpn,
+                                                        skipIfTrackRejected = canSkipRejectedRemote,
                                                     )
                                             }
                                             if (fallbackExtract == null &&
@@ -444,6 +488,10 @@ actual class Extractor {
                                                         fastFailOnHead403 = fastFailOnHead403,
                                                         headHttp403Count = headHttp403Count,
                                                         shortCircuitedBy403 = shortCircuitedBy403,
+                                                        preferredItag = preferredItag,
+                                                        preferredAudioLanguage = preferredAudioLanguage,
+                                                        cpn = cpn,
+                                                        skipIfTrackRejected = canSkipRejectedLocal,
                                                     )
                                             }
                                             fallbackExtract
@@ -494,6 +542,10 @@ actual class Extractor {
                             fastFailOnHead403 = fastFailOnHead403,
                             headHttp403Count = headHttp403Count,
                             shortCircuitedBy403 = shortCircuitedBy403,
+                            preferredItag = preferredItag,
+                            preferredAudioLanguage = preferredAudioLanguage,
+                            cpn = cpn,
+                            skipIfTrackRejected = canSkipRejectedRemote,
                         )?.let {
                             remoteTierBrokenUntilMs = 0L
                             remoteConsecutiveFailures = 0
@@ -518,6 +570,10 @@ actual class Extractor {
                             fastFailOnHead403 = fastFailOnHead403,
                             headHttp403Count = headHttp403Count,
                             shortCircuitedBy403 = shortCircuitedBy403,
+                            preferredItag = preferredItag,
+                            preferredAudioLanguage = preferredAudioLanguage,
+                            cpn = cpn,
+                            skipIfTrackRejected = canSkipRejectedLocal,
                         )?.let {
                             localTierBrokenUntilMs = 0L
                             localConsecutiveFailures = 0
@@ -659,7 +715,16 @@ actual class Extractor {
         fastFailOnHead403: Boolean = false,
         headHttp403Count: AtomicInteger? = null,
         shortCircuitedBy403: AtomicBoolean? = null,
+        preferredItag: Int? = null,
+        preferredAudioLanguage: String? = null,
+        cpn: String? = null,
+        skipIfTrackRejected: Boolean = false,
     ): TierExtract? {
+        if (skipIfTrackRejected && tierPolicy.wasTierRejectedForTrack(tier, videoId)) {
+            recordAttempt(videoId, attempts, "$tier:track_rejected_skip", isCancelled)
+            Logger.d(TAG, "PipePipe[$tier] skipped for $videoId (tier already rejected for this track)")
+            return null
+        }
         val startedAtMs = SystemClock.elapsedRealtime()
         try {
             if (isCancelled()) return null
@@ -708,7 +773,12 @@ actual class Extractor {
                 unverifiedTier = tier
             } else {
                 val headStartedMs = SystemClock.elapsedRealtime()
-                val probeResult = pipeResult.probeRandomStream()
+                val probeResult =
+                    pipeResult.probeRandomStream(
+                        preferredItag = preferredItag,
+                        preferredAudioLanguage = preferredAudioLanguage,
+                        cpn = cpn,
+                    )
                 val headMs = SystemClock.elapsedRealtime() - headStartedMs
                 if (isCancelled() || probeResult is StreamProbeResult.Cancelled) {
                     attempts.add("$tier:cancelled/${extractMs}ms")
@@ -849,8 +919,17 @@ actual class Extractor {
         fastFailOnHead403: Boolean = false,
         headHttp403Count: AtomicInteger? = null,
         shortCircuitedBy403: AtomicBoolean? = null,
+        preferredItag: Int? = null,
+        preferredAudioLanguage: String? = null,
+        cpn: String? = null,
+        skipIfTrackRejected: Boolean = false,
     ): TierExtract? {
         if (isCancelled()) return null
+        if (skipIfTrackRejected && tierPolicy.wasTierRejectedForTrack(BRAVE_TIER, videoId)) {
+            recordAttempt(videoId, attempts, "$BRAVE_TIER:track_rejected_skip", isCancelled)
+            Logger.d(TAG, "BravePipe skipped for $videoId (tier already rejected for this track)")
+            return null
+        }
         if (braveBotSkipped()) {
             recordAttempt(videoId, attempts, "$BRAVE_TIER:bot_skipped", isCancelled)
             Logger.d(TAG, "BravePipe skipped for $videoId (active bot-check cooldown)")
@@ -883,7 +962,12 @@ actual class Extractor {
                 unverifiedTier = BRAVE_TIER
             } else {
                 val headStartedMs = SystemClock.elapsedRealtime()
-                val probeResult = braveResult.probeRandomStream()
+                val probeResult =
+                    braveResult.probeRandomStream(
+                        preferredItag = preferredItag,
+                        preferredAudioLanguage = preferredAudioLanguage,
+                        cpn = cpn,
+                    )
                 val headMs = SystemClock.elapsedRealtime() - headStartedMs
                 if (isCancelled() || probeResult is StreamProbeResult.Cancelled) {
                     attempts.add("$BRAVE_TIER:cancelled/${extractMs}ms")

@@ -31,6 +31,14 @@ internal class PlaybackWaveforms(
 
     private val tracks = LinkedHashMap<String, Track>(8, 0.75f, true)
 
+    @Volatile
+    private var totalObservers: Int = 0
+
+    @Volatile
+    var onObserverActivityChanged: ((Boolean) -> Unit)? = null
+
+    fun hasActiveObservers(): Boolean = totalObservers > 0
+
     private fun track(mediaId: String): Track {
         val result = tracks.getOrPut(mediaId) { Track() }
         val iterator = tracks.entries.iterator()
@@ -45,7 +53,19 @@ internal class PlaybackWaveforms(
         mediaId: String,
         onProgress: (FloatArray) -> Unit,
     ): FloatArray? {
-        val track = synchronized(this) { track(mediaId).also { it.observers++ } }
+        var becameActive = false
+        val track =
+            synchronized(this) {
+                val t = track(mediaId)
+                t.observers++
+                val prevTotal = totalObservers
+                totalObservers = prevTotal + 1
+                becameActive = prevTotal == 0
+                t
+            }
+        if (becameActive) {
+            onObserverActivityChanged?.invoke(true)
+        }
         try {
             // This collector lives for the displayed track, not for a separate file decode. Its
             // latest snapshot remains available after EOS/pause and is never cleared at EOF.
@@ -54,7 +74,16 @@ internal class PlaybackWaveforms(
                 onProgress(bars)
             }
         } finally {
-            synchronized(this) { track.observers-- }
+            var becameInactive = false
+            synchronized(this) {
+                track.observers--
+                val nextTotal = (totalObservers - 1).coerceAtLeast(0)
+                totalObservers = nextTotal
+                becameInactive = nextTotal == 0
+            }
+            if (becameInactive) {
+                onObserverActivityChanged?.invoke(false)
+            }
         }
         return null
     }

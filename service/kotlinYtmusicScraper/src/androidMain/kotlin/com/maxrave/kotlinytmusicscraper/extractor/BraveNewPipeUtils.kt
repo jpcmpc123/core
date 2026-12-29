@@ -38,13 +38,25 @@ internal fun updateStreamHealthCheckProxy(proxy: Proxy?) {
  * Pick one random URL whose itag belongs to [ITAG.AUDIO] or [ITAG.VIDEO] and HEAD it. Returns
  * [StreamProbeResult] differentiating genuine HTTP rejections from transient 4G timeouts.
  */
-internal fun List<Pair<Int, String>>.headCheckTarget(): Pair<Int, String>? =
-    ITAG.AUDIO_PROBE_ORDER.firstNotNullOfOrNull { target -> firstOrNull { it.first == target } }
-        ?: firstOrNull { it.first in ITAG.AUDIO_PLAYABLE }
-        ?: firstOrNull { it.first in ITAG.VIDEO }
+internal fun List<Pair<Int, String>>.headCheckTarget(
+    preferredItag: Int? = null,
+    preferredAudioLanguage: String? = null,
+    cpn: String? = null,
+): Pair<Int, String>? =
+    ExtractorTierPolicy.selectProbeStreamUrl(
+        streams = this,
+        preferredItag = preferredItag,
+        preferredAudioLanguage = preferredAudioLanguage,
+        cpn = cpn,
+    )
 
-internal fun List<Pair<Int, String>>.probeRandomStream(trackRegistry: Boolean = true): StreamProbeResult {
-    val candidate = headCheckTarget() ?: return StreamProbeResult.Rejected(0)
+internal fun List<Pair<Int, String>>.probeRandomStream(
+    trackRegistry: Boolean = true,
+    preferredItag: Int? = null,
+    preferredAudioLanguage: String? = null,
+    cpn: String? = null,
+): StreamProbeResult {
+    val candidate = headCheckTarget(preferredItag, preferredAudioLanguage, cpn) ?: return StreamProbeResult.Rejected(0)
     if (trackRegistry && ExtractorCallRegistry.isCurrentCancelled()) return StreamProbeResult.Cancelled
     val token = if (trackRegistry) ExtractorCallRegistry.activeToken() else null
     val request =

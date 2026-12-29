@@ -11,8 +11,11 @@ import kotlin.math.roundToInt
 
 /** Playback-only stereo DSP. It neither downloads audio nor touches the waveform/AutoMix readers. */
 @UnstableApi
-class EightDAudioProcessor(orbit: EightDOrbit) : BaseAudioProcessor() {
+class EightDAudioProcessor(private val orbit: EightDOrbit) : BaseAudioProcessor() {
     private val kernel = EightDKernel(orbit)
+
+    override fun isActive(): Boolean =
+        super.isActive() && (orbit.snapshot().effect != null || !kernel.isBypassed)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat =
         if (inputAudioFormat.channelCount == 2 &&

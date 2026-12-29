@@ -140,4 +140,67 @@ class ExtractorTierPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun headVerifiedRejectionMarksTierRejectedForThatTrackOnlyAndClearsOnConfirmOrReset() {
+        var now = 10_000L
+        val policy =
+            ExtractorTierPolicy(
+                nowMs = { now },
+                trackRejectedTtlMs = 60_000L,
+            )
+        policy.recordServed(videoId = "1kHFyMaga7M", tier = "brave", unverified = false)
+        policy.onStreamRejected("1kHFyMaga7M")
+
+        assertTrue(policy.wasTierRejectedForTrack("brave", "1kHFyMaga7M"))
+        assertFalse(policy.wasTierRejectedForTrack("brave", "OTHER_TRACK"))
+        assertFalse(policy.wasTierRejectedForTrack("pipepipe.dev", "1kHFyMaga7M"))
+
+        // Confirmed playback clears per-track rejection immediately
+        policy.onPlaybackConfirmed("1kHFyMaga7M")
+        assertFalse(policy.wasTierRejectedForTrack("brave", "1kHFyMaga7M"))
+
+        // Re-reject and verify reset() (network switch/restore) clears it too
+        policy.recordServed(videoId = "VL4hK-PAubQ", tier = "brave", unverified = false)
+        policy.onStreamRejected("VL4hK-PAubQ")
+        assertTrue(policy.wasTierRejectedForTrack("brave", "VL4hK-PAubQ"))
+        policy.reset()
+        assertFalse(policy.wasTierRejectedForTrack("brave", "VL4hK-PAubQ"))
+
+        // TTL expiry clears stale entries
+        policy.recordServed(videoId = "TTL_TRACK", tier = "brave", unverified = false)
+        policy.onStreamRejected("TTL_TRACK")
+        assertTrue(policy.wasTierRejectedForTrack("brave", "TTL_TRACK"))
+        now += 60_000L
+        assertFalse(policy.wasTierRejectedForTrack("brave", "TTL_TRACK"))
+    }
+
+    @Test
+    fun selectProbeStreamUrlAlignsPreferredItagLanguageAndCpn() {
+        val streams =
+            listOf(
+                140 to "https://rr1.googlevideo.com/videoplayback?itag=140&id=1",
+                251 to "https://rr1.googlevideo.com/videoplayback?itag=251&id=2",
+            )
+        val picked251 =
+            ExtractorTierPolicy.selectProbeStreamUrl(
+                streams = streams,
+                preferredItag = 251,
+                preferredAudioLanguage = null,
+                cpn = "ABC123CPN",
+            )
+        assertNotNull(picked251)
+        assertEquals(251, picked251.first)
+        assertEquals("https://rr1.googlevideo.com/videoplayback?itag=251&id=2&cpn=ABC123CPN", picked251.second)
+
+        // Does not duplicate cpn= if already present
+        val alreadyHasCpn =
+            ExtractorTierPolicy.selectProbeStreamUrl(
+                streams = listOf(140 to "https://rr1.googlevideo.com/videoplayback?itag=140&cpn=EXISTING"),
+                preferredItag = 140,
+                preferredAudioLanguage = null,
+                cpn = "ABC123CPN",
+            )
+        assertEquals("https://rr1.googlevideo.com/videoplayback?itag=140&cpn=EXISTING", alreadyHasCpn?.second)
+    }
 }

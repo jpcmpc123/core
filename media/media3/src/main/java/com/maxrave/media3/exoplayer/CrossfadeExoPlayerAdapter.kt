@@ -15,6 +15,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessorChain
@@ -29,6 +30,8 @@ import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.common.NetworkCoordinator
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
+import com.maxrave.domain.data.player.AudioPipelinePolicy
+import com.maxrave.domain.data.player.AudioPipelineState
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.EqualizerConfig
@@ -154,6 +157,9 @@ internal class CrossfadeExoPlayerAdapter(
                 val newEnabled = (enabled == DataStoreManager.TRUE)
                 crossfadeEnabled = newEnabled
                 Logger.d(TAG, "Crossfade enabled: $crossfadeEnabled")
+                if (newEnabled) {
+                    reconcileActivePlayerAudioPipeline()
+                }
                 if (!newEnabled && (isCrossfading || crossfadeTransitionJob?.isActive == true)) {
                     if (secondaryPlayer != null && forwardingPlayer.wrappedPlayer === secondaryPlayer) {
                         commitIncomingAsCurrentInternal()
@@ -162,6 +168,16 @@ internal class CrossfadeExoPlayerAdapter(
                         cancelCrossfadeAsAbortedInternal()
                     }
                 }
+            }
+        }
+        adapterScope.launch {
+            dataStoreManager.normalizeVolume.distinctUntilChanged().collect { enabled ->
+                normalizeVolumeEnabled = (enabled == DataStoreManager.TRUE)
+            }
+        }
+        waveformReader.setOnWaveformObserverActivityChanged { active ->
+            if (active) {
+                reconcileActivePlayerAudioPipeline()
             }
         }
         adapterScope.launch {
@@ -246,6 +262,19 @@ internal class CrossfadeExoPlayerAdapter(
      * initializers execute top-to-bottom in `<init>` before `createExoPlayerInstance()`.
      */
     private val playerNormGains = Collections.synchronizedMap(WeakHashMap<ExoPlayer, TrackNormalizationGain>())
+
+    private class PlayerAudioPipelineTracker(
+        @Volatile var offloadEnabled: Boolean = false,
+        @Volatile var softwareDspBypassed: Boolean = false,
+        @Volatile var isPrecache: Boolean = false,
+        val mediaId: String? = null,
+        val filter: CrossfadeFilterAudioProcessor? = null,
+    )
+
+    private val playerPipelineTrackers = Collections.synchronizedMap(WeakHashMap<ExoPlayer, PlayerAudioPipelineTracker>())
+
+    @Volatile
+    private var normalizeVolumeEnabled = false
 
     /**
      * The delay and reverb settings in force. Read exactly like [internalEqualizerConfig]: every
@@ -875,6 +904,11 @@ internal class CrossfadeExoPlayerAdapter(
         isPrecache: Boolean = false,
     ): PlayerWithFilter {
         val normGain = TrackNormalizationGain()
+        if (normalizeVolumeEnabled && !mediaId.isNullOrBlank()) {
+            streamRepository.peekCachedLoudnessDb(mediaId)?.let { cachedLoudness ->
+                normGain.gainDb = AudioPipelinePolicy.computeCutOnlyReplayGainDb(cachedLoudness)
+            }
+        }
         val silenceSkipping = FloatSafeSilenceSkippingAudioProcessor()
         val sonic = SonicAudioProcessor()
         val crossfadeFilter = CrossfadeFilterAudioProcessor()
@@ -980,6 +1014,20 @@ internal class CrossfadeExoPlayerAdapter(
                 .build()
 
         playerNormGains[player] = normGain
+        val tracker =
+            PlayerAudioPipelineTracker(
+                isPrecache = isPrecache,
+                mediaId = mediaId,
+                filter = crossfadeFilter,
+            )
+        playerPipelineTrackers[player] = tracker
+        val initialState = buildAudioPipelineState(player, tracker)
+        val initialOffload = AudioPipelinePolicy.isAudioOffloadEligible(initialState)
+        tracker.offloadEnabled = initialOffload
+        tracker.softwareDspBypassed = !AudioPipelinePolicy.isAnySoftwareDspRequired(initialState)
+        if (initialOffload) {
+            applyAudioOffloadPreferences(player, enabled = true)
+        }
 
         // The output the user picked, if any: a player built for the next track, a crossfade or a
         // precache starts where the others are playing rather than back on the system's choice.
@@ -1327,6 +1375,20 @@ internal class CrossfadeExoPlayerAdapter(
         }
     }
 
+    override fun seekTo(
+        mediaItemIndex: Int,
+        positionMs: Long,
+        playWhenReady: Boolean,
+    ) {
+        runOnAdapterMain {
+            if (mediaItemIndex in playlist.indices && mediaItemIndex != localCurrentMediaItemIndex) {
+                pausedAtMs = 0L
+            }
+            internalPlayWhenReady = playWhenReady
+            seekToInternal(mediaItemIndex, positionMs)
+        }
+    }
+
     private fun seekToInternal(
         mediaItemIndex: Int,
         positionMs: Long,
@@ -1334,6 +1396,10 @@ internal class CrossfadeExoPlayerAdapter(
         if (mediaItemIndex !in playlist.indices) return
         val shouldPlay = internalPlayWhenReady
         val targetMediaId = playlist[mediaItemIndex].mediaId
+        val currentMediaId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
+        if (mediaItemIndex != localCurrentMediaItemIndex || shouldClearLongPauseTimestamp(currentMediaId, targetMediaId)) {
+            pausedAtMs = 0L
+        }
 
         // Cancel any ongoing crossfade
         if (isCrossfading || crossfadeTransitionJob?.isActive == true) {
@@ -1464,7 +1530,29 @@ internal class CrossfadeExoPlayerAdapter(
     // ========== Media Item Management ==========
 
     override fun setMediaItem(mediaItem: GenericMediaItem) {
+        setMediaItemInternal(mediaItem, desiredPlayWhenReady = null)
+    }
+
+    override fun setMediaItem(
+        mediaItem: GenericMediaItem,
+        playWhenReady: Boolean,
+    ) {
+        setMediaItemInternal(mediaItem, desiredPlayWhenReady = playWhenReady)
+    }
+
+    private fun setMediaItemInternal(
+        mediaItem: GenericMediaItem,
+        desiredPlayWhenReady: Boolean?,
+    ) {
         runOnAdapterMain {
+            val previousMediaId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
+            if (shouldClearLongPauseTimestamp(previousMediaId, mediaItem.mediaId)) {
+                pausedAtMs = 0L
+            }
+            if (desiredPlayWhenReady != null) {
+                internalPlayWhenReady = desiredPlayWhenReady
+            }
+
             // Cancel ongoing operations
             currentLoadJob?.cancel()
             cancelPrecaching()
@@ -1735,6 +1823,7 @@ internal class CrossfadeExoPlayerAdapter(
             currentLoadJob?.cancel()
             loadingMediaId?.let { streamResolveCoordinator?.cancel(it) }
             loadingMediaId = null
+            pausedAtMs = 0L
             cancelPrecaching()
             playlist.clear()
             localCurrentMediaItemIndex = -1
@@ -2018,6 +2107,7 @@ internal class CrossfadeExoPlayerAdapter(
             internalPlaybackPitch = value.pitch
             val params = PlaybackParameters(value.speed, value.pitch)
             runOnAdapterMain {
+                reconcileActivePlayerAudioPipelineInternal()
                 currentPlayer?.playbackParameters = params
                 // Also apply to secondary player during crossfade
                 secondaryPlayer?.playbackParameters = params
@@ -2065,7 +2155,12 @@ internal class CrossfadeExoPlayerAdapter(
             // the local pipeline produces no audio, so the processor never sees data and the fade
             // would have to be rebuilt as a volume ramp on the receiver. Decided against: the sleep
             // timer simply stops the cast device without fading.
-            internalSleepFadeFactor = value.coerceIn(0f, 1f)
+            val clamped = value.coerceIn(0f, 1f)
+            val prev = internalSleepFadeFactor
+            internalSleepFadeFactor = clamped
+            if (AudioPipelinePolicy.isSleepFadeRequired(clamped) && !AudioPipelinePolicy.isSleepFadeRequired(prev)) {
+                reconcileActivePlayerAudioPipeline()
+            }
         }
 
     /**
@@ -2085,16 +2180,21 @@ internal class CrossfadeExoPlayerAdapter(
         preampDb: Float,
     ) {
         internalEqualizerConfig = EqualizerConfig.fromLegacy(bandsDb, preampDb)
+        reconcileActivePlayerAudioPipeline()
     }
 
     override fun setEqualizerConfig(config: EqualizerConfig) {
         internalEqualizerConfig = config
+        reconcileActivePlayerAudioPipeline()
     }
 
     override fun setTrackNormalizationGainDb(gainDb: Float) {
         val safeGain = if (gainDb.isFinite()) gainDb.coerceIn(-12f, 6f) else 0f
         val target = (if (isCrossfading) secondaryPlayer ?: currentPlayer else currentPlayer) ?: return
         playerNormGains[target]?.gainDb = safeGain
+        if (AudioPipelinePolicy.isReplayGainActive(safeGain)) {
+            runOnAdapterMain { reconcileAudioPipelineForPlayer(target) }
+        }
     }
 
     /**
@@ -2111,10 +2211,12 @@ internal class CrossfadeExoPlayerAdapter(
      */
     override fun setAudioEffects(effects: AudioEffects) {
         internalAudioEffects = effects
+        reconcileActivePlayerAudioPipeline()
     }
 
     override fun setEightD(effect: EightDEffect?) {
         eightDOrbit.setEffect(effect)
+        reconcileActivePlayerAudioPipeline()
     }
 
     override var skipSilenceEnabled: Boolean
@@ -2122,11 +2224,109 @@ internal class CrossfadeExoPlayerAdapter(
         set(value) {
             internalSkipSilence = value
             runOnAdapterMain {
+                reconcileActivePlayerAudioPipelineInternal()
                 currentPlayer?.skipSilenceEnabled = value
                 // Also apply to secondary player during crossfade
                 secondaryPlayer?.skipSilenceEnabled = value
             }
         }
+
+    private fun buildAudioPipelineState(
+        player: ExoPlayer,
+        tracker: PlayerAudioPipelineTracker,
+    ): AudioPipelineState {
+        val mediaId = tracker.mediaId
+        val cleanId = mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        val isVideo =
+            (mediaId != null && mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)) ||
+                (watchVideoEnabled && isCurrentTrackVideo())
+        val isLive = cleanId != null && LiveStreamRegistry.isLive(cleanId)
+        val crossfadeArmed =
+            crossfadeEnabled &&
+                !crossfadeSuppressed &&
+                internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE
+        return AudioPipelineState(
+            equalizerConfig = internalEqualizerConfig,
+            replayGainDb = playerNormGains[player]?.gainDb ?: 0f,
+            audioEffects = internalAudioEffects,
+            eightDActive = eightDOrbit.snapshot().effect != null,
+            sleepFadeFactor = internalSleepFadeFactor,
+            speed = internalPlaybackSpeed,
+            pitch = internalPlaybackPitch,
+            skipSilenceEnabled = internalSkipSilence,
+            crossfadeFilterActive = tracker.filter?.enabled == true,
+            crossfadeArmed = crossfadeArmed,
+            waveformObserved = waveformReader.hasActiveWaveformObservers(),
+            isVideoTrack = isVideo,
+            isLiveTrack = isLive,
+            isCastActive = isCastActive,
+            isPrecachePlayer = tracker.isPrecache,
+        )
+    }
+
+    private fun applyAudioOffloadPreferences(
+        player: ExoPlayer,
+        enabled: Boolean,
+    ) {
+        val offloadPrefs =
+            if (enabled) {
+                TrackSelectionParameters.AudioOffloadPreferences
+                    .Builder()
+                    .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+                    .setIsGaplessSupportRequired(true)
+                    .setIsSpeedChangeSupportRequired(false)
+                    .build()
+            } else {
+                TrackSelectionParameters.AudioOffloadPreferences.DEFAULT
+            }
+        // Keep experimentalSetOffloadSchedulingEnabled disabled so synced lyrics, SponsorBlock,
+        // and Sleep Timer position callbacks stay exact.
+        player.trackSelectionParameters =
+            player.trackSelectionParameters
+                .buildUpon()
+                .setAudioOffloadPreferences(offloadPrefs)
+                .build()
+    }
+
+    private fun reconcileActivePlayerAudioPipeline() {
+        runOnAdapterMain {
+            reconcileActivePlayerAudioPipelineInternal()
+        }
+    }
+
+    private fun reconcileActivePlayerAudioPipelineInternal() {
+        currentPlayer?.let { reconcileAudioPipelineForPlayer(it) }
+        secondaryPlayer?.let { reconcileAudioPipelineForPlayer(it) }
+    }
+
+    private fun reconcileAudioPipelineForPlayer(player: ExoPlayer) {
+        val tracker = playerPipelineTrackers[player] ?: return
+        val state = buildAudioPipelineState(player, tracker)
+        val dspRequired = AudioPipelinePolicy.isAnySoftwareDspRequired(state)
+        val offloadEligible = AudioPipelinePolicy.isAudioOffloadEligible(state)
+
+        // Immediately exit offload when any DSP, waveform observer, sleep fade, or crossfade activates.
+        // Never force offload back ON mid-playing track to avoid audible hiccups on EQ toggle-off.
+        if (tracker.offloadEnabled && !offloadEligible) {
+            tracker.offloadEnabled = false
+            tracker.softwareDspBypassed = !dspRequired
+            applyAudioOffloadPreferences(player, enabled = false)
+            Logger.d(TAG, "AudioOffload disabled mid-track for ${tracker.mediaId} (dspRequired=$dspRequired)")
+            return
+        }
+
+        // Software bypass -> software DSP active: trigger MediaCodecAudioRenderer.onPositionReset()
+        // -> audioSink.flush() -> AudioProcessingPipeline.flush() without re-resolving URLs.
+        if (dspRequired && tracker.softwareDspBypassed && !tracker.offloadEnabled) {
+            tracker.softwareDspBypassed = false
+            val pbState = player.playbackState
+            if (pbState == Player.STATE_READY || pbState == Player.STATE_BUFFERING) {
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                player.seekTo(pos)
+                Logger.d(TAG, "Flushed AudioProcessingPipeline for ${tracker.mediaId} at ${pos}ms (bypass -> DSP)")
+            }
+        }
+    }
 
     // ========== Listener Management ==========
 
@@ -4954,6 +5154,11 @@ internal fun shouldReloadAfterLongPause(
     if (isCurrentPlayerReady && isLocalOrDownloaded) return false
     return true
 }
+
+internal fun shouldClearLongPauseTimestamp(
+    currentMediaId: String?,
+    nextMediaId: String?,
+): Boolean = currentMediaId == null || currentMediaId != nextMediaId
 
 internal fun shouldRetryPlayerSourceError(
     isUnrecoverable: Boolean,

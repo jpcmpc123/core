@@ -101,6 +101,8 @@ actual class Extractor {
 
     actual fun onStreamRejected(videoId: String) {}
 
+    actual fun onStreamPlaybackConfirmed(videoId: String) {}
+
     actual fun clearHeadTrust() {
         braveBotCooldownUntilMs = 0L
     }
@@ -152,6 +154,20 @@ actual class Extractor {
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> =
         newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected, fastFailOnHead403 = false, isCancelled = isCancelled)
+
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        preferredItag: Int?,
+        preferredAudioLanguage: String?,
+        cpn: String?,
+        allowTrackTierSkip: Boolean,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> =
+        newPipePlayer(videoId, extractionId, requireVideo, priorStreamRejected, fastFailOnHead403, isCancelled)
 
     actual fun newPipePlayer(
         videoId: String,

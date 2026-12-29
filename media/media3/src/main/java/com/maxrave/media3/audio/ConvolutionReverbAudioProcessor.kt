@@ -100,6 +100,10 @@ class ConvolutionReverbAudioProcessor(
         return inputAudioFormat
     }
 
+    override fun isActive(): Boolean =
+        super.isActive() &&
+            (com.maxrave.domain.data.player.AudioPipelinePolicy.isReverbRequired(effects()) || !bypass)
+
     // isActive() is deliberately NOT overridden, for the reason spelled out in
     // EqualizerAudioProcessor: the base class answers it from the format onConfigure just returned,
     // which is exactly the right question. Whether a reverb is selected has nothing to do with it —

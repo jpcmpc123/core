@@ -48,7 +48,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
@@ -106,6 +108,9 @@ internal class StreamRepositoryImpl(
     private val omvAudioTargetResolver = OmvAudioTargetResolver()
     private val omvMappingPersistMutex = Mutex()
     private val omvMappingJson = Json { ignoreUnknownKeys = true }
+    private val omvBackgroundLookupLock = Any()
+    private val omvBackgroundLookupInFlight = mutableSetOf<String>()
+    private val omvBackgroundLookupSemaphore = Semaphore(2)
 
     private val trackingJobLock = Any()
     private var trackingResolveSeq = 0L
@@ -205,6 +210,76 @@ internal class StreamRepositoryImpl(
             omvMappingPersistMutex.withLock {
                 runCatching {
                     manager.setOmvToAtvMappingJson(encoded)
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
+    private fun scheduleBackgroundOmvLookup(
+        videoId: String,
+        title: String?,
+        artist: String?,
+        expectedDurationSec: Int?,
+        dataStoreManager: DataStoreManager?,
+    ) {
+        if (videoId.isBlank()) return
+        if (omvAudioTargetResolver.mappedAtvOf(videoId) != null || omvAudioTargetResolver.hasNegativeEntry(videoId)) return
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        if (!NetworkCoordinator.isOnline || NetworkCoordinator.isRecentOfflineOrDnsError(nowMs)) return
+        val claimed =
+            synchronized(omvBackgroundLookupLock) {
+                omvBackgroundLookupInFlight.add(videoId)
+            }
+        if (!claimed) return
+        backgroundScope.launch {
+            try {
+                omvBackgroundLookupSemaphore.withPermit {
+                    if (omvAudioTargetResolver.mappedAtvOf(videoId) != null || omvAudioTargetResolver.hasNegativeEntry(videoId)) {
+                        return@withPermit
+                    }
+                    val permitNowMs = Clock.System.now().toEpochMilliseconds()
+                    if (!NetworkCoordinator.isOnline || NetworkCoordinator.isRecentOfflineOrDnsError(permitNowMs)) {
+                        return@withPermit
+                    }
+                    when (
+                        val outcome =
+                            youTube.resolveOfficialAudioVariantResult(
+                                videoId = videoId,
+                                title = title,
+                                artist = artist,
+                                expectedDurationSec = expectedDurationSec,
+                            )
+                    ) {
+                        is AudioVariantResolution.Found -> {
+                            val atvId = outcome.videoId
+                            if (atvId.isNotBlank() && atvId != videoId) {
+                                // Only record positive mapping + persist for next play/precache;
+                                // never invalidate the active track's format or cache mid-playback.
+                                omvAudioTargetResolver.recordPositive(videoId, atvId)
+                                persistOmvMappingsAsync(dataStoreManager)
+                                Logger.i("Stream", "Background OMV $videoId -> ATV $atvId cached for next play")
+                            } else {
+                                omvAudioTargetResolver.recordNegative(videoId)
+                            }
+                        }
+
+                        AudioVariantResolution.NotFound -> {
+                            omvAudioTargetResolver.recordNegative(videoId)
+                        }
+
+                        is AudioVariantResolution.TransientFailure -> {
+                            Logger.d("Stream", "Background OMV -> ATV lookup transiently failed for $videoId (${outcome.reason})")
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Logger.d("Stream", "Background OMV -> ATV lookup aborted for $videoId: ${e.message}")
+            } finally {
+                synchronized(omvBackgroundLookupLock) {
+                    omvBackgroundLookupInFlight.remove(videoId)
                 }
             }
         }
@@ -408,6 +483,12 @@ internal class StreamRepositoryImpl(
         withContext(Dispatchers.IO) {
             youTube.warmUpDecoder()
         }
+
+    override fun peekCachedLoudnessDb(videoId: String): Float? {
+        val cleanId = videoId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        return formatCache.value[cleanId]?.second?.loudnessDb
+            ?: formatCache.value[videoId]?.second?.loudnessDb
+    }
 
     override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> =
         flow {
@@ -728,11 +809,15 @@ internal class StreamRepositoryImpl(
                 if (allowAudioUpgrade) {
                     ensureOmvMappingsHydrated(dataStoreManager)
                 }
+                val isActiveTrack =
+                    !isDownloading &&
+                        (NetworkCoordinator.activeMediaId == null || videoId == NetworkCoordinator.activeMediaId)
                 val initialResolution =
                     omvAudioTargetResolver.resolveInitialTarget(
                         videoId = videoId,
                         localVideoType = localSong?.videoType,
                         allowAudioUpgrade = allowAudioUpgrade,
+                        allowBlockingLookup = !isActiveTrack,
                     ) {
                         youTube.resolveOfficialAudioVariantResult(
                             videoId = videoId,
@@ -745,6 +830,18 @@ internal class StreamRepositoryImpl(
                 if (initialResolution.upgradedBeforePlayer && initialResolveId != videoId) {
                     Logger.i("Stream", "Pre-resolved OMV $videoId -> ATV $initialResolveId before extraction")
                     persistOmvMappingsAsync(dataStoreManager)
+                } else if (isActiveTrack &&
+                    allowAudioUpgrade &&
+                    initialResolveId == videoId &&
+                    localSong?.videoType == MUSIC_VIDEO_TYPE_OMV
+                ) {
+                    scheduleBackgroundOmvLookup(
+                        videoId = videoId,
+                        title = localSong.title,
+                        artist = localSong.artistName?.firstOrNull(),
+                        expectedDurationSec = localSong.durationSeconds.takeIf { it > 0 },
+                        dataStoreManager = dataStoreManager,
+                    )
                 }
                 val expectedSongDuration = localSong?.durationSeconds?.takeIf { it > 0 }
                 val primaryExpectedDuration =
@@ -865,58 +962,68 @@ internal class StreamRepositoryImpl(
                                 val lookupArtist =
                                     localSong?.artistName?.firstOrNull() ?: response.videoDetails?.author
                                 val lookupExpectedDur = localSong?.durationSeconds?.takeIf { it > 0 }
-                                when (
-                                    val outcome =
-                                        youTube.resolveOfficialAudioVariantResult(
-                                            videoId = videoId,
-                                            title = lookupTitle,
-                                            artist = lookupArtist,
-                                            expectedDurationSec = lookupExpectedDur,
-                                        )
-                                ) {
-                                    is AudioVariantResolution.Found -> {
-                                        val atvId = outcome.videoId
-                                        if (atvId.isNotBlank() && atvId != videoId) {
-                                            youTube
-                                                .player(
-                                                    atvId,
-                                                    noLogIn = muxed,
-                                                    preferredAudioLanguage = preferredAudioLanguage,
-                                                    isVideo = false,
-                                                    preferImmediateDirect = preferImmediate,
-                                                    expectedDurationSec = null,
-                                                    knownMusicVideoType = "MUSIC_VIDEO_TYPE_ATV",
-                                                    sendPlaybackTracking = sendTracking && !isDownloading,
-                                                    backgroundScope = backgroundScope,
-                                                    registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
-                                                    onBackgroundTrackingUpdate = onBgTrackingUpdate,
-                                                    preferredItag = itag,
-                                                ).onSuccess { atvData ->
-                                                    val atvDur = atvData.second.videoDetails?.lengthSeconds?.toIntOrNull()
-                                                    Logger.i(
-                                                        "Stream",
-                                                        "Upgraded OMV stream $videoId (${initialDur}s) -> ATV $atvId (${atvDur}s)",
-                                                    )
-                                                    cacheRepository.removeCachedSong(videoId)
-                                                    omvAudioTargetResolver.recordPositive(videoId, atvId, atvDur)
-                                                    persistOmvMappingsAsync(dataStoreManager)
-                                                    resolvedSourceId = atvId
-                                                    data = atvData
-                                                    response = atvData.second
-                                                    isLive = response.videoDetails?.isLive == true
-                                                }
+                                if (isActiveTrack) {
+                                    scheduleBackgroundOmvLookup(
+                                        videoId = videoId,
+                                        title = lookupTitle,
+                                        artist = lookupArtist,
+                                        expectedDurationSec = lookupExpectedDur,
+                                        dataStoreManager = dataStoreManager,
+                                    )
+                                } else {
+                                    when (
+                                        val outcome =
+                                            youTube.resolveOfficialAudioVariantResult(
+                                                videoId = videoId,
+                                                title = lookupTitle,
+                                                artist = lookupArtist,
+                                                expectedDurationSec = lookupExpectedDur,
+                                            )
+                                    ) {
+                                        is AudioVariantResolution.Found -> {
+                                            val atvId = outcome.videoId
+                                            if (atvId.isNotBlank() && atvId != videoId) {
+                                                youTube
+                                                    .player(
+                                                        atvId,
+                                                        noLogIn = muxed,
+                                                        preferredAudioLanguage = preferredAudioLanguage,
+                                                        isVideo = false,
+                                                        preferImmediateDirect = preferImmediate,
+                                                        expectedDurationSec = null,
+                                                        knownMusicVideoType = "MUSIC_VIDEO_TYPE_ATV",
+                                                        sendPlaybackTracking = sendTracking && !isDownloading,
+                                                        backgroundScope = backgroundScope,
+                                                        registerBackgroundJob = { job -> registerBackgroundTrackingJob(resolveSeq, job) },
+                                                        onBackgroundTrackingUpdate = onBgTrackingUpdate,
+                                                        preferredItag = itag,
+                                                    ).onSuccess { atvData ->
+                                                        val atvDur = atvData.second.videoDetails?.lengthSeconds?.toIntOrNull()
+                                                        Logger.i(
+                                                            "Stream",
+                                                            "Upgraded OMV stream $videoId (${initialDur}s) -> ATV $atvId (${atvDur}s)",
+                                                        )
+                                                        cacheRepository.removeCachedSong(videoId)
+                                                        omvAudioTargetResolver.recordPositive(videoId, atvId, atvDur)
+                                                        persistOmvMappingsAsync(dataStoreManager)
+                                                        resolvedSourceId = atvId
+                                                        data = atvData
+                                                        response = atvData.second
+                                                        isLive = response.videoDetails?.isLive == true
+                                                    }
+                                            }
                                         }
-                                    }
 
-                                    AudioVariantResolution.NotFound -> {
-                                        omvAudioTargetResolver.recordNegative(videoId)
-                                    }
+                                        AudioVariantResolution.NotFound -> {
+                                            omvAudioTargetResolver.recordNegative(videoId)
+                                        }
 
-                                    is AudioVariantResolution.TransientFailure -> {
-                                        Logger.w(
-                                            "Stream",
-                                            "OMV -> ATV lookup failed transiently for $videoId (${outcome.reason}); will retry next play",
-                                        )
+                                        is AudioVariantResolution.TransientFailure -> {
+                                            Logger.w(
+                                                "Stream",
+                                                "OMV -> ATV lookup failed transiently for $videoId (${outcome.reason}); will retry next play",
+                                            )
+                                        }
                                     }
                                 }
                             }

@@ -1987,8 +1987,7 @@ internal class MediaServiceHandlerImpl(
         mediaItem: GenericMediaItem,
         playWhenReady: Boolean,
     ) {
-        player.playWhenReady = playWhenReady
-        player.setMediaItem(mediaItem)
+        player.setMediaItem(mediaItem, playWhenReady)
         player.prepare()
     }
 
@@ -2009,8 +2008,14 @@ internal class MediaServiceHandlerImpl(
         streamRecoveryJob = null
         terminalError = false
         val i = if (player.shuffleModeEnabled) player.getUnshuffledIndex(index) else index
-        player.playWhenReady = true
-        player.seekTo(i, 0)
+        if (i == player.currentMediaItemIndex) {
+            // Same track tapped: keep long-pause URL refresh intact when paused > threshold.
+            player.seekTo(0L)
+            player.playWhenReady = true
+        } else {
+            // Different track in queue: switch directly without calling play() on the old track.
+            player.seekTo(i, 0L, playWhenReady = true)
+        }
     }
 
     override fun currentSongIndex(): Int = player.currentMediaItemIndex

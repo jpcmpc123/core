@@ -30,6 +30,15 @@ interface MediaPlayerInterface {
         positionMs: Long,
     )
 
+    fun seekTo(
+        mediaItemIndex: Int,
+        positionMs: Long,
+        playWhenReady: Boolean,
+    ) {
+        seekTo(mediaItemIndex, positionMs)
+        this.playWhenReady = playWhenReady
+    }
+
     fun seekBack()
 
     fun seekForward()
@@ -51,6 +60,14 @@ interface MediaPlayerInterface {
 
     // Media item management
     fun setMediaItem(mediaItem: GenericMediaItem)
+
+    fun setMediaItem(
+        mediaItem: GenericMediaItem,
+        playWhenReady: Boolean,
+    ) {
+        setMediaItem(mediaItem)
+        this.playWhenReady = playWhenReady
+    }
 
     fun addMediaItem(mediaItem: GenericMediaItem)
 

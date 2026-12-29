@@ -40,6 +40,28 @@ actual class Extractor {
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>> = emptyList()
 
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> = emptyList()
+
+    actual fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        preferredItag: Int?,
+        preferredAudioLanguage: String?,
+        cpn: String?,
+        allowTrackTierSkip: Boolean,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>> = emptyList()
+
     actual fun cancelExtraction(extractionId: Long) {}
 
     actual fun liveHlsUrl(videoId: String): String? = null
@@ -47,6 +69,8 @@ actual class Extractor {
     actual fun warmUp() {}
 
     actual fun onStreamRejected(videoId: String) {}
+
+    actual fun onStreamPlaybackConfirmed(videoId: String) {}
 
     actual fun clearHeadTrust() {}
 

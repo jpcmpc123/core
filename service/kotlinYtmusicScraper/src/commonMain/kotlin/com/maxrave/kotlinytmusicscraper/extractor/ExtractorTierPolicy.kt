@@ -14,12 +14,14 @@ internal class ExtractorTierPolicy(
     private val requiredConsecutiveHeadOk: Int = HeadTrustPolicy.DEFAULT_REQUIRED_HEAD_OK,
     private val baseCooldownMs: Long = HeadTrustPolicy.DEFAULT_BASE_COOLDOWN_MS,
     private val maxCooldownMs: Long = HeadTrustPolicy.DEFAULT_MAX_COOLDOWN_MS,
+    private val trackRejectedTtlMs: Long = DEFAULT_TRACK_REJECTED_TTL_MS,
 ) {
     private val lock = Any()
     private val policies = HashMap<String, HeadTrustPolicy>()
     private val unverifiedExtracts = LinkedHashMap<String, String>()
     private val lastServedTiers = LinkedHashMap<String, String>()
     private val lastSkippedProbeAtMs = HashMap<String, Long>()
+    private val trackRejectedTiers = LinkedHashMap<String, MutableMap<String, Long>>()
 
     private fun policyFor(tier: String): HeadTrustPolicy =
         synchronized(lock) {
@@ -91,9 +93,21 @@ internal class ExtractorTierPolicy(
         videoId: String,
         fallbackTier: String = "brave",
     ): RejectionOutcome {
+        val now = nowMs()
         val (unverifiedTier, servedTier) =
             synchronized(lock) {
-                unverifiedExtracts.remove(videoId) to lastServedTiers.remove(videoId)
+                val uv = unverifiedExtracts.remove(videoId)
+                val served = lastServedTiers.remove(videoId)
+                val rejectedForTrack = uv ?: served
+                if (videoId.isNotEmpty() && rejectedForTrack != null) {
+                    val tiers = trackRejectedTiers.remove(videoId) ?: HashMap()
+                    tiers[rejectedForTrack] = now + trackRejectedTtlMs
+                    trackRejectedTiers[videoId] = tiers
+                    while (trackRejectedTiers.size > maxTrackedIds) {
+                        trackRejectedTiers.remove(trackRejectedTiers.keys.firstOrNull() ?: break)
+                    }
+                }
+                uv to served
             }
         if (unverifiedTier != null) {
             policyFor(unverifiedTier).onSkippedStreamRejected(videoId)
@@ -105,6 +119,32 @@ internal class ExtractorTierPolicy(
             policyFor(fallbackTier).noteRejected(videoId)
         }
         return RejectionOutcome(unverifiedTier = unverifiedTier, servedTier = servedTier)
+    }
+
+    fun wasTierRejectedForTrack(
+        tier: String,
+        videoId: String,
+    ): Boolean {
+        if (videoId.isEmpty()) return false
+        val now = nowMs()
+        return synchronized(lock) {
+            val tiers = trackRejectedTiers[videoId] ?: return false
+            val expiry = tiers[tier] ?: return false
+            if (now >= expiry) {
+                tiers.remove(tier)
+                if (tiers.isEmpty()) trackRejectedTiers.remove(videoId)
+                false
+            } else {
+                true
+            }
+        }
+    }
+
+    fun onPlaybackConfirmed(videoId: String) {
+        if (videoId.isEmpty()) return
+        synchronized(lock) {
+            trackRejectedTiers.remove(videoId)
+        }
     }
 
     /**
@@ -130,12 +170,50 @@ internal class ExtractorTierPolicy(
             unverifiedExtracts.clear()
             lastServedTiers.clear()
             lastSkippedProbeAtMs.clear()
+            trackRejectedTiers.clear()
         }
     }
 
     companion object {
         const val DEFAULT_SKIPPED_TIER_PROBE_INTERVAL_MS = 60_000L
         const val DEFAULT_MAX_TRACKED_IDS = 32
+        const val DEFAULT_TRACK_REJECTED_TTL_MS = 5 * 60 * 1000L
+
+        /**
+         * Selects the exact candidate URL that playback will prefer (matching `orderByAudioTrack` +
+         * `preferredItag` / twin / `ITAG.AUDIO_PROBE_ORDER`) and appends `&cpn=` identically to
+         * `StreamRepositoryImpl` so the extractor's `GET Range: bytes=0-1023` probe matches ExoPlayer.
+         */
+        fun selectProbeStreamUrl(
+            streams: List<Pair<Int, String>>,
+            preferredItag: Int? = null,
+            preferredAudioLanguage: String? = null,
+            cpn: String? = null,
+        ): Pair<Int, String>? {
+            if (streams.isEmpty()) return null
+            val ordered = streams.orderByAudioTrack(preferredAudioLanguage)
+            val chosen =
+                preferredItag?.let { target ->
+                    ordered.firstOrNull { it.first == target }
+                        ?: com.maxrave.common.ITAG.highQualityTwinOf(target)?.let { twin ->
+                            ordered.firstOrNull { it.first == twin }
+                        }
+                }
+                    ?: com.maxrave.common.ITAG.AUDIO_PROBE_ORDER.firstNotNullOfOrNull { target ->
+                        ordered.firstOrNull { it.first == target }
+                    }
+                    ?: ordered.firstOrNull { it.first in com.maxrave.common.ITAG.AUDIO_PLAYABLE }
+                    ?: ordered.firstOrNull { it.first in com.maxrave.common.ITAG.VIDEO }
+                    ?: return null
+            val rawUrl = chosen.second
+            val effectiveUrl =
+                if (!cpn.isNullOrBlank() && !rawUrl.contains("cpn=")) {
+                    "$rawUrl&cpn=$cpn"
+                } else {
+                    rawUrl
+                }
+            return chosen.first to effectiveUrl
+        }
 
         /**
          * Returns true only when an extractor failure represents a tier-level breakage rather than

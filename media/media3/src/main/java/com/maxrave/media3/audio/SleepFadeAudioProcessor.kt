@@ -44,6 +44,9 @@ class SleepFadeAudioProcessor(
         return inputAudioFormat
     }
 
+    override fun isActive(): Boolean =
+        super.isActive() && com.maxrave.domain.data.player.AudioPipelinePolicy.isSleepFadeRequired(gain())
+
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining == 0) return

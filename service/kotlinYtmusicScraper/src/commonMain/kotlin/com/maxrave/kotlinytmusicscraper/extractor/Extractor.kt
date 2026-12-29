@@ -55,6 +55,19 @@ expect class Extractor() {
         isCancelled: () -> Boolean,
     ): List<Pair<Int, String>>
 
+    fun newPipePlayer(
+        videoId: String,
+        extractionId: Long,
+        requireVideo: Boolean,
+        priorStreamRejected: Boolean,
+        fastFailOnHead403: Boolean,
+        preferredItag: Int?,
+        preferredAudioLanguage: String?,
+        cpn: String?,
+        allowTrackTierSkip: Boolean,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, String>>
+
     fun cancelExtraction(extractionId: Long)
 
     /**
@@ -76,6 +89,9 @@ expect class Extractor() {
 
     /** Signals that URLs extracted for [videoId] failed playback, revoking HEAD trust if skipped. */
     fun onStreamRejected(videoId: String)
+
+    /** Clears per-track tier rejection markers once [videoId] confirms active playback. */
+    fun onStreamPlaybackConfirmed(videoId: String)
 
     /** Clears trusted-tier windows (e.g., on network switch or account change). */
     fun clearHeadTrust()

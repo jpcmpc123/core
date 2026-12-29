@@ -63,6 +63,12 @@ internal class WaveformReader(
             storedBars(name) ?: playbackWaveforms.observe(mediaId, onProgress)
         }
 
+    fun hasActiveWaveformObservers(): Boolean = playbackWaveforms.hasActiveObservers()
+
+    fun setOnWaveformObserverActivityChanged(listener: ((Boolean) -> Unit)?) {
+        playbackWaveforms.onObserverActivityChanged = listener
+    }
+
     fun playbackSink(delegate: AudioSink, mediaId: String?): AudioSink =
         if (mediaId.isNullOrBlank()) {
             delegate
