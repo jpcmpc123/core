@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -449,6 +450,132 @@ fun isAnimatedArtworkHostReady(url: String?): Boolean {
                 .getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
         }.getOrNull()
     return AnimatedArtworkPlayerHost.isReadyForUrl(url, preloader)
+}
+
+/**
+ * Extracts a lightweight first-frame poster for a Spotify Canvas `.mp4` directly from
+ * `CANVAS_CACHE` (read-only, zero write-lock contention with ExoPlayer/preloader) with
+ * automatic HTTP range fallback if only a prefix is cached. Must be called off the Main Thread.
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+fun extractSpotifyCanvasStillFrame(url: String): androidx.compose.ui.graphics.ImageBitmap? {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return null
+    val koin = runCatching { org.koin.mp.KoinPlatform.getKoin() }.getOrNull() ?: return null
+    val preloader = koin.getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
+    val resolved = preloader?.resolvePlaybackUrl(trimmed) ?: trimmed
+    val canvasCache = koin.getOrNull<SimpleCache>(named(Config.CANVAS_CACHE))
+    val retriever = android.media.MediaMetadataRetriever()
+    return try {
+        if (canvasCache != null) {
+            val upstreamFactory =
+                androidx.media3.datasource.okhttp.OkHttpDataSource
+                    .Factory(AnimatedArtworkPlayerHost.resolveHttpClient())
+            val readOnlyCacheFactory =
+                CacheDataSource
+                    .Factory()
+                    .setCache(canvasCache)
+                    .setCacheWriteDataSinkFactory(null)
+                    .setCacheReadDataSourceFactory(FileDataSource.Factory())
+                    .setUpstreamDataSourceFactory(upstreamFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            val knownLength =
+                androidx.media3.datasource.cache.ContentMetadata
+                    .getContentLength(canvasCache.getContentMetadata(resolved))
+            val mediaDataSource =
+                object : android.media.MediaDataSource() {
+                    private val dataSource = readOnlyCacheFactory.createDataSource()
+                    private var currentPos = -1L
+                    private var opened = false
+                    private var cachedSize = knownLength
+
+                    @Synchronized
+                    override fun getSize(): Long {
+                        if (cachedSize > 0L) return cachedSize
+                        return runCatching {
+                            val openedLen =
+                                dataSource.open(
+                                    androidx.media3.datasource.DataSpec
+                                        .Builder()
+                                        .setUri(resolved)
+                                        .setPosition(0L)
+                                        .build(),
+                                )
+                            opened = true
+                            currentPos = 0L
+                            if (openedLen != C.LENGTH_UNSET.toLong() && openedLen > 0L) {
+                                cachedSize = openedLen
+                                openedLen
+                            } else {
+                                -1L
+                            }
+                        }.getOrDefault(-1L)
+                    }
+
+                    @Synchronized
+                    override fun readAt(
+                        position: Long,
+                        buffer: ByteArray,
+                        offset: Int,
+                        size: Int,
+                    ): Int {
+                        if (size <= 0) return 0
+                        if (cachedSize > 0L && position >= cachedSize) return -1
+                        if (!opened || position != currentPos) {
+                            if (opened) {
+                                runCatching { dataSource.close() }
+                                opened = false
+                            }
+                            val spec =
+                                androidx.media3.datasource.DataSpec
+                                    .Builder()
+                                    .setUri(resolved)
+                                    .setPosition(position)
+                                    .build()
+                            val remaining = dataSource.open(spec)
+                            opened = true
+                            currentPos = position
+                            if (cachedSize <= 0L && remaining != C.LENGTH_UNSET.toLong() && remaining > 0L) {
+                                cachedSize = position + remaining
+                            }
+                        }
+                        val read = dataSource.read(buffer, offset, size)
+                        if (read == C.RESULT_END_OF_INPUT) return -1
+                        currentPos += read
+                        return read
+                    }
+
+                    @Synchronized
+                    override fun close() {
+                        if (opened) {
+                            runCatching { dataSource.close() }
+                            opened = false
+                            currentPos = -1L
+                        }
+                    }
+                }
+            retriever.setDataSource(mediaDataSource)
+        } else {
+            retriever.setDataSource(resolved, emptyMap())
+        }
+        val bitmap =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    0L,
+                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    540,
+                    960,
+                )
+            } else {
+                retriever.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+        bitmap?.asImageBitmap()
+    } catch (t: Throwable) {
+        Logger.d("MediaPlayerView", "Spotify canvas first-frame extract skipped: ${t.message}")
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
 }
 
 /**

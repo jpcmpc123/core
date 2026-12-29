@@ -60,7 +60,7 @@ object AnimatedArtworkPlayerHost {
             .build()
     }
 
-    private fun resolveHttpClient(): OkHttpClient =
+    internal fun resolveHttpClient(): OkHttpClient =
         runCatching {
             KoinPlatform.getKoin().getOrNull<OkHttpClient>(named(Config.MEDIA_OKHTTP_CLIENT))
         }.getOrNull() ?: fallbackHttpClient

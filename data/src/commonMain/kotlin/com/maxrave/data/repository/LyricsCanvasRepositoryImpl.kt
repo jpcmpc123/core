@@ -284,6 +284,7 @@ internal class LyricsCanvasRepositoryImpl(
                                         emit(Resource.Error<CanvasResult>("Not found"))
                                     }
                                 }.onFailure {
+                                    if (it is CancellationException) throw it
                                     Logger.e("Canvas", "Error: ${it.message}")
                                     emit(Resource.Error<CanvasResult>(it.message ?: "Not found"))
                                 }
