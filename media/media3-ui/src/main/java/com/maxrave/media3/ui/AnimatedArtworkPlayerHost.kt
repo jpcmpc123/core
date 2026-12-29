@@ -219,7 +219,6 @@ object AnimatedArtworkPlayerHost {
         if (urlChanged) {
             exo.playWhenReady = false
             exo.stop()
-            exo.clearVideoSurface()
         }
         firstFrameRenderedForAttach = false
         currentOriginalUrl = trimmed
@@ -312,6 +311,7 @@ object AnimatedArtworkPlayerHost {
      * strictly released and background CPU/GPU/battery overhead is zero.
      */
     fun suspendToIdle() {
+        val wasAttached = isAttached
         isAppForeground = false
         isAttached = false
         firstFrameRenderedForAttach = false
@@ -323,7 +323,9 @@ object AnimatedArtworkPlayerHost {
                 exo.stop()
             }
             exo.clearMediaItems()
-            exo.clearVideoSurface()
+            if (!wasAttached) {
+                exo.clearVideoSurface()
+            }
         }
     }
 

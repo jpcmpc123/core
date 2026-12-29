@@ -30,6 +30,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -56,6 +57,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.compose.PlayerSurface
 import androidx.media3.ui.compose.SURFACE_TYPE_SURFACE_VIEW
+import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import androidx.media3.ui.compose.modifiers.resizeWithContentScale
 import androidx.media3.ui.compose.state.rememberPresentationState
 import coil3.compose.AsyncImage
@@ -88,6 +90,7 @@ fun MediaPlayerView(
     useSharedHost: Boolean = false,
     showBlackShutter: Boolean = true,
     onDefinitiveUrlFailure: (String) -> Unit = {},
+    onSurfaceReset: () -> Unit = {},
 ) {
     val canvasCache: SimpleCache = koinInject<SimpleCache>(named(Config.CANVAS_CACHE))
     val preloader: com.maxrave.domain.repository.AnimatedArtworkPreloader? =
@@ -107,6 +110,7 @@ fun MediaPlayerView(
 
     val currentOnDefinitiveFailure by rememberUpdatedState(onDefinitiveUrlFailure)
     val currentOnFirstFrame by rememberUpdatedState(onFirstFrame)
+    val currentOnSurfaceReset by rememberUpdatedState(onSurfaceReset)
     val currentUrl by rememberUpdatedState(url)
 
     val resolvedUrl = remember(url, preloader) { preloader?.resolvePlaybackUrl(url) ?: url }
@@ -163,6 +167,14 @@ fun MediaPlayerView(
         }
 
     var lastLoggedSize by remember(resolvedUrl) { mutableStateOf<Pair<Int, Int>?>(null) }
+    var surfaceHasFirstFrame by remember(url) { mutableStateOf(false) }
+
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var isLifecycleStarted by remember(lifecycleOwner) {
+        mutableStateOf(
+            lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED),
+        )
+    }
 
     val playerListener =
         remember(resolvedUrl) {
@@ -186,6 +198,7 @@ fun MediaPlayerView(
                 }
 
                 override fun onRenderedFirstFrame() {
+                    surfaceHasFirstFrame = true
                     if (useSharedHost) AnimatedArtworkPlayerHost.markFirstFrameRendered()
                     currentOnFirstFrame()
                 }
@@ -200,8 +213,6 @@ fun MediaPlayerView(
             keepScreenOn = false
         }
     }
-
-    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
     // Bind media and lifecycle for shared host vs standalone view.
     // Guarded by Lifecycle.State.STARTED so background track changes while the screen is off
@@ -247,22 +258,26 @@ fun MediaPlayerView(
         }
     }
 
-    // Release video MediaCodec strictly on ON_STOP and re-attach the latest URL on ON_START
-    // (including when the track changed in background while the screen was off).
+    // Release video MediaCodec strictly on ON_STOP (unmounting PlayerSurface so TextureView detaches
+    // cleanly) and remount + re-attach the latest URL on ON_START (including background track changes).
     DisposableEffect(lifecycleOwner, exoPlayer, useSharedHost) {
         val observer =
             androidx.lifecycle.LifecycleEventObserver { _, event ->
                 when (event) {
                     androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                        isLifecycleStarted = false
+                        surfaceHasFirstFrame = false
                         keepScreenOn = false
+                        currentOnSurfaceReset()
                         if (!useSharedHost) {
                             exoPlayer.playWhenReady = false
                             exoPlayer.stop()
                             exoPlayer.clearMediaItems()
-                            exoPlayer.clearVideoSurface()
                         }
                     }
                     androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                        surfaceHasFirstFrame = false
+                        isLifecycleStarted = true
                         if (useSharedHost) {
                             AnimatedArtworkPlayerHost.onAppStarted()
                             val latestUrl = currentUrl
@@ -304,47 +319,55 @@ fun MediaPlayerView(
     val presentationState = rememberPresentationState(exoPlayer)
     // Media3 lifts coverSurface on EVENT_RENDERED_FIRST_FRAME; also re-signal on re-attach
     // (e.g. returning from Lyrics/Queue tab in Apple Music) when the surface is already uncovered.
-    LaunchedEffect(url, presentationState.coverSurface, presentationState.videoSizeDp) {
-        if (!presentationState.coverSurface && presentationState.videoSizeDp != null) {
+    LaunchedEffect(url, isLifecycleStarted, presentationState.coverSurface, presentationState.videoSizeDp) {
+        if (isLifecycleStarted && !presentationState.coverSurface && presentationState.videoSizeDp != null) {
+            surfaceHasFirstFrame = true
             if (useSharedHost) AnimatedArtworkPlayerHost.markFirstFrameRendered()
             currentOnFirstFrame()
         }
     }
+    val surfaceAlpha = if (showBlackShutter || surfaceHasFirstFrame) 1f else 0f
     if (cropToBounds) {
         // Center scale-to-cover (ContentScale.Crop) into whatever frame the caller gives us.
-        // resizeWithContentScale keeps the true video aspect ratio (no stretch), scales it
-        // to fully cover the frame using the real videoSizeDp, then clips the overflow.
+        // TextureView honors Compose alpha, clipping, and HorizontalPager translation without
+        // punching a black hole through the static poster underneath before the first frame.
         Box(modifier = modifier.graphicsLayer { clip = true }) {
-            PlayerSurface(
-                player = exoPlayer,
-                surfaceType = SURFACE_TYPE_SURFACE_VIEW,
-                modifier =
-                    Modifier
-                        .fillMaxSize()
-                        .resizeWithContentScale(
-                            contentScale = ContentScale.Crop,
-                            sourceSizeDp = presentationState.videoSizeDp,
-                        ),
-            )
+            if (isLifecycleStarted) {
+                PlayerSurface(
+                    player = exoPlayer,
+                    surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .alpha(surfaceAlpha)
+                            .resizeWithContentScale(
+                                contentScale = ContentScale.Crop,
+                                sourceSizeDp = presentationState.videoSizeDp,
+                            ),
+                )
+            }
 
-            if (showBlackShutter && presentationState.coverSurface) {
+            if (showBlackShutter && (!isLifecycleStarted || presentationState.coverSurface)) {
                 // Cover the surface that is being prepared with a shutter
                 Box(Modifier.matchParentSize().background(Color.Black))
             }
         }
     } else {
         Box(modifier = modifier.graphicsLayer { clip = true }) {
-            PlayerSurface(
-                player = exoPlayer,
-                surfaceType = SURFACE_TYPE_SURFACE_VIEW,
-                modifier =
-                    Modifier
-                        .fillMaxHeight()
-                        .width(with(density) { widthPx.toDp() })
-                        .align(Alignment.Center),
-            )
+            if (isLifecycleStarted) {
+                PlayerSurface(
+                    player = exoPlayer,
+                    surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+                    modifier =
+                        Modifier
+                            .fillMaxHeight()
+                            .width(with(density) { widthPx.toDp() })
+                            .align(Alignment.Center)
+                            .alpha(surfaceAlpha),
+                )
+            }
 
-            if (showBlackShutter && presentationState.coverSurface) {
+            if (showBlackShutter && (!isLifecycleStarted || presentationState.coverSurface)) {
                 // Cover the surface that is being prepared with a shutter
                 Box(Modifier.background(Color.Black))
             }
