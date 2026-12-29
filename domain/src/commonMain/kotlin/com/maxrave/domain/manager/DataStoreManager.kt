@@ -394,6 +394,18 @@ interface DataStoreManager {
 
     suspend fun setSpotifyPersonalTokenExpires(expires: Long)
 
+    suspend fun saveSpotifyTokens(
+        clientToken: String? = null,
+        clientTokenExpires: Long? = null,
+        personalToken: String? = null,
+        personalTokenExpires: Long? = null,
+    ) {
+        clientToken?.let { setSpotifyClientToken(it) }
+        clientTokenExpires?.let { setSpotifyClientTokenExpires(it) }
+        personalToken?.let { setSpotifyPersonalToken(it) }
+        personalTokenExpires?.let { setSpotifyPersonalTokenExpires(it) }
+    }
+
     val homeLimit: Flow<Int>
 
     suspend fun setHomeLimit(limit: Int)

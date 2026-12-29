@@ -62,4 +62,15 @@ class AudioPipelinePolicyTest {
         assertFalse(AudioPipelinePolicy.isAudioOffloadEligible(clean.copy(isCastActive = true)))
         assertFalse(AudioPipelinePolicy.isAudioOffloadEligible(clean.copy(isPrecachePlayer = true)))
     }
+
+    @Test
+    fun describePipelineModeReflectsOffloadBypassAndSoftwareFloat32() {
+        val clean = AudioPipelineState()
+        kotlin.test.assertEquals("offload", AudioPipelinePolicy.describePipelineMode(clean))
+        kotlin.test.assertEquals("dsp-bypass", AudioPipelinePolicy.describePipelineMode(clean.copy(crossfadeArmed = true)))
+        kotlin.test.assertEquals("software float32", AudioPipelinePolicy.describePipelineMode(clean.copy(replayGainDb = -2.5f)))
+        kotlin.test.assertEquals("offload", AudioPipelinePolicy.describePipelineMode(offloadEnabled = true, softwareDspBypassed = true))
+        kotlin.test.assertEquals("dsp-bypass", AudioPipelinePolicy.describePipelineMode(offloadEnabled = false, softwareDspBypassed = true))
+        kotlin.test.assertEquals("software float32", AudioPipelinePolicy.describePipelineMode(offloadEnabled = false, softwareDspBypassed = false))
+    }
 }

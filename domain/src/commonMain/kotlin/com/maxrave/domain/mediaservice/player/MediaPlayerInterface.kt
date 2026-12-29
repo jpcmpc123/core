@@ -236,6 +236,13 @@ interface MediaPlayerInterface {
     fun setTrackNormalizationGainDb(gainDb: Float) = Unit
 
     /**
+     * Human-readable mode of the active audio pipeline (`"offload"`, `"dsp-bypass"`, or
+     * `"software float32"`), used for accurate `AudioVolume` telemetry.
+     */
+    val activeAudioPipelineMode: String
+        get() = "software float32"
+
+    /**
      * Apply the delay/echo and reverb effects, or remove them.
      *
      * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes both —

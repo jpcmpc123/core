@@ -3168,15 +3168,16 @@ internal class MediaServiceHandlerImpl(
                         .collectLatest { format ->
                             if (format != null) {
                                 val norm = computeVolumeNormalization(format.loudnessDb)
-                                val summary = "$videoId:${format.loudnessDb}->gainDb=${norm.gainDb}"
+                                player.setTrackNormalizationGainDb(norm.gainDb)
+                                val pipelineMode = player.activeAudioPipelineMode
+                                val summary = "$videoId:${format.loudnessDb}->gainDb=${norm.gainDb}:$pipelineMode"
                                 if (lastLoggedTrackAndParams != summary) {
                                     lastLoggedTrackAndParams = summary
                                     Logger.i(
                                         "AudioVolume",
-                                        "track=$videoId loudnessDb=${format.loudnessDb} -> replayGain=${norm.gainDb} dB (pure linear float32)",
+                                        "track=$videoId loudnessDb=${format.loudnessDb} -> replayGain=${norm.gainDb} dB ($pipelineMode)",
                                     )
                                 }
-                                player.setTrackNormalizationGainDb(norm.gainDb)
                             } else {
                                 // Never inherit the previous track's ReplayGain while metadata is missing.
                                 player.setTrackNormalizationGainDb(0f)

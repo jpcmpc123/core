@@ -85,26 +85,85 @@ fun MediaPlayerView(
     screenSize: ScreenSizeInfo,
     cropToBounds: Boolean = false,
     onFirstFrame: () -> Unit = {},
+    useSharedHost: Boolean = false,
+    showBlackShutter: Boolean = true,
+    onDefinitiveUrlFailure: (String) -> Unit = {},
 ) {
     val canvasCache: SimpleCache = koinInject<SimpleCache>(named(Config.CANVAS_CACHE))
+    val preloader: com.maxrave.domain.repository.AnimatedArtworkPreloader? =
+        remember {
+            org.koin.mp.KoinPlatform
+                .getKoin()
+                .getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
+        }
 
     var widthPx by rememberSaveable {
         mutableIntStateOf(screenSize.wPX)
     }
 
-    var keepScreenOn by rememberSaveable {
+    var keepScreenOn by remember {
         mutableStateOf(false)
     }
 
+    val currentOnDefinitiveFailure by rememberUpdatedState(onDefinitiveUrlFailure)
+    val currentOnFirstFrame by rememberUpdatedState(onFirstFrame)
+
+    val resolvedUrl = remember(url, preloader) { preloader?.resolvePlaybackUrl(url) ?: url }
+
+    val exoPlayer =
+        if (useSharedHost) {
+            remember(context, canvasCache) {
+                AnimatedArtworkPlayerHost.getOrCreatePlayer(context, canvasCache)
+            }
+        } else {
+            remember(context, canvasCache) {
+                val cacheSink =
+                    CacheDataSink
+                        .Factory()
+                        .setCache(canvasCache)
+                val upstreamFactory = DefaultDataSource.Factory(context, DefaultHttpDataSource.Factory())
+                val downStreamFactory = FileDataSource.Factory()
+                val cacheDataSourceFactory =
+                    CacheDataSource
+                        .Factory()
+                        .setCache(canvasCache)
+                        .setCacheWriteDataSinkFactory(cacheSink)
+                        .setCacheReadDataSourceFactory(downStreamFactory)
+                        .setUpstreamDataSourceFactory(upstreamFactory)
+                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                ExoPlayer
+                    .Builder(context)
+                    .setLoadControl(
+                        DefaultLoadControl
+                            .Builder()
+                            .setBufferDurationsMs(1_500, 5_000, 150, 500)
+                            .setPrioritizeTimeOverSizeThresholds(false)
+                            .build(),
+                    ).setMediaSourceFactory(
+                        DefaultMediaSourceFactory(cacheDataSourceFactory),
+                    ).build()
+                    .apply {
+                        volume = 0f
+                        repeatMode = Player.REPEAT_MODE_ONE
+                        videoScalingMode = C.VIDEO_SCALING_MODE_DEFAULT
+                    }
+            }
+        }
+
+    var lastLoggedSize by remember(resolvedUrl) { mutableStateOf<Pair<Int, Int>?>(null) }
+
     val playerListener =
-        remember {
+        remember(resolvedUrl) {
             object : Player.Listener {
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     super.onVideoSizeChanged(videoSize)
-                    Logger.w("MediaPlayerView", "Video size changed: ${videoSize.width} / ${videoSize.height}")
                     if (videoSize.width != 0 && videoSize.height != 0) {
+                        val sizePair = videoSize.width to videoSize.height
+                        if (lastLoggedSize != sizePair) {
+                            lastLoggedSize = sizePair
+                            Logger.d("MediaPlayerView", "Video size changed: ${videoSize.width} / ${videoSize.height}")
+                        }
                         val h = (videoSize.width.toFloat() / videoSize.height) * screenSize.hPX
-                        Logger.w("MediaPlayerView", "Calculated width: $h")
                         widthPx = h.roundToInt()
                     }
                 }
@@ -113,61 +172,85 @@ fun MediaPlayerView(
                     super.onIsPlayingChanged(isPlaying)
                     keepScreenOn = isPlaying
                 }
+
+                override fun onRenderedFirstFrame() {
+                    currentOnFirstFrame()
+                }
             }
         }
 
-    // Initialize ExoPlayer
-    val exoPlayer =
-        remember {
-            val cacheSink =
-                CacheDataSink
-                    .Factory()
-                    .setCache(canvasCache)
-            val upstreamFactory = DefaultDataSource.Factory(context, DefaultHttpDataSource.Factory())
-            val downStreamFactory = FileDataSource.Factory()
-            val cacheDataSourceFactory =
-                CacheDataSource
-                    .Factory()
-                    .setCache(canvasCache)
-                    .setCacheWriteDataSinkFactory(cacheSink)
-                    .setCacheReadDataSourceFactory(downStreamFactory)
-                    .setUpstreamDataSourceFactory(upstreamFactory)
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            ExoPlayer
-                .Builder(context)
-                .setLoadControl(
-                    DefaultLoadControl
-                        .Builder()
-                        .setPrioritizeTimeOverSizeThresholds(false)
-                        .build(),
-                ).setMediaSourceFactory(
-                    DefaultMediaSourceFactory(cacheDataSourceFactory),
-                ).build()
-                .apply {
-                    addListener(playerListener)
-                    videoScalingMode = C.VIDEO_SCALING_MODE_DEFAULT
-                }
-        }
-
-    // Create a MediaSource
-    val mediaSource =
-        remember(url) {
-            MediaItem.fromUri(url)
-        }
-
-    // Set MediaSource to ExoPlayer
-    LaunchedEffect(mediaSource) {
-        exoPlayer.setMediaItem(mediaSource)
-        exoPlayer.prepare()
-        exoPlayer.play()
-        exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
-    }
-
-    // Manage lifecycle events
-    DisposableEffect(Unit) {
+    DisposableEffect(exoPlayer, playerListener) {
+        exoPlayer.addListener(playerListener)
+        keepScreenOn = exoPlayer.isPlaying
         onDispose {
             exoPlayer.removeListener(playerListener)
-            exoPlayer.release()
+            keepScreenOn = false
+        }
+    }
+
+    // Bind media and lifecycle for shared host vs standalone view.
+    if (useSharedHost) {
+        LaunchedEffect(url) {
+            AnimatedArtworkPlayerHost.attach(
+                context = context,
+                canvasCache = canvasCache,
+                preloader = preloader,
+                url = url,
+                onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
+            )
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                AnimatedArtworkPlayerHost.detach()
+            }
+        }
+    } else {
+        LaunchedEffect(resolvedUrl) {
+            exoPlayer.setMediaItem(MediaItem.fromUri(resolvedUrl))
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
+            exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
+        }
+        DisposableEffect(exoPlayer) {
+            onDispose {
+                exoPlayer.release()
+            }
+        }
+    }
+
+    // Pause/stop decoding when the app goes to background (ON_STOP) and resume on ON_START.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, exoPlayer, useSharedHost, url) {
+        val observer =
+            androidx.lifecycle.LifecycleEventObserver { _, event ->
+                when (event) {
+                    androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                        keepScreenOn = false
+                        if (useSharedHost) {
+                            AnimatedArtworkPlayerHost.suspendToIdle()
+                        } else {
+                            exoPlayer.playWhenReady = false
+                        }
+                    }
+                    androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                        if (useSharedHost) {
+                            AnimatedArtworkPlayerHost.attach(
+                                context = context,
+                                canvasCache = canvasCache,
+                                preloader = preloader,
+                                url = url,
+                                onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
+                            )
+                        } else {
+                            exoPlayer.playWhenReady = true
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -176,10 +259,12 @@ fun MediaPlayerView(
     }
 
     val presentationState = rememberPresentationState(exoPlayer)
-    // Media3 lifts coverSurface on EVENT_RENDERED_FIRST_FRAME: the moment the shutter below goes.
-    val currentOnFirstFrame by rememberUpdatedState(onFirstFrame)
-    LaunchedEffect(presentationState.coverSurface) {
-        if (!presentationState.coverSurface) currentOnFirstFrame()
+    // Media3 lifts coverSurface on EVENT_RENDERED_FIRST_FRAME; also re-signal on re-attach
+    // (e.g. returning from Lyrics/Queue tab in Apple Music) when the surface is already uncovered.
+    LaunchedEffect(url, presentationState.coverSurface, presentationState.videoSizeDp) {
+        if (!presentationState.coverSurface && presentationState.videoSizeDp != null) {
+            currentOnFirstFrame()
+        }
     }
     if (cropToBounds) {
         // Center scale-to-cover (ContentScale.Crop) into whatever frame the caller gives us.
@@ -198,7 +283,7 @@ fun MediaPlayerView(
                         ),
             )
 
-            if (presentationState.coverSurface) {
+            if (showBlackShutter && presentationState.coverSurface) {
                 // Cover the surface that is being prepared with a shutter
                 Box(Modifier.matchParentSize().background(Color.Black))
             }
@@ -215,7 +300,7 @@ fun MediaPlayerView(
                         .align(Alignment.Center),
             )
 
-            if (presentationState.coverSurface) {
+            if (showBlackShutter && presentationState.coverSurface) {
                 // Cover the surface that is being prepared with a shutter
                 Box(Modifier.background(Color.Black))
             }

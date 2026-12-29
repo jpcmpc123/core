@@ -91,8 +91,12 @@ internal class LyricsCanvasRepositoryImpl(
      * Video ids whose animated artwork is being searched right now, so the same track is never sent
      * to AM twice at once. Not a cancellation: the first attempt is the one that fills the cache.
      */
+    private val spotifyTokenManager = SpotifyTokenManager(spotify)
     private val amArtworkInFlight = mutableSetOf<String>()
     private val amArtworkLock = Mutex()
+    private val canvasMissLock = Mutex()
+    private val amArtworkMissCache = LinkedHashMap<String, Long>(64)
+    private val spotifyCanvasMissCache = LinkedHashMap<String, Long>(64)
     private var amArtworkConsecutiveTransportFailures = 0
     private var amArtworkCircuitUntilMs = 0L
     private val ytmOfficialCacheLock = Mutex()
@@ -198,15 +202,38 @@ internal class LyricsCanvasRepositoryImpl(
         duration: Int,
     ): Flow<Resource<CanvasResult>> =
         flow {
-            if (!com.maxrave.common.NetworkCoordinator.isOnline) {
-                Logger.d("Canvas", "Skipping Spotify canvas for $videoId while offline")
-                emit(Resource.Error<CanvasResult>("Offline"))
-                return@flow
-            }
             try {
                 val song = localDataSource.getSong(videoId)
                 if (song == null) {
                     emit(Resource.Error<CanvasResult>("Not found"))
+                    return@flow
+                }
+                // Positive Room cache hit for Spotify Canvas (non-HLS only; never return .m3u8 here).
+                val cachedSpotifyUrl =
+                    song.canvasUrl
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() && !com.maxrave.domain.data.player.AnimatedArtworkPreloaderPolicy.isHlsUrl(it) }
+                if (cachedSpotifyUrl != null) {
+                    Logger.d("Canvas", "Spotify canvas cache hit for $videoId --> $cachedSpotifyUrl")
+                    emit(
+                        Resource.Success(
+                            CanvasResult(
+                                isVideo = cachedSpotifyUrl.contains(".mp4", ignoreCase = true) || cachedSpotifyUrl.contains("canvas", ignoreCase = true),
+                                canvasUrl = cachedSpotifyUrl,
+                                canvasThumbUrl = song.canvasThumbUrl,
+                            ),
+                        ),
+                    )
+                    return@flow
+                }
+                if (isCanvasMissCached(spotifyCanvasMissCache, videoId)) {
+                    Logger.d("Canvas", "Skipping Spotify canvas for $videoId (cached miss)")
+                    emit(Resource.Error<CanvasResult>("Not found"))
+                    return@flow
+                }
+                if (!com.maxrave.common.NetworkCoordinator.isOnline) {
+                    Logger.d("Canvas", "Skipping Spotify canvas for $videoId while offline")
+                    emit(Resource.Error<CanvasResult>("Offline"))
                     return@flow
                 }
                 val q =
@@ -221,81 +248,52 @@ internal class LyricsCanvasRepositoryImpl(
                         .replace(Regex("([()])"), "")
                         .replace(".", " ")
                         .replace("  ", " ")
-                var spotifyPersonalToken = ""
-                var spotifyClientToken = ""
-                var tokenError: String? = null
-                if (dataStoreManager.spotifyPersonalToken
-                        .first()
-                        .isNotEmpty() &&
-                    dataStoreManager.spotifyClientToken.first().isNotEmpty() &&
-                    dataStoreManager.spotifyPersonalTokenExpires.first() > Clock.System.now().toEpochMilliseconds() &&
-                    dataStoreManager.spotifyPersonalTokenExpires.first() != 0L &&
-                    dataStoreManager.spotifyClientTokenExpires.first() > Clock.System.now().toEpochMilliseconds() &&
-                    dataStoreManager.spotifyClientTokenExpires.first() != 0L
-                ) {
-                    spotifyPersonalToken = dataStoreManager.spotifyPersonalToken.first()
-                    spotifyClientToken = dataStoreManager.spotifyClientToken.first()
-                    Logger.d("Canvas", "Spotify tokens reused")
-                } else if (dataStoreManager.spdc.first().isNotEmpty()) {
-                    spotify
-                        .getClientToken()
-                        .onSuccess {
-                            Logger.d("Canvas", "Spotify client token refreshed")
-                            dataStoreManager.setSpotifyClientTokenExpires(
-                                (it.grantedToken.expiresAfterSeconds * 1000L) + Clock.System.now().toEpochMilliseconds(),
-                            )
-                            dataStoreManager.setSpotifyClientToken(it.grantedToken.token)
-                            spotifyClientToken = it.grantedToken.token
-                        }.onFailure {
-                            tokenError = it.message ?: "Not found"
+                val tokens =
+                    when (val tokenResult = spotifyTokenManager.ensureValidTokens(dataStoreManager, logTag = "Canvas")) {
+                        is SpotifyTokenResult.Valid -> tokenResult.tokens
+                        is SpotifyTokenResult.MissingSpdc -> {
+                            emit(Resource.Error<CanvasResult>("Not found"))
+                            return@flow
                         }
-                    if (tokenError == null) {
-                        spotify
-                            .getPersonalTokenWithTotp(dataStoreManager.spdc.first())
-                            .onSuccess {
-                                spotifyPersonalToken = it.accessToken
-                                dataStoreManager.setSpotifyPersonalToken(spotifyPersonalToken)
-                                dataStoreManager.setSpotifyPersonalTokenExpires(
-                                    it.accessTokenExpirationTimestampMs,
-                                )
-                            }.onFailure {
-                                tokenError = it.message ?: "Not found"
-                            }
+                        is SpotifyTokenResult.Failure -> {
+                            emit(Resource.Error<CanvasResult>(tokenResult.message))
+                            return@flow
+                        }
                     }
-                }
-                if (spotifyPersonalToken.isNotEmpty() && spotifyClientToken.isNotEmpty()) {
-                    spotify
-                        .searchSpotifyTrack(q, spotifyPersonalToken, spotifyClientToken)
-                        .onSuccess { searchResponse ->
-                            val items = searchResponse.data?.searchV2?.tracksV2?.items
-                            Logger.d("Canvas", "Spotify search: ${items?.size ?: 0} tracks")
-                            val track = pickSpotifyTrack(items, duration)
-                            val trackId = track?.item?.data?.id
-                            if (!trackId.isNullOrEmpty()) {
-                                Logger.d("Canvas", "Spotify track: $trackId")
-                                spotify
-                                    .getSpotifyCanvas(
-                                        trackId,
-                                        spotifyPersonalToken,
-                                        spotifyClientToken,
-                                    ).onSuccess {
-                                        Logger.d("Canvas", "Spotify canvas: ${it.canvases.size} found")
-                                        it.toCanvasResult()?.let { canvas ->
-                                            emit(Resource.Success(canvas))
-                                        } ?: emit(Resource.Error<CanvasResult>("Not found"))
-                                    }.onFailure {
-                                        Logger.e("Canvas", "Error: ${it.message}")
-                                        emit(Resource.Error<CanvasResult>(it.message ?: "Not found"))
+                spotify
+                    .searchSpotifyTrack(q, tokens.personalToken, tokens.clientToken)
+                    .onSuccess { searchResponse ->
+                        val items = searchResponse.data?.searchV2?.tracksV2?.items
+                        Logger.d("Canvas", "Spotify search: ${items?.size ?: 0} tracks")
+                        val track = pickSpotifyTrack(items, duration)
+                        val trackId = track?.item?.data?.id
+                        if (!trackId.isNullOrEmpty()) {
+                            Logger.d("Canvas", "Spotify track: $trackId")
+                            spotify
+                                .getSpotifyCanvas(
+                                    trackId,
+                                    tokens.personalToken,
+                                    tokens.clientToken,
+                                ).onSuccess {
+                                    Logger.d("Canvas", "Spotify canvas: ${it.canvases.size} found")
+                                    it.toCanvasResult()?.let { canvas ->
+                                        clearCanvasMiss(spotifyCanvasMissCache, videoId)
+                                        emit(Resource.Success(canvas))
+                                    } ?: run {
+                                        recordCanvasMiss(spotifyCanvasMissCache, videoId)
+                                        emit(Resource.Error<CanvasResult>("Not found"))
                                     }
-                            } else {
-                                emit(Resource.Error<CanvasResult>("Not found"))
-                            }
-                        }.onFailure { throwable ->
-                            emit(Resource.Error<CanvasResult>(throwable.message ?: "Not found"))
+                                }.onFailure {
+                                    Logger.e("Canvas", "Error: ${it.message}")
+                                    emit(Resource.Error<CanvasResult>(it.message ?: "Not found"))
+                                }
+                        } else {
+                            recordCanvasMiss(spotifyCanvasMissCache, videoId)
+                            emit(Resource.Error<CanvasResult>("Not found"))
                         }
-                } else {
-                    emit(Resource.Error<CanvasResult>(tokenError ?: "Not found"))
-                }
+                    }.onFailure { throwable ->
+                        emit(Resource.Error<CanvasResult>(throwable.message ?: "Not found"))
+                    }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -336,6 +334,11 @@ internal class LyricsCanvasRepositoryImpl(
                 )
                 return@flow
             }
+            if (isCanvasMissCached(amArtworkMissCache, videoId)) {
+                Logger.d(AM_ARTWORK_TAG, "Skipping $videoId (cached miss)")
+                emit(Resource.Error<CanvasResult>("No animated artwork"))
+                return@flow
+            }
 
             if (!com.maxrave.common.NetworkCoordinator.isOnline) {
                 Logger.d(AM_ARTWORK_TAG, "Skipping $videoId while offline")
@@ -373,6 +376,7 @@ internal class LyricsCanvasRepositoryImpl(
                 // Only an exact answer is taken: see pickAlbumMatch for why a near-miss is worse
                 // than no answer at all here.
                 var albumTransportFailed = false
+                var songTransportFailed = false
                 val byAlbum =
                     albumName?.let { name ->
                         simpMusicLyrics
@@ -406,6 +410,7 @@ internal class LyricsCanvasRepositoryImpl(
                         .onFailure {
                             if (it is CancellationException) throw it
                             if (com.maxrave.common.NetworkCoordinator.isTransientNetworkError(it)) {
+                                songTransportFailed = true
                                 recordAmArtworkTransportFailure()
                                 Logger.w(AM_ARTWORK_TAG, "song search transport error: ${it.message}")
                             } else {
@@ -430,9 +435,13 @@ internal class LyricsCanvasRepositoryImpl(
                         ?.video
                 Logger.d(AM_ARTWORK_TAG, "Matched ${album?.attributes?.name} for $videoId --> $master")
                 if (master == null) {
+                    if (!songTransportFailed) {
+                        recordCanvasMiss(amArtworkMissCache, videoId)
+                    }
                     emit(Resource.Error<CanvasResult>("No animated artwork"))
                     return@flow
                 }
+                clearCanvasMiss(amArtworkMissCache, videoId)
                 // Resolve the ladder down to one rendition here, so neither player has to choose:
                 // mpv would take the top of it by default (10-bit HEVC at 2048x2732, ~52 MB for a
                 // 22-second loop) and ExoPlayer would pick by bandwidth estimate, giving the two
@@ -500,6 +509,46 @@ internal class LyricsCanvasRepositoryImpl(
         }
     }
 
+    private suspend fun isCanvasMissCached(
+        cache: LinkedHashMap<String, Long>,
+        videoId: String,
+    ): Boolean {
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        return canvasMissLock.withLock {
+            val expiresAt = cache[videoId] ?: return@withLock false
+            if (expiresAt > nowMs) {
+                true
+            } else {
+                cache.remove(videoId)
+                false
+            }
+        }
+    }
+
+    private suspend fun recordCanvasMiss(
+        cache: LinkedHashMap<String, Long>,
+        videoId: String,
+    ) {
+        val expiresAt = Clock.System.now().toEpochMilliseconds() + CANVAS_MISS_TTL_MS
+        canvasMissLock.withLock {
+            cache.remove(videoId)
+            cache[videoId] = expiresAt
+            if (cache.size > CANVAS_MISS_MAX_ENTRIES) {
+                val oldestKey = cache.entries.firstOrNull()?.key
+                if (oldestKey != null) cache.remove(oldestKey)
+            }
+        }
+    }
+
+    private suspend fun clearCanvasMiss(
+        cache: LinkedHashMap<String, Long>,
+        videoId: String,
+    ) {
+        canvasMissLock.withLock {
+            cache.remove(videoId)
+        }
+    }
+
     override suspend fun updateCanvasUrl(
         videoId: String,
         canvasUrl: String,
@@ -513,6 +562,17 @@ internal class LyricsCanvasRepositoryImpl(
     ) = withContext(Dispatchers.IO) {
         localDataSource.updateCanvasThumbUrl(videoId, canvasThumbUrl)
     }
+
+    override suspend fun invalidateCanvasCache(videoId: String): Unit =
+        withContext(Dispatchers.IO) {
+            localDataSource.updateCanvasUrl(videoId, "")
+            localDataSource.updateCanvasThumbUrl(videoId, "")
+            canvasMissLock.withLock {
+                amArtworkMissCache.remove(videoId)
+                spotifyCanvasMissCache.remove(videoId)
+            }
+            Unit
+        }
 
     override fun getSpotifyLyrics(
         dataStoreManager: DataStoreManager,
@@ -534,82 +594,44 @@ internal class LyricsCanvasRepositoryImpl(
                         .replace(".", " ")
                         .replace("  ", " ")
                 Logger.d("Lyrics", "query: $q")
-                var spotifyPersonalToken = ""
-                var spotifyClientToken = ""
-                var tokenError: String? = null
-                if (dataStoreManager.spotifyPersonalToken
-                        .first()
-                        .isNotEmpty() &&
-                    dataStoreManager.spotifyPersonalTokenExpires.first() > Clock.System.now().toEpochMilliseconds() &&
-                    dataStoreManager.spotifyPersonalTokenExpires.first() != 0L &&
-                    dataStoreManager.spotifyClientTokenExpires.first() > Clock.System.now().toEpochMilliseconds() &&
-                    dataStoreManager.spotifyClientTokenExpires.first() != 0L
-                ) {
-                    spotifyPersonalToken = dataStoreManager.spotifyPersonalToken.first()
-                    spotifyClientToken = dataStoreManager.spotifyClientToken.first()
-                    Logger.d("Lyrics", "Spotify tokens reused")
-                } else if (dataStoreManager.spdc.first().isNotEmpty()) {
-                    // No runBlocking here: the flow builder is already a suspend context,
-                    // so the token calls run inline like every other suspend call in this
-                    // flow. Blocking the collecting thread froze it for the whole network
-                    // round-trip, and the emit()s inside ran from the blocking coroutine
-                    // instead of the flow's own context.
-                    spotify
-                        .getClientToken()
-                        .onSuccess {
-                            Logger.d("Lyrics", "Spotify client token refreshed")
-                            dataStoreManager.setSpotifyClientTokenExpires(
-                                (it.grantedToken.expiresAfterSeconds * 1000L) + Clock.System.now().toEpochMilliseconds(),
-                            )
-                            dataStoreManager.setSpotifyClientToken(it.grantedToken.token)
-                            spotifyClientToken = it.grantedToken.token
-                        }.onFailure {
-                            tokenError = it.message ?: "Not found"
+                val tokens =
+                    when (val tokenResult = spotifyTokenManager.ensureValidTokens(dataStoreManager, logTag = "Lyrics")) {
+                        is SpotifyTokenResult.Valid -> tokenResult.tokens
+                        is SpotifyTokenResult.MissingSpdc -> {
+                            emit(Resource.Error<Lyrics>("Not found"))
+                            return@flow
                         }
-                    if (tokenError == null) {
-                        spotify
-                            .getPersonalTokenWithTotp(dataStoreManager.spdc.first())
-                            .onSuccess {
-                                spotifyPersonalToken = it.accessToken
-                                dataStoreManager.setSpotifyPersonalToken(spotifyPersonalToken)
-                                dataStoreManager.setSpotifyPersonalTokenExpires(
-                                    it.accessTokenExpirationTimestampMs,
-                                )
-                            }.onFailure {
-                                tokenError = it.message ?: "Not found"
-                            }
+                        is SpotifyTokenResult.Failure -> {
+                            emit(Resource.Error<Lyrics>(tokenResult.message))
+                            return@flow
+                        }
                     }
-                }
-                if (spotifyPersonalToken.isNotEmpty() && spotifyClientToken.isNotEmpty()) {
-                    spotify
-                        .searchSpotifyTrack(q, spotifyPersonalToken, spotifyClientToken)
-                        .onSuccess { searchResponse ->
-                            val items = searchResponse.data?.searchV2?.tracksV2?.items
-                            val track = pickSpotifyTrack(items, duration)
-                            val trackId = track?.item?.data?.id
-                            Logger.d("Lyrics", "Spotify track match: $trackId")
-                            if (!trackId.isNullOrEmpty()) {
-                                spotify
-                                    .getSpotifyLyrics(trackId, spotifyPersonalToken, spotifyClientToken)
-                                    .onSuccess {
-                                        val lyrics = it.toLyrics()
-                                        if (!lyrics.lines.isNullOrEmpty()) {
-                                            emit(Resource.Success<Lyrics>(lyrics))
-                                        } else {
-                                            emit(Resource.Error<Lyrics>("Not found"))
-                                        }
-                                    }.onFailure {
-                                        emit(Resource.Error<Lyrics>(it.message ?: "Not found"))
+                spotify
+                    .searchSpotifyTrack(q, tokens.personalToken, tokens.clientToken)
+                    .onSuccess { searchResponse ->
+                        val items = searchResponse.data?.searchV2?.tracksV2?.items
+                        val track = pickSpotifyTrack(items, duration)
+                        val trackId = track?.item?.data?.id
+                        Logger.d("Lyrics", "Spotify track match: $trackId")
+                        if (!trackId.isNullOrEmpty()) {
+                            spotify
+                                .getSpotifyLyrics(trackId, tokens.personalToken, tokens.clientToken)
+                                .onSuccess {
+                                    val lyrics = it.toLyrics()
+                                    if (!lyrics.lines.isNullOrEmpty()) {
+                                        emit(Resource.Success<Lyrics>(lyrics))
+                                    } else {
+                                        emit(Resource.Error<Lyrics>("Not found"))
                                     }
-                            } else {
-                                emit(Resource.Error<Lyrics>("Not found"))
-                            }
-                        }.onFailure { throwable ->
-                            emit(Resource.Error<Lyrics>(throwable.message ?: "Not found"))
+                                }.onFailure {
+                                    emit(Resource.Error<Lyrics>(it.message ?: "Not found"))
+                                }
+                        } else {
+                            emit(Resource.Error<Lyrics>("Not found"))
                         }
-                } else {
-                    emit(Resource.Error<Lyrics>(tokenError ?: "Not found"))
-                }
+                    }.onFailure { throwable ->
+                        emit(Resource.Error<Lyrics>(throwable.message ?: "Not found"))
+                    }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -1608,59 +1630,14 @@ internal class LyricsCanvasRepositoryImpl(
         val q = query.trim()
         if (q.isEmpty()) return ProviderFetchOutcome.DefinitiveNotFound
         Logger.d("Lyrics", "query: $q")
-        var spotifyPersonalToken = ""
-        var spotifyClientToken = ""
-        var tokenError: String? = null
-        val personal = dataStoreManager.spotifyPersonalToken.first()
-        val client = dataStoreManager.spotifyClientToken.first()
-        val personalExpires = dataStoreManager.spotifyPersonalTokenExpires.first()
-        val clientExpires = dataStoreManager.spotifyClientTokenExpires.first()
-        val nowMs = Clock.System.now().toEpochMilliseconds()
-        if (personal.isNotEmpty() &&
-            client.isNotEmpty() &&
-            personalExpires > nowMs &&
-            personalExpires != 0L &&
-            clientExpires > nowMs &&
-            clientExpires != 0L
-        ) {
-            spotifyPersonalToken = personal
-            spotifyClientToken = client
-            Logger.d("Lyrics", "Spotify tokens reused")
-        } else {
-            val spdc = dataStoreManager.spdc.first()
-            if (spdc.isEmpty()) return ProviderFetchOutcome.DefinitiveNotFound
-            spotify
-                .getClientToken()
-                .onSuccess {
-                    Logger.d("Lyrics", "Spotify client token refreshed")
-                    dataStoreManager.setSpotifyClientTokenExpires(
-                        (it.grantedToken.expiresAfterSeconds * 1000L) + nowMs,
-                    )
-                    dataStoreManager.setSpotifyClientToken(it.grantedToken.token)
-                    spotifyClientToken = it.grantedToken.token
-                }.onFailure {
-                    tokenError = it.message ?: "Spotify token failure"
-                }
-            if (tokenError == null) {
-                spotify
-                    .getPersonalTokenWithTotp(spdc)
-                    .onSuccess {
-                        spotifyPersonalToken = it.accessToken
-                        dataStoreManager.setSpotifyPersonalToken(spotifyPersonalToken)
-                        dataStoreManager.setSpotifyPersonalTokenExpires(
-                            it.accessTokenExpirationTimestampMs,
-                        )
-                    }.onFailure {
-                        tokenError = it.message ?: "Spotify personal token failure"
-                    }
+        val tokens =
+            when (val tokenResult = spotifyTokenManager.ensureValidTokens(dataStoreManager, logTag = "Lyrics")) {
+                is SpotifyTokenResult.Valid -> tokenResult.tokens
+                is SpotifyTokenResult.MissingSpdc -> return ProviderFetchOutcome.DefinitiveNotFound
+                is SpotifyTokenResult.Failure -> return ProviderFetchOutcome.TransientFailure(tokenResult.message)
             }
-        }
-        if (tokenError != null) return ProviderFetchOutcome.TransientFailure(tokenError)
-        if (spotifyPersonalToken.isEmpty() || spotifyClientToken.isEmpty()) {
-            return ProviderFetchOutcome.DefinitiveNotFound
-        }
         return spotify
-            .searchSpotifyTrack(q, spotifyPersonalToken, spotifyClientToken)
+            .searchSpotifyTrack(q, tokens.personalToken, tokens.clientToken)
             .fold(
                 onSuccess = { searchResponse ->
                     val items = searchResponse.data?.searchV2?.tracksV2?.items
@@ -1675,7 +1652,7 @@ internal class LyricsCanvasRepositoryImpl(
                     val trackId = track?.item?.data?.id
                     if (trackId.isNullOrEmpty()) return@fold ProviderFetchOutcome.DefinitiveNotFound
                     spotify
-                        .getSpotifyLyrics(trackId, spotifyPersonalToken, spotifyClientToken)
+                        .getSpotifyLyrics(trackId, tokens.personalToken, tokens.clientToken)
                         .fold(
                             onSuccess = { response ->
                                 val lyrics = response.toLyrics()
@@ -1697,6 +1674,8 @@ internal class LyricsCanvasRepositoryImpl(
 
 private const val AM_ARTWORK_TAG = "AMArtwork"
 private const val AM_SEARCH_LIMIT = 5
+private const val CANVAS_MISS_TTL_MS = 24L * 60L * 60L * 1000L
+private const val CANVAS_MISS_MAX_ENTRIES = 500
 
 // Narrowest animated-artwork rendition considered sharp enough. On the measured ladders this lands
 // on 830x1106 for the tall cut and 768x768 for the square one, both H.264 at roughly 2-3 Mbps.

@@ -1068,6 +1068,22 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override suspend fun saveSpotifyTokens(
+        clientToken: String?,
+        clientTokenExpires: Long?,
+        personalToken: String?,
+        personalTokenExpires: Long?,
+    ) {
+        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                clientToken?.let { settings[SPOTIFY_CLIENT_TOKEN] = it }
+                clientTokenExpires?.let { settings[SPOTIFY_CLIENT_TOKEN_EXPIRES] = it }
+                personalToken?.let { settings[SPOTIFY_PERSONAL_TOKEN] = it }
+                personalTokenExpires?.let { settings[SPOTIFY_PERSONAL_TOKEN_EXPIRES] = it }
+            }
+        }
+    }
+
     override val homeLimit: Flow<Int> =
         settingsDataStore.data.map { preferences ->
             preferences[HOME_LIMIT] ?: 5

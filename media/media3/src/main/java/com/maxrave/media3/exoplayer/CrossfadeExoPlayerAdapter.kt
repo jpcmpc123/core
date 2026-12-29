@@ -2197,6 +2197,16 @@ internal class CrossfadeExoPlayerAdapter(
         }
     }
 
+    override val activeAudioPipelineMode: String
+        get() {
+            val target = (if (isCrossfading) secondaryPlayer ?: currentPlayer else currentPlayer)
+            val tracker = target?.let { playerPipelineTrackers[it] } ?: return "software float32"
+            return AudioPipelinePolicy.describePipelineMode(
+                offloadEnabled = tracker.offloadEnabled,
+                softwareDspBypassed = tracker.softwareDspBypassed,
+            )
+        }
+
     /**
      * Hand the delay and the reverb a new setting.
      *
@@ -2235,7 +2245,7 @@ internal class CrossfadeExoPlayerAdapter(
         player: ExoPlayer,
         tracker: PlayerAudioPipelineTracker,
     ): AudioPipelineState {
-        val mediaId = tracker.mediaId
+        val mediaId = tracker.mediaId ?: currentMediaItem?.mediaId
         val cleanId = mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
         val isVideo =
             (mediaId != null && mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)) ||

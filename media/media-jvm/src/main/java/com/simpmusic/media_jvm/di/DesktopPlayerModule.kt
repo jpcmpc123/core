@@ -56,6 +56,9 @@ private val desktopPlayerModule =
                 override suspend fun removeCachedSong(videoId: String) {}
             }
         }
+        single<com.maxrave.domain.repository.AnimatedArtworkPreloader> {
+            com.maxrave.domain.repository.NoOpAnimatedArtworkPreloader
+        }
         single<DesktopNotificationManager> {
             NucleusDesktopNotificationManager(
                 dataStoreManager = get(),

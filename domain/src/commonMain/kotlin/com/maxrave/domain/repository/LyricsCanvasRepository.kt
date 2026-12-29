@@ -58,6 +58,12 @@ interface LyricsCanvasRepository {
         canvasThumbUrl: String,
     )
 
+    /**
+     * Invalidate any cached canvas URL (Room + negative in-memory caches) for [videoId] after a
+     * definitive HTTP failure (403/404/410) so a single clean network re-resolution can run.
+     */
+    suspend fun invalidateCanvasCache(videoId: String) = Unit
+
     fun getSpotifyLyrics(
         dataStoreManager: DataStoreManager,
         query: String,

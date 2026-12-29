@@ -90,4 +90,20 @@ object AudioPipelinePolicy {
             !state.isLiveTrack &&
             !state.isCastActive &&
             !state.isPrecachePlayer
+
+    fun describePipelineMode(
+        offloadEnabled: Boolean,
+        softwareDspBypassed: Boolean,
+    ): String =
+        when {
+            offloadEnabled -> "offload"
+            softwareDspBypassed -> "dsp-bypass"
+            else -> "software float32"
+        }
+
+    fun describePipelineMode(state: AudioPipelineState): String =
+        describePipelineMode(
+            offloadEnabled = isAudioOffloadEligible(state),
+            softwareDspBypassed = !isAnySoftwareDspRequired(state),
+        )
 }

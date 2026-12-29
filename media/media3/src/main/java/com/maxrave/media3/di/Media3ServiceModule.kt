@@ -145,14 +145,21 @@ private val mediaServiceModule =
                 databaseProvider = get<DatabaseProvider>(),
             )
         }
-        // Spotify Canvas Cache
+        // Animated Artwork / Spotify Canvas Cache (bounded 64 MB LRU; opened off Main Thread via preloader)
         single<SimpleCache>(qualifier = named(CANVAS_CACHE)) {
             provideSimpleCache(
                 context = androidContext(),
                 cacheName = "spotifyCanvas",
-                cacheSize = -1,
+                cacheSize = com.maxrave.domain.data.player.AnimatedArtworkPreloaderPolicy.CANVAS_CACHE_MAX_MB,
                 databaseProvider = get<DatabaseProvider>(),
             )
+        }
+        single<com.maxrave.domain.repository.AnimatedArtworkPreloader> {
+            com.maxrave.media3.cache.AnimatedArtworkPreloaderImpl(
+                context = androidContext(),
+                canvasCacheProvider = { get(named(CANVAS_CACHE)) },
+                httpClient = sharedMediaOkHttpClient,
+            ).also { it.warmCacheAsync() }
         }
         // Persistent artwork store for downloaded and cached tracks (lazy, outside DatabaseModule).
         single<OfflineArtworkStore> {
