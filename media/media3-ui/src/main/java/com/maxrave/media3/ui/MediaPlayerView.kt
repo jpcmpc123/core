@@ -308,6 +308,35 @@ fun MediaPlayerView(
     }
 }
 
+@androidx.annotation.OptIn(UnstableApi::class)
+@Composable
+fun AnimatedArtworkHostWarmupEffect(
+    isOpen: Boolean,
+    url: String?,
+) {
+    val context = LocalContext.current
+    LaunchedEffect(isOpen, url) {
+        if (isOpen && !url.isNullOrBlank()) {
+            val koin = org.koin.mp.KoinPlatform.getKoin()
+            val cache = koin.getOrNull<SimpleCache>(named(Config.CANVAS_CACHE))
+            val preloader = koin.getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
+            if (cache != null) {
+                AnimatedArtworkPlayerHost.warmup(
+                    context = context,
+                    canvasCache = cache,
+                    preloader = preloader,
+                    url = url,
+                )
+            }
+        }
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+fun suspendAnimatedArtworkHost() {
+    AnimatedArtworkPlayerHost.suspendToIdle()
+}
+
 /**
  * Aspect ratio (width / height) of the video [playerName] is showing, or null while it has no
  * video size. From [rememberPresentationState], which reads the player's current size before it
