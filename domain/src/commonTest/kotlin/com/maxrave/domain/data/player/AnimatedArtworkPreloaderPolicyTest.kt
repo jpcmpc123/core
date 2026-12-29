@@ -75,4 +75,12 @@ class AnimatedArtworkPreloaderPolicyTest {
         assertFalse(AnimatedArtworkPreloaderPolicy.isDefinitiveHttpFailure(500))
         assertFalse(AnimatedArtworkPreloaderPolicy.isDefinitiveHttpFailure(429))
     }
+
+    @Test
+    fun revealFadeDurationIsInstantWhenReadyAndSourceLabelsMatchFormat() {
+        assertEquals(0, AnimatedArtworkPreloaderPolicy.revealFadeDurationMs(wasReady = true))
+        assertEquals(150, AnimatedArtworkPreloaderPolicy.revealFadeDurationMs(wasReady = false))
+        assertEquals("apple_music", AnimatedArtworkPreloaderPolicy.artworkSourceLabel("https://mvod.itunes.apple.com/768/prog.m3u8"))
+        assertEquals("spotify", AnimatedArtworkPreloaderPolicy.artworkSourceLabel("https://canvaz.scdn.co/upload/video/abc.mp4"))
+    }
 }

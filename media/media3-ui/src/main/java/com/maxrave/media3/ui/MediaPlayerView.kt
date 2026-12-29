@@ -174,6 +174,7 @@ fun MediaPlayerView(
                 }
 
                 override fun onRenderedFirstFrame() {
+                    if (useSharedHost) AnimatedArtworkPlayerHost.markFirstFrameRendered()
                     currentOnFirstFrame()
                 }
             }
@@ -218,7 +219,9 @@ fun MediaPlayerView(
         }
     }
 
-    // Pause/stop decoding when the app goes to background (ON_STOP) and resume on ON_START.
+    // Pause standalone views (e.g. ArtistScreen) on ON_STOP and resume on ON_START;
+    // the shared NowPlaying host observes ON_STOP/ON_START at the root in AnimatedArtworkHostWarmupEffect,
+    // and resumes playback here if the player stayed open across ON_STOP -> ON_START.
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, exoPlayer, useSharedHost, url) {
         val observer =
@@ -226,9 +229,7 @@ fun MediaPlayerView(
                 when (event) {
                     androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
                         keepScreenOn = false
-                        if (useSharedHost) {
-                            AnimatedArtworkPlayerHost.suspendToIdle()
-                        } else {
+                        if (!useSharedHost) {
                             exoPlayer.playWhenReady = false
                         }
                     }
@@ -263,6 +264,7 @@ fun MediaPlayerView(
     // (e.g. returning from Lyrics/Queue tab in Apple Music) when the surface is already uncovered.
     LaunchedEffect(url, presentationState.coverSurface, presentationState.videoSizeDp) {
         if (!presentationState.coverSurface && presentationState.videoSizeDp != null) {
+            if (useSharedHost) AnimatedArtworkPlayerHost.markFirstFrameRendered()
             currentOnFirstFrame()
         }
     }
@@ -315,26 +317,72 @@ fun AnimatedArtworkHostWarmupEffect(
     url: String?,
 ) {
     val context = LocalContext.current
-    LaunchedEffect(isOpen, url) {
-        if (isOpen && !url.isNullOrBlank()) {
-            val koin = org.koin.mp.KoinPlatform.getKoin()
-            val cache = koin.getOrNull<SimpleCache>(named(Config.CANVAS_CACHE))
-            val preloader = koin.getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
-            if (cache != null) {
-                AnimatedArtworkPlayerHost.warmup(
-                    context = context,
-                    canvasCache = cache,
-                    preloader = preloader,
-                    url = url,
-                )
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var isForeground by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
+    }
+
+    // Root ON_STOP / ON_START observer: active even while NowPlayingScreen is closed so
+    // backgrounding or turning off the screen always stops the player to STATE_IDLE (0 FPS).
+    DisposableEffect(lifecycleOwner) {
+        val observer =
+            androidx.lifecycle.LifecycleEventObserver { _, event ->
+                when (event) {
+                    androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                        isForeground = false
+                        AnimatedArtworkPlayerHost.suspendToIdle()
+                    }
+                    androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                        isForeground = true
+                    }
+                    else -> Unit
+                }
             }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
+
+    LaunchedEffect(isOpen, isForeground, url) {
+        if (!isForeground || url.isNullOrBlank()) return@LaunchedEffect
+        val koin = org.koin.mp.KoinPlatform.getKoin()
+        val preloader = koin.getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
+        if (!isOpen) {
+            // Brief breather on track change so cached pre-arming never competes with audio startup
+            // during rapid skips; only pre-arm when the video bytes are already in CANVAS_CACHE.
+            kotlinx.coroutines.delay(450L)
+            if (preloader?.isUrlCached(url) != true) return@LaunchedEffect
+        }
+        val cache = koin.getOrNull<SimpleCache>(named(Config.CANVAS_CACHE)) ?: return@LaunchedEffect
+        AnimatedArtworkPlayerHost.warmup(
+            context = context,
+            canvasCache = cache,
+            preloader = preloader,
+            url = url,
+        )
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+fun pauseAnimatedArtworkHost() {
+    AnimatedArtworkPlayerHost.pauseAndDetach()
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
 fun suspendAnimatedArtworkHost() {
     AnimatedArtworkPlayerHost.suspendToIdle()
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+fun isAnimatedArtworkHostReady(url: String?): Boolean {
+    val preloader =
+        runCatching {
+            org.koin.mp.KoinPlatform
+                .getKoin()
+                .getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
+        }.getOrNull()
+    return AnimatedArtworkPlayerHost.isReadyForUrl(url, preloader)
 }
 
 /**

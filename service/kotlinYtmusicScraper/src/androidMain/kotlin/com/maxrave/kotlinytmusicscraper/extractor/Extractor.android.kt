@@ -352,6 +352,16 @@ actual class Extractor {
                     if (offlineDetected.get()) recordAttempt(videoId, attempts, "offline:skipped", isCancelled)
                     return@runWithToken emptyList()
                 }
+                if (tierPolicy.shouldEscalateToDirectFallback(
+                        videoId = videoId,
+                        allowTrackTierSkip = allowTrackTierSkip,
+                        fastFailOnHead403 = fastFailOnHead403,
+                    )
+                ) {
+                    recordAttempt(videoId, attempts, "anon:escalated_to_direct", isCancelled)
+                    Logger.d(TAG, "Escalating $videoId directly to authenticated fallback (fastFailOnHead403=$fastFailOnHead403)")
+                    return@runWithToken emptyList()
+                }
 
                 val localSkipped = localTierSkipped()
                 val remoteSkipped = remoteTierSkipped()

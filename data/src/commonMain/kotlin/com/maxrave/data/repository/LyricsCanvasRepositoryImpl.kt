@@ -310,7 +310,7 @@ internal class LyricsCanvasRepositoryImpl(
         flow {
             val song = localDataSource.getSong(videoId)
             if (song == null) {
-                Logger.e(AM_ARTWORK_TAG, "Not found $videoId")
+                Logger.d(AM_ARTWORK_TAG, "Not found in Room yet: $videoId")
                 emit(Resource.Error<CanvasResult>("Song not found"))
                 return@flow
             }

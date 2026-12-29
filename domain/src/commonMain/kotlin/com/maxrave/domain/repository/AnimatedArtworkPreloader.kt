@@ -33,6 +33,9 @@ interface AnimatedArtworkPreloader {
     /** True when the active network is online and unmetered (e.g. Wi-Fi). */
     fun isUnmeteredNetwork(): Boolean = false
 
+    /** True when [url] (or its selected HLS rendition) already has bytes cached in `CANVAS_CACHE`. */
+    fun isUrlCached(url: String): Boolean = false
+
     /** Evict any cached entries associated with [url] after a definitive HTTP failure. */
     fun evictCachedUrl(url: String) = Unit
 

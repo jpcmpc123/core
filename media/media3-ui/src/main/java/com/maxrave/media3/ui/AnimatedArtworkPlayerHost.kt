@@ -3,6 +3,7 @@ package com.maxrave.media3.ui
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -21,36 +22,46 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import com.maxrave.common.Config
 import com.maxrave.domain.data.player.AnimatedArtworkPreloaderPolicy
 import com.maxrave.domain.repository.AnimatedArtworkPreloader
 import com.maxrave.logger.Logger
 import okhttp3.OkHttpClient
+import org.koin.core.qualifier.named
+import org.koin.mp.KoinPlatform
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "AnimatedArtworkHost"
+private const val TELEMETRY_TAG = "AnimatedArtwork"
 
 /**
  * Single reusable mute [ExoPlayer] host shared by Apple Music Animated Artwork (`.m3u8`) and
  * Spotify Canvas (`.mp4`) inside `NowPlayingScreen`.
  *
  * Lifecycle guarantees:
- * - Closed `NowPlayingScreen` or `ON_STOP`: [suspendToIdle] transitions to `STATE_IDLE`, clears
- *   the video surface, and decodes zero frames (0% MediaCodec / GPU / battery overhead).
- * - MiniPlayer tap / expand gesture: [warmup] calls `prepare()` with `playWhenReady = false`
- *   reading directly from `CANVAS_CACHE` without decoding frames before a `Surface` attaches.
+ * - Closed `NowPlayingScreen` in foreground (`ON_START`): [pauseAndDetach] detaches the `Surface`
+ *   and pauses (`playWhenReady = false`) while keeping `STATE_READY` in RAM (0 FPS decoded,
+ *   0 GPU/Home scroll overhead, instant ~16-50 ms resume on reopen).
+ * - Background / screen off (`ON_STOP`): [suspendToIdle] calls `stop()` (`STATE_IDLE`) and clears
+ *   the video surface so background CPU/MediaCodec/battery overhead is strictly zero.
  * - Tab switches inside `NowPlayingScreen` (`MAIN <-> LYRICS <-> QUEUE`): [detach] pauses
- *   without releasing `ExoPlayer`, so returning to `MAIN` resumes immediately.
+ *   without releasing `ExoPlayer` and resets the first-frame gate for reliable re-attach reveal.
  * - Memory pressure (`onTrimMemory`): safely releases `ExoPlayer` and recreates it on demand.
  */
 @OptIn(UnstableApi::class)
 object AnimatedArtworkPlayerHost {
-    private val sharedHttpClient: OkHttpClient by lazy {
+    private val fallbackHttpClient: OkHttpClient by lazy {
         OkHttpClient
             .Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .build()
     }
+
+    private fun resolveHttpClient(): OkHttpClient =
+        runCatching {
+            KoinPlatform.getKoin().getOrNull<OkHttpClient>(named(Config.MEDIA_OKHTTP_CLIENT))
+        }.getOrNull() ?: fallbackHttpClient
 
     private var player: ExoPlayer? = null
     private var appContext: Context? = null
@@ -60,6 +71,15 @@ object AnimatedArtworkPlayerHost {
     private var currentOriginalUrl: String? = null
     private var currentPlaybackUrl: String? = null
     private var lastLoggedSizeKey: String? = null
+
+    private var attachSessionId: Long = 0L
+    private var loggedFirstFrameSessionId: Long = -1L
+    private var attachStartedAtMs: Long = 0L
+    private var attachWasReady: Boolean = false
+    private var attachCacheHit: Boolean = false
+
+    @Volatile
+    private var firstFrameRenderedForAttach: Boolean = false
 
     @Volatile
     private var failureCallback: ((String) -> Unit)? = null
@@ -106,7 +126,7 @@ object AnimatedArtworkPlayerHost {
         registerTrimMemoryCallback(applicationContext)
 
         val cacheSink = CacheDataSink.Factory().setCache(canvasCache)
-        val upstreamFactory = DefaultDataSource.Factory(applicationContext, OkHttpDataSource.Factory(sharedHttpClient))
+        val upstreamFactory = DefaultDataSource.Factory(applicationContext, OkHttpDataSource.Factory(resolveHttpClient()))
         val cacheDataSourceFactory =
             CacheDataSource
                 .Factory()
@@ -121,6 +141,7 @@ object AnimatedArtworkPlayerHost {
                 parameters =
                     buildUponParameters()
                         .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                        .setMaxVideoSize(1080, 1920)
                         .build()
             }
 
@@ -151,6 +172,20 @@ object AnimatedArtworkPlayerHost {
     }
 
     /**
+     * True when the host already has [url] prepared in `STATE_READY` so attaching a `Surface`
+     * will deliver the first frame immediately without network or MediaCodec cold-start delay.
+     */
+    fun isReadyForUrl(
+        url: String?,
+        preloader: AnimatedArtworkPreloader?,
+    ): Boolean {
+        val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val exo = player ?: return false
+        val resolvedUrl = preloader?.resolvePlaybackUrl(trimmed) ?: trimmed
+        return currentPlaybackUrl == resolvedUrl && exo.playbackState == Player.STATE_READY
+    }
+
+    /**
      * Prepare [url] from `CANVAS_CACHE` without decoding frames (`playWhenReady = false`) so the
      * first frame is ready as soon as `NowPlayingScreen`'s `Surface` attaches.
      */
@@ -175,6 +210,7 @@ object AnimatedArtworkPlayerHost {
             exo.stop()
             exo.clearVideoSurface()
         }
+        firstFrameRenderedForAttach = false
         currentOriginalUrl = trimmed
         currentPlaybackUrl = resolvedUrl
         exo.playWhenReady = false
@@ -192,29 +228,76 @@ object AnimatedArtworkPlayerHost {
         url: String,
         onDefinitiveUrlFailure: (String) -> Unit,
     ): ExoPlayer {
+        val trimmed = url.trim()
         val exo = getOrCreatePlayer(context, canvasCache)
+        val wasReady = isReadyForUrl(trimmed, preloader)
+        val cacheHit = wasReady || (preloader?.isUrlCached(trimmed) == true)
+
         failureCallback = onDefinitiveUrlFailure
         isAttached = true
-        warmup(context, canvasCache, preloader, url)
+        firstFrameRenderedForAttach = false
+        attachSessionId++
+        attachStartedAtMs = SystemClock.elapsedRealtime()
+        attachWasReady = wasReady
+        attachCacheHit = cacheHit
+
+        warmup(context, canvasCache, preloader, trimmed)
         exo.playWhenReady = true
         return exo
     }
 
     /**
+     * Record first frame rendered for the current attach session and emit one deduplicated
+     * telemetry line (`source`, `cacheHit`, `wasReady`, `firstFrameMs`).
+     */
+    fun markFirstFrameRendered() {
+        if (!isAttached) return
+        firstFrameRenderedForAttach = true
+        val sessionId = attachSessionId
+        if (loggedFirstFrameSessionId == sessionId) return
+        loggedFirstFrameSessionId = sessionId
+        val url = currentOriginalUrl ?: currentPlaybackUrl ?: return
+        val elapsedMs = (SystemClock.elapsedRealtime() - attachStartedAtMs).coerceAtLeast(0L)
+        val source = AnimatedArtworkPreloaderPolicy.artworkSourceLabel(url)
+        Logger.i(
+            TELEMETRY_TAG,
+            "source=$source cacheHit=$attachCacheHit wasReady=$attachWasReady firstFrameMs=${elapsedMs}ms",
+        )
+    }
+
+    /**
      * Called when `MediaPlayerView` leaves composition while `NowPlayingScreen` stays open
-     * (e.g. Apple Music `MAIN -> LYRICS/QUEUE` tab switch): pauses decoding without releasing.
+     * (e.g. Apple Music `MAIN -> LYRICS/QUEUE` tab switch): pauses decoding without releasing
+     * and resets the first-frame gate so returning to `MAIN` signals cleanly.
      */
     fun detach() {
         isAttached = false
+        firstFrameRenderedForAttach = false
         player?.playWhenReady = false
     }
 
     /**
-     * Called when `NowPlayingScreen` closes or the app enters `ON_STOP`: stops decoding completely
-     * (`STATE_IDLE`, detached surface) so background CPU/GPU/battery overhead is zero.
+     * Called when `NowPlayingScreen` closes while the app remains in foreground (`ON_START`):
+     * detaches the video surface and pauses (`playWhenReady = false`) while preserving
+     * `STATE_READY` in RAM (0 FPS decoded, instant reopen).
+     */
+    fun pauseAndDetach() {
+        isAttached = false
+        firstFrameRenderedForAttach = false
+        failureCallback = null
+        player?.let { exo ->
+            exo.playWhenReady = false
+            exo.clearVideoSurface()
+        }
+    }
+
+    /**
+     * Called when the app enters `ON_STOP` (minimized / screen off): stops decoding completely
+     * (`STATE_IDLE`, detached surface) so background CPU/GPU/battery overhead is strictly zero.
      */
     fun suspendToIdle() {
         isAttached = false
+        firstFrameRenderedForAttach = false
         failureCallback = null
         player?.let { exo ->
             exo.playWhenReady = false
@@ -230,6 +313,7 @@ object AnimatedArtworkPlayerHost {
      */
     fun release() {
         isAttached = false
+        firstFrameRenderedForAttach = false
         failureCallback = null
         currentOriginalUrl = null
         currentPlaybackUrl = null

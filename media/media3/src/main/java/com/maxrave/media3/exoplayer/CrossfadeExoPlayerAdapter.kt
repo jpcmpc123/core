@@ -2981,6 +2981,14 @@ internal class CrossfadeExoPlayerAdapter(
                             return
                         }
                         Logger.e(TAG, "Max retries ($maxRetryCount) exhausted for $currentVideoId")
+                        val exhaustedVideoId = currentVideoId
+                        adapterScope.launch {
+                            runCatching {
+                                streamRepository.onStreamRejected(exhaustedVideoId)
+                                streamRepository.invalidateFormat(exhaustedVideoId)
+                                streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}$exhaustedVideoId")
+                            }
+                        }
                     }
 
                     if (isCrossfadeIncoming && secondaryPlayer === erroredPlayer) {
@@ -4815,8 +4823,18 @@ internal class CrossfadeExoPlayerAdapter(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (com.maxrave.common.isLocalDeviceAudioId(videoId)) return
-                if (error.isUnrecoverableStreamFailure() || !error.isRetryableSourceError() || attempts >= maxRetryCount) return
+                if (error.isUnrecoverableStreamFailure() || !error.isRetryableSourceError()) return
                 if (precachedPlayers[videoId]?.player !== player) return
+                if (attempts >= maxRetryCount) {
+                    adapterScope.launch {
+                        runCatching {
+                            streamRepository.onStreamRejected(videoId)
+                            streamRepository.invalidateFormat(videoId)
+                            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+                        }
+                    }
+                    return
+                }
                 if (error.isOfflineStreamFailure() ||
                     !NetworkCoordinator.isOnline ||
                     NetworkCoordinator.isRecentOfflineOrDnsError(System.currentTimeMillis()) ||

@@ -203,4 +203,39 @@ class ExtractorTierPolicyTest {
             )
         assertEquals("https://rr1.googlevideo.com/videoplayback?itag=140&cpn=EXISTING", alreadyHasCpn?.second)
     }
+
+    @Test
+    fun shouldEscalateToDirectFallbackFastTracksVisionOsCooldownAndPostHeadBrave403() {
+        var now = 10_000L
+        val policy = ExtractorTierPolicy(nowMs = { now }, trackRejectedTtlMs = 60_000L)
+
+        // 1) VISIONOS in cooldown (fastFailOnHead403 = true) + logged in -> 1st anonymous rejection escalates immediately
+        policy.recordServed(videoId = "v_cooldown", tier = "brave", unverified = true)
+        policy.onStreamRejected("v_cooldown")
+        assertEquals(1, policy.rejectedTierCountForTrack("v_cooldown"))
+        assertTrue(policy.shouldEscalateToDirectFallback("v_cooldown", allowTrackTierSkip = true, fastFailOnHead403 = true))
+        // Logged-out session never skips local tier
+        assertFalse(policy.shouldEscalateToDirectFallback("v_cooldown", allowTrackTierSkip = false, fastFailOnHead403 = true))
+
+        // 2) VISIONOS not in cooldown, HEAD-skipped brave rejection -> waits for 2nd anonymous rejection
+        assertFalse(policy.shouldEscalateToDirectFallback("v_cooldown", allowTrackTierSkip = true, fastFailOnHead403 = false))
+        policy.recordServed(videoId = "v_cooldown", tier = "pipepipe.dev", unverified = false)
+        policy.onStreamRejected("v_cooldown")
+        assertEquals(2, policy.rejectedTierCountForTrack("v_cooldown"))
+        assertTrue(policy.shouldEscalateToDirectFallback("v_cooldown", allowTrackTierSkip = true, fastFailOnHead403 = false))
+
+        // 3) Post-HEAD brave 403 (unverified = false) -> escalates immediately after 1st rejection even without VISIONOS cooldown
+        policy.recordServed(videoId = "v_post_head", tier = "brave", unverified = false)
+        policy.onStreamRejected("v_post_head")
+        assertTrue(policy.shouldEscalateToDirectFallback("v_post_head", allowTrackTierSkip = true, fastFailOnHead403 = false))
+        assertFalse(policy.shouldEscalateToDirectFallback("v_post_head", allowTrackTierSkip = false, fastFailOnHead403 = false))
+
+        // 4) Confirmation clears escalation state
+        policy.onPlaybackConfirmed("v_post_head")
+        assertFalse(policy.shouldEscalateToDirectFallback("v_post_head", allowTrackTierSkip = true, fastFailOnHead403 = false))
+
+        // 5) TTL expiry clears escalation state
+        now += 61_000L
+        assertFalse(policy.shouldEscalateToDirectFallback("v_cooldown", allowTrackTierSkip = true, fastFailOnHead403 = true))
+    }
 }

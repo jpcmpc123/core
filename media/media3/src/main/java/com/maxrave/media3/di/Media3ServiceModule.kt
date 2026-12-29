@@ -154,6 +154,9 @@ private val mediaServiceModule =
                 databaseProvider = get<DatabaseProvider>(),
             )
         }
+        single<OkHttpClient>(qualifier = named(com.maxrave.common.Config.MEDIA_OKHTTP_CLIENT)) {
+            sharedMediaOkHttpClient
+        }
         single<com.maxrave.domain.repository.AnimatedArtworkPreloader> {
             com.maxrave.media3.cache.AnimatedArtworkPreloaderImpl(
                 context = androidContext(),

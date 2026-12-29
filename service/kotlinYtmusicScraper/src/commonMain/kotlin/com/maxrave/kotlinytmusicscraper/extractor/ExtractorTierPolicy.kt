@@ -22,6 +22,7 @@ internal class ExtractorTierPolicy(
     private val lastServedTiers = LinkedHashMap<String, String>()
     private val lastSkippedProbeAtMs = HashMap<String, Long>()
     private val trackRejectedTiers = LinkedHashMap<String, MutableMap<String, Long>>()
+    private val trackPostHeadBraveRejected = LinkedHashMap<String, Long>()
 
     private fun policyFor(tier: String): HeadTrustPolicy =
         synchronized(lock) {
@@ -106,6 +107,13 @@ internal class ExtractorTierPolicy(
                     while (trackRejectedTiers.size > maxTrackedIds) {
                         trackRejectedTiers.remove(trackRejectedTiers.keys.firstOrNull() ?: break)
                     }
+                    if (uv == null && served == "brave") {
+                        trackPostHeadBraveRejected.remove(videoId)
+                        trackPostHeadBraveRejected[videoId] = now + trackRejectedTtlMs
+                        while (trackPostHeadBraveRejected.size > maxTrackedIds) {
+                            trackPostHeadBraveRejected.remove(trackPostHeadBraveRejected.keys.firstOrNull() ?: break)
+                        }
+                    }
                 }
                 uv to served
             }
@@ -140,10 +148,67 @@ internal class ExtractorTierPolicy(
         }
     }
 
+    fun rejectedTierCountForTrack(videoId: String): Int {
+        if (videoId.isEmpty()) return 0
+        val now = nowMs()
+        return synchronized(lock) {
+            val tiers = trackRejectedTiers[videoId] ?: return 0
+            tiers.entries.removeAll { (_, expiry) -> now >= expiry }
+            if (tiers.isEmpty()) {
+                trackRejectedTiers.remove(videoId)
+                0
+            } else {
+                tiers.size
+            }
+        }
+    }
+
+    private fun wasPostHeadBraveRejectedLocked(
+        videoId: String,
+        now: Long,
+    ): Boolean {
+        val expiry = trackPostHeadBraveRejected[videoId] ?: return false
+        if (now >= expiry) {
+            trackPostHeadBraveRejected.remove(videoId)
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Decide whether anonymous extractor tiers should be short-circuited in favor of direct
+     * authenticated InnerTube fallback (`IOS_PRODUCER` / `TVHTML5` / `WEB_CREATOR`).
+     *
+     * - Logged-out sessions (`allowTrackTierSkip == false`) never skip anonymous tiers.
+     * - When `VISIONOS` is in cooldown (`fastFailOnHead403 == true`) or `brave` already failed
+     *   with HTTP 403 after passing `HEAD`, escalate after just **1** anonymous rejection.
+     * - Otherwise escalate after **2** anonymous rejections so `Max retries (2)` is never exhausted
+     *   before reaching `IOS_PRODUCER`.
+     */
+    fun shouldEscalateToDirectFallback(
+        videoId: String,
+        allowTrackTierSkip: Boolean,
+        fastFailOnHead403: Boolean = false,
+    ): Boolean {
+        if (!allowTrackTierSkip || videoId.isEmpty()) return false
+        val now = nowMs()
+        return synchronized(lock) {
+            val tiers = trackRejectedTiers[videoId] ?: return false
+            tiers.entries.removeAll { (_, expiry) -> now >= expiry }
+            if (tiers.isEmpty()) {
+                trackRejectedTiers.remove(videoId)
+                return false
+            }
+            val threshold = if (fastFailOnHead403 || wasPostHeadBraveRejectedLocked(videoId, now)) 1 else 2
+            tiers.size >= threshold
+        }
+    }
+
     fun onPlaybackConfirmed(videoId: String) {
         if (videoId.isEmpty()) return
         synchronized(lock) {
             trackRejectedTiers.remove(videoId)
+            trackPostHeadBraveRejected.remove(videoId)
         }
     }
 
@@ -171,6 +236,7 @@ internal class ExtractorTierPolicy(
             lastServedTiers.clear()
             lastSkippedProbeAtMs.clear()
             trackRejectedTiers.clear()
+            trackPostHeadBraveRejected.clear()
         }
     }
 

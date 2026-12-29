@@ -18,6 +18,16 @@ object AnimatedArtworkPreloaderPolicy {
 
     fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
 
+    fun artworkSourceLabel(url: String): String =
+        if (isHlsUrl(url)) "apple_music" else "spotify"
+
+    /**
+     * Reveal animation duration once `onRenderedFirstFrame` fires on the new `Surface`:
+     * - `0 ms` (instant swap, no fade lag) when the host was already in `STATE_READY`.
+     * - `150 ms` smooth fade only on first-time network cold-load.
+     */
+    fun revealFadeDurationMs(wasReady: Boolean): Int = if (wasReady) 0 else 150
+
     fun isDefinitiveHttpFailure(statusCode: Int): Boolean =
         statusCode == 403 || statusCode == 404 || statusCode == 410
 

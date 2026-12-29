@@ -104,6 +104,19 @@ class AnimatedArtworkPreloaderImpl(
 
     override fun resolvePlaybackUrl(url: String): String = resolvedRenditions[url] ?: url
 
+    override fun isUrlCached(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        // Only inspect cache if already warmed off the Main Thread; never block UI thread opening SimpleCache.
+        if (cachedDataSourceFactory == null) return false
+        val resolved = resolvePlaybackUrl(trimmed)
+        return runCatching {
+            val cache = canvasCacheProvider()
+            cache.getCachedBytes(resolved, 0L, 1L) > 0L ||
+                (resolved != trimmed && cache.getCachedBytes(trimmed, 0L, 1L) > 0L)
+        }.getOrDefault(false)
+    }
+
     override fun prefetch(
         url: String,
         lowPriority: Boolean,
