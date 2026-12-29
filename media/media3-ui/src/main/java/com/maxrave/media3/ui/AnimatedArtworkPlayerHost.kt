@@ -5,6 +5,9 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.SystemClock
 import androidx.annotation.OptIn
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -79,6 +82,16 @@ object AnimatedArtworkPlayerHost {
     private var attachStartedAtMs: Long = 0L
     private var attachWasReady: Boolean = false
     private var attachCacheHit: Boolean = false
+    private var transientRetryCount: Int = 0
+
+    /**
+     * Incremented whenever the shared [ExoPlayer] is created or released so any mounted
+     * `MediaPlayerView` immediately rebinds its `PlayerSurface` to the live player instance.
+     */
+    var playerGeneration: Int by mutableIntStateOf(0)
+        private set
+
+    fun currentAttachSessionId(): Long = attachSessionId
 
     @Volatile
     private var firstFrameRenderedForAttach: Boolean = false
@@ -105,6 +118,24 @@ object AnimatedArtworkPlayerHost {
                 }
             }
 
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_READY -> {
+                        transientRetryCount = 0
+                    }
+                    Player.STATE_ENDED -> {
+                        if (isAttached && isAppForeground) {
+                            player?.let { exo ->
+                                exo.repeatMode = Player.REPEAT_MODE_ONE
+                                exo.seekTo(0L)
+                                exo.playWhenReady = true
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 val httpError = findHttpStatusException(error)
                 val failedOriginalUrl = currentOriginalUrl
@@ -115,6 +146,15 @@ object AnimatedArtworkPlayerHost {
                     Logger.w(TAG, "Definitive HTTP ${httpError.responseCode} playing $failedOriginalUrl")
                     activePreloader?.evictCachedUrl(failedOriginalUrl)
                     failureCallback?.invoke(failedOriginalUrl)
+                } else if (isAttached && isAppForeground && currentPlaybackUrl != null && transientRetryCount < 1) {
+                    transientRetryCount++
+                    Logger.w(TAG, "Retrying animated artwork after transient error: ${error.errorCodeName}")
+                    player?.let { exo ->
+                        exo.repeatMode = Player.REPEAT_MODE_ONE
+                        exo.seekTo(0L)
+                        exo.prepare()
+                        exo.playWhenReady = true
+                    }
                 } else {
                     Logger.d(TAG, "Animated artwork playback error: ${error.errorCodeName}")
                 }
@@ -174,6 +214,7 @@ object AnimatedArtworkPlayerHost {
                 videoScalingMode = C.VIDEO_SCALING_MODE_DEFAULT
                 addListener(hostListener)
                 player = this
+                playerGeneration++
             }
     }
 
@@ -196,24 +237,28 @@ object AnimatedArtworkPlayerHost {
         return currentPlaybackUrl == resolvedUrl && exo.playbackState == Player.STATE_READY
     }
 
-    /**
-     * Prepare [url] from `CANVAS_CACHE` without decoding frames (`playWhenReady = false`) so the
-     * first frame is ready as soon as `NowPlayingScreen`'s `Surface` attaches.
-     */
-    fun warmup(
+    private fun prepareMedia(
         context: Context,
         canvasCache: SimpleCache,
         preloader: AnimatedArtworkPreloader?,
-        url: String,
-    ) {
-        val trimmed = url.trim()
-        if (!AnimatedArtworkLifecyclePolicy.canPrepareOrPlay(isAppForeground, trimmed)) return
+        trimmedUrl: String,
+        startPlaying: Boolean,
+    ): ExoPlayer {
         activePreloader = preloader
-        val resolvedUrl = preloader?.resolvePlaybackUrl(trimmed) ?: trimmed
+        val resolvedUrl = preloader?.resolvePlaybackUrl(trimmedUrl) ?: trimmedUrl
         val exo = getOrCreatePlayer(context, canvasCache)
+        exo.repeatMode = Player.REPEAT_MODE_ONE
 
         val sameMedia = currentPlaybackUrl == resolvedUrl && exo.playbackState != Player.STATE_IDLE
-        if (sameMedia) return
+        if (sameMedia) {
+            if (startPlaying) {
+                if (exo.playbackState == Player.STATE_ENDED) {
+                    exo.seekTo(0L)
+                }
+                exo.playWhenReady = true
+            }
+            return exo
+        }
 
         val urlChanged = currentPlaybackUrl != null && currentPlaybackUrl != resolvedUrl
         if (urlChanged) {
@@ -221,11 +266,36 @@ object AnimatedArtworkPlayerHost {
             exo.stop()
         }
         firstFrameRenderedForAttach = false
-        currentOriginalUrl = trimmed
+        transientRetryCount = 0
+        currentOriginalUrl = trimmedUrl
         currentPlaybackUrl = resolvedUrl
-        exo.playWhenReady = false
+        exo.playWhenReady = startPlaying
         exo.setMediaItem(MediaItem.fromUri(resolvedUrl))
         exo.prepare()
+        return exo
+    }
+
+    /**
+     * Prepare [url] from `CANVAS_CACHE` without decoding frames (`playWhenReady = false`) so the
+     * first frame is ready as soon as `NowPlayingScreen`'s `Surface` attaches.
+     * No-op while a visible `MediaPlayerView` is attached so background warmup never pauses live playback.
+     */
+    fun warmup(
+        context: Context,
+        canvasCache: SimpleCache,
+        preloader: AnimatedArtworkPreloader?,
+        url: String,
+    ) {
+        if (isAttached) return
+        val trimmed = url.trim()
+        if (!AnimatedArtworkLifecyclePolicy.canPrepareOrPlay(isAppForeground, trimmed)) return
+        prepareMedia(
+            context = context,
+            canvasCache = canvasCache,
+            preloader = preloader,
+            trimmedUrl = trimmed,
+            startPlaying = false,
+        )
     }
 
     /**
@@ -250,14 +320,28 @@ object AnimatedArtworkPlayerHost {
         failureCallback = onDefinitiveUrlFailure
         isAttached = true
         firstFrameRenderedForAttach = false
+        transientRetryCount = 0
         attachSessionId++
         attachStartedAtMs = SystemClock.elapsedRealtime()
         attachWasReady = wasReady
         attachCacheHit = cacheHit
 
-        warmup(context, canvasCache, preloader, trimmed)
-        exo.playWhenReady = true
-        return exo
+        val prepared =
+            prepareMedia(
+                context = context,
+                canvasCache = canvasCache,
+                preloader = preloader,
+                trimmedUrl = trimmed,
+                startPlaying = true,
+            )
+        prepared.repeatMode = Player.REPEAT_MODE_ONE
+        if (prepared.playbackState == Player.STATE_ENDED) {
+            prepared.seekTo(0L)
+        } else if (prepared.playbackState == Player.STATE_IDLE) {
+            prepared.prepare()
+        }
+        prepared.playWhenReady = true
+        return prepared
     }
 
     /**
@@ -281,10 +365,12 @@ object AnimatedArtworkPlayerHost {
 
     /**
      * Called when `MediaPlayerView` leaves composition while `NowPlayingScreen` stays open
-     * (e.g. Apple Music `MAIN -> LYRICS/QUEUE` tab switch): pauses decoding without releasing
-     * and resets the first-frame gate so returning to `MAIN` signals cleanly.
+     * (e.g. Apple Music `MAIN -> LYRICS/QUEUE` tab switch or pager page exit): pauses decoding
+     * without releasing and resets the first-frame gate. When [sessionId] is provided, stale
+     * `onDispose` calls from a previous page are strictly ignored so they never pause the new track.
      */
-    fun detach() {
+    fun detach(sessionId: Long? = null) {
+        if (sessionId != null && sessionId != attachSessionId) return
         isAttached = false
         firstFrameRenderedForAttach = false
         player?.playWhenReady = false
@@ -335,15 +421,20 @@ object AnimatedArtworkPlayerHost {
     fun release() {
         isAttached = false
         firstFrameRenderedForAttach = false
+        transientRetryCount = 0
         failureCallback = null
         currentOriginalUrl = null
         currentPlaybackUrl = null
         lastLoggedSizeKey = null
+        val hadPlayer = player != null
         player?.let { exo ->
             exo.removeListener(hostListener)
             exo.release()
         }
         player = null
+        if (hadPlayer) {
+            playerGeneration++
+        }
     }
 
     private fun registerTrimMemoryCallback(context: Context) {

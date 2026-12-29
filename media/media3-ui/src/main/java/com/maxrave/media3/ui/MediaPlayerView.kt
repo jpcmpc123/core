@@ -117,9 +117,10 @@ fun MediaPlayerView(
     val resolvedUrl = remember(url, preloader) { preloader?.resolvePlaybackUrl(url) ?: url }
     val currentResolvedUrl by rememberUpdatedState(resolvedUrl)
 
+    val hostPlayerGeneration = if (useSharedHost) AnimatedArtworkPlayerHost.playerGeneration else 0
     val exoPlayer =
         if (useSharedHost) {
-            remember(context, canvasCache) {
+            remember(context, canvasCache, hostPlayerGeneration) {
                 AnimatedArtworkPlayerHost.getOrCreatePlayer(context, canvasCache)
             }
         } else {
@@ -215,11 +216,13 @@ fun MediaPlayerView(
         }
     }
 
+    var activeSessionId by remember { mutableStateOf<Long?>(null) }
+
     // Bind media and lifecycle for shared host vs standalone view.
     // Guarded by Lifecycle.State.STARTED so background track changes while the screen is off
     // never re-arm or start a hardware video MediaCodec; ON_START below re-attaches currentUrl.
     if (useSharedHost) {
-        LaunchedEffect(url) {
+        LaunchedEffect(url, hostPlayerGeneration) {
             val isStarted =
                 lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
             if (isStarted) {
@@ -231,11 +234,12 @@ fun MediaPlayerView(
                     url = url,
                     onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
                 )
+                activeSessionId = AnimatedArtworkPlayerHost.currentAttachSessionId()
             }
         }
         DisposableEffect(Unit) {
             onDispose {
-                AnimatedArtworkPlayerHost.detach()
+                AnimatedArtworkPlayerHost.detach(activeSessionId)
             }
         }
     } else {
@@ -294,6 +298,7 @@ fun MediaPlayerView(
                                     url = latestUrl,
                                     onDefinitiveUrlFailure = { failedUrl -> currentOnDefinitiveFailure(failedUrl) },
                                 )
+                                activeSessionId = AnimatedArtworkPlayerHost.currentAttachSessionId()
                             }
                         } else {
                             val latestResolved = currentResolvedUrl
@@ -320,7 +325,7 @@ fun MediaPlayerView(
     val presentationState = rememberPresentationState(exoPlayer)
     // Media3 lifts coverSurface on EVENT_RENDERED_FIRST_FRAME; also re-signal on re-attach
     // (e.g. returning from Lyrics/Queue tab in Apple Music) when the surface is already uncovered.
-    LaunchedEffect(url, isLifecycleStarted, presentationState.coverSurface, presentationState.videoSizeDp) {
+    LaunchedEffect(url, isLifecycleStarted, presentationState.coverSurface, presentationState.videoSizeDp, hostPlayerGeneration) {
         if (isLifecycleStarted && !presentationState.coverSurface && presentationState.videoSizeDp != null) {
             surfaceHasFirstFrame = true
             if (useSharedHost) AnimatedArtworkPlayerHost.markFirstFrameRendered()
@@ -412,15 +417,13 @@ fun AnimatedArtworkHostWarmupEffect(
     }
 
     LaunchedEffect(isOpen, isForeground, url) {
-        if (!isForeground || url.isNullOrBlank()) return@LaunchedEffect
+        if (isOpen || !isForeground || url.isNullOrBlank()) return@LaunchedEffect
         val koin = org.koin.mp.KoinPlatform.getKoin()
         val preloader = koin.getOrNull<com.maxrave.domain.repository.AnimatedArtworkPreloader>()
-        if (!isOpen) {
-            // Brief breather on track change so cached pre-arming never competes with audio startup
-            // during rapid skips; only pre-arm when the video bytes are already in CANVAS_CACHE.
-            kotlinx.coroutines.delay(450L)
-            if (preloader?.isUrlCached(url) != true) return@LaunchedEffect
-        }
+        // Brief breather on track change so cached pre-arming never competes with audio startup
+        // during rapid skips; only pre-arm when the video bytes are already in CANVAS_CACHE.
+        kotlinx.coroutines.delay(450L)
+        if (preloader?.isUrlCached(url) != true) return@LaunchedEffect
         val cache = koin.getOrNull<SimpleCache>(named(Config.CANVAS_CACHE)) ?: return@LaunchedEffect
         AnimatedArtworkPlayerHost.warmup(
             context = context,
