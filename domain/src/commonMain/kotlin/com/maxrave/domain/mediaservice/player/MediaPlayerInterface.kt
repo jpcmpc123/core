@@ -326,6 +326,9 @@ interface MediaPlayerInterface {
     // while keeping queue/index/position intact for instant user or Android Auto resume)
     fun onIdlePauseTimeout() {}
 
+    /** Called when active network changes (e.g. Wi-Fi <-> 4G) to re-evaluate wake locks. */
+    fun onNetworkChanged() {}
+
     // Release resources
     fun release()
 }

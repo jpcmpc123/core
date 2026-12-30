@@ -23,19 +23,22 @@ object PlaybackPowerPolicy {
      * Resolves the minimum Media3 wake mode required for a player instance:
      * - Placeholders, precache players, and paused/stopped/errored players use [PlayerWakeMode.NONE]
      *   so neither `ExoPlayer:WakeLockManager` nor `wifi_full_lock` is held.
-     * - Active local/downloaded playback uses [PlayerWakeMode.LOCAL] (CPU wake only, no Wi-Fi lock).
-     * - Active remote streaming uses [PlayerWakeMode.NETWORK].
+     * - Active local/downloaded playback, tracks already 100% in `PLAYER_CACHE`, or active playback
+     *   over metered cellular (4G) networks uses [PlayerWakeMode.LOCAL] (CPU wake only, no `WifiLock`).
+     * - Active remote streaming over unmetered Wi-Fi uses [PlayerWakeMode.NETWORK].
      */
     fun resolveWakeMode(
         isPrecache: Boolean,
         isPlaceholder: Boolean,
         isPlayingOrBuffering: Boolean,
         isLocalOrDownloaded: Boolean,
+        isFullyInPlayerCache: Boolean = false,
+        isMeteredNetwork: Boolean = false,
     ): PlayerWakeMode {
         if (isPlaceholder || isPrecache || !isPlayingOrBuffering) {
             return PlayerWakeMode.NONE
         }
-        return if (isLocalOrDownloaded) {
+        return if (isLocalOrDownloaded || isFullyInPlayerCache || isMeteredNetwork) {
             PlayerWakeMode.LOCAL
         } else {
             PlayerWakeMode.NETWORK

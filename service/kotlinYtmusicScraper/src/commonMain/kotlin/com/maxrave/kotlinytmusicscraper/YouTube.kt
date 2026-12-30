@@ -2477,7 +2477,7 @@ class YouTube {
                 // VISIONOS response immediately (~280ms) and let WEB_REMIX enrich tracking/loudness
                 // in the background.
                 val fastPathEligible = !isVideo && videoId !in directTempRejectedIds.value
-                val fastPathCooldown = fastPathEligible && !directAudioFastPath.isAvailable(resolveStartMs)
+                val fastPathCooldown = !isVideo && !directAudioFastPath.isAvailable(resolveStartMs)
                 val fastFailOnHead403 = fastPathCooldown && hasLoginCookie
                 val useDirectFastPath = fastPathEligible && !fastPathCooldown
                 val immediateDirectActive = useDirectFastPath && preferImmediateDirect

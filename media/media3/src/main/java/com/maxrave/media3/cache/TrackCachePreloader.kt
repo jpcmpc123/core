@@ -83,9 +83,12 @@ internal class TrackCachePreloader(
                     return@launch
                 }
                 cacheWithWatchdog(mediaId)
-                // Only once the current track is fully local: prefetch the next one, so it is
-                // already on the device when its turn comes.
-                if (nextMediaId != null &&
+                // Only once the current track is fully local: prefetch the next one on unmetered
+                // Wi-Fi so it is already on disk when its turn comes. On metered 4G networks,
+                // CrossfadeExoPlayerAdapter's 1-track precache already prepares the next track
+                // without waking the cellular modem for a second full-track download.
+                if (!isMetered() &&
+                    nextMediaId != null &&
                     nextMediaId != mediaId &&
                     !LiveStreamRegistry.isLive(nextMediaId) &&
                     !com.maxrave.common.isLocalDeviceAudioId(nextMediaId)

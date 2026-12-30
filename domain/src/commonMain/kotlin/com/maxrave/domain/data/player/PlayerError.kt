@@ -8,4 +8,6 @@ data class PlayerError(
     val errorCodeName: String,
     val message: String?,
     val recoverable: Boolean = true,
+    val isOffline: Boolean = false,
+    val isCorruption: Boolean = false,
 )

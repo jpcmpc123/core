@@ -2360,6 +2360,13 @@ internal class CrossfadeExoPlayerAdapter(
             )
     }
 
+    private val corruptionRecoveryTracker = com.maxrave.domain.data.player.CorruptionRecoveryTracker()
+
+    private fun isActiveNetworkMetered(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        return cm?.isActiveNetworkMetered == true
+    }
+
     private fun applyWakeModeForPlayer(
         player: ExoPlayer,
         mediaItem: GenericMediaItem? = playlist.getOrNull(localCurrentMediaItemIndex),
@@ -2367,14 +2374,35 @@ internal class CrossfadeExoPlayerAdapter(
         isPlaceholder: Boolean = false,
         activePlayback: Boolean = internalPlayWhenReady,
     ) {
+        val mediaId = mediaItem?.mediaId
+        val isFullyInPlayerCache =
+            mediaId != null && mediaSourceFactory.isTrackFullyInPlayerCache(mediaId)
         val mode =
             PlaybackPowerPolicy.resolveWakeMode(
                 isPrecache = isPrecache,
                 isPlaceholder = isPlaceholder,
                 isPlayingOrBuffering = activePlayback,
                 isLocalOrDownloaded = isItemLocalOrDownloaded(mediaItem),
+                isFullyInPlayerCache = isFullyInPlayerCache,
+                isMeteredNetwork = isActiveNetworkMetered(),
             )
         player.setWakeMode(toMedia3WakeMode(mode))
+    }
+
+    override fun onNetworkChanged() {
+        adapterScope.launch {
+            val activePlayer = currentPlayer ?: return@launch
+            val isActive =
+                internalPlayWhenReady &&
+                    (internalState == InternalState.PLAYING || internalState == InternalState.LOADING)
+            applyWakeModeForPlayer(
+                player = activePlayer,
+                mediaItem = playlist.getOrNull(localCurrentMediaItemIndex),
+                isPrecache = false,
+                isPlaceholder = false,
+                activePlayback = isActive,
+            )
+        }
     }
 
     private fun reconcileActivePlayerAudioPipeline() {
@@ -2512,11 +2540,43 @@ internal class CrossfadeExoPlayerAdapter(
 
     // ========== Internal: State Transition ==========
 
+    private fun isContainerCorruptionError(error: PlaybackException): Boolean {
+        val messages = mutableListOf<String>()
+        val classNames = mutableListOf<String>()
+        error.message?.let(messages::add)
+        var cur: Throwable? = error.cause
+        var depth = 0
+        while (cur != null && depth < 8) {
+            cur::class.simpleName?.let(classNames::add)
+            cur.message?.let(messages::add)
+            cur = cur.cause
+            depth++
+        }
+        return com.maxrave.domain.data.player.PlaybackCorruptionPolicy.isContainerCorruptionError(
+            errorCode = error.errorCode,
+            causeChainMessages = messages,
+            causeChainClassNames = classNames,
+        )
+    }
+
     /**
      * State transition helper - mirrors GstreamerPlayerAdapter.transitionToState()
      */
-    private fun propagatePlayerError(error: PlaybackException) {
-        val unrecoverable = error.isUnrecoverableStreamFailure()
+    private fun propagatePlayerError(
+        error: PlaybackException,
+        forceUnrecoverable: Boolean = false,
+    ) {
+        val unrecoverable = forceUnrecoverable || error.isUnrecoverableStreamFailure()
+        val isCorruption = isContainerCorruptionError(error)
+        val isOfflineFailure =
+            !isCorruption &&
+                (
+                    error.isOfflineStreamFailure() ||
+                        (
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED &&
+                                !NetworkCoordinator.isOnline
+                        )
+                )
         val genericError =
             PlayerError(
                 errorCode =
@@ -2527,9 +2587,11 @@ internal class CrossfadeExoPlayerAdapter(
                 errorCodeName = error.errorCodeName,
                 message = error.message,
                 recoverable = !unrecoverable,
+                isOffline = isOfflineFailure,
+                isCorruption = isCorruption,
             )
         val causeDetail = error.cause?.let { " | cause=${it::class.simpleName}: ${it.message}" }.orEmpty()
-        if (unrecoverable) {
+        if ((unrecoverable && !isCorruption) || isOfflineFailure) {
             Logger.w(TAG, "Playback error [${error.errorCodeName}/${error.errorCode}]: ${error.message}$causeDetail")
         } else {
             Logger.e(TAG, "Playback error [${error.errorCodeName}/${error.errorCode}]: ${error.message}$causeDetail")
@@ -3050,6 +3112,72 @@ internal class CrossfadeExoPlayerAdapter(
                             "Cache disappeared mid-read for $currentVideoId — the resolver had served it " +
                                 "as a fully cached bare media id. Retrying to resolve a real URL.",
                         )
+                    }
+                    if (isContainerCorruptionError(error) &&
+                        currentVideoId != null &&
+                        !com.maxrave.common.isLocalDeviceAudioId(currentVideoId)
+                    ) {
+                        if (corruptionRecoveryTracker.canAttemptRecovery(currentVideoId)) {
+                            corruptionRecoveryTracker.markAttempted(currentVideoId)
+                            Logger.w(
+                                TAG,
+                                "Corrupted container/cache detected for $currentVideoId (${error.errorCodeName}); " +
+                                    "stopping player, evicting cache on IO, and retrying once cleanly",
+                            )
+                            val resumePositionMs = if (isCrossfadeIncoming) 0L else cachedPosition.coerceAtLeast(0L)
+                            // Release any SimpleCache span locks held by the active player BEFORE evicting.
+                            erroredPlayer.playWhenReady = false
+                            erroredPlayer.stop()
+                            erroredPlayer.clearMediaItems()
+                            erroredPlayer.setWakeMode(C.WAKE_MODE_NONE)
+                            currentLoadJob?.cancel()
+                            currentLoadJob =
+                                adapterScope.launch {
+                                    val stillOwned =
+                                        currentPlayer === erroredPlayer ||
+                                            (isCrossfading && secondaryPlayer === erroredPlayer)
+                                    val targetIdx =
+                                        if (playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId == currentVideoId) {
+                                            localCurrentMediaItemIndex
+                                        } else {
+                                            -1
+                                        }
+                                    if (!stillOwned || targetIdx < 0) {
+                                        return@launch
+                                    }
+                                    if (isCrossfading && secondaryPlayer === erroredPlayer) {
+                                        cancelCrossfadeAsAbortedInternal()
+                                    }
+                                    precachedPlayers.remove(currentVideoId)?.let { cleanupPrecachedEntryInternal(it) }
+                                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                        val bypassedDownload = mediaSourceFactory.bypassDownloadCacheIfCorrupt(currentVideoId)
+                                        if (bypassedDownload) {
+                                            Logger.w(TAG, "Bypassing corrupt DOWNLOAD_CACHE entry for $currentVideoId")
+                                        }
+                                        mediaSourceFactory.evictPlayerCacheResource(currentVideoId)
+                                        streamRepository.invalidateFormat(currentVideoId)
+                                        streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                    }
+                                    val latestIdx =
+                                        if (playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId == currentVideoId) {
+                                            localCurrentMediaItemIndex
+                                        } else {
+                                            -1
+                                        }
+                                    if (latestIdx < 0) return@launch
+                                    loadAndPlayTrackInternal(latestIdx, resumePositionMs, shouldPlay = true)
+                                }
+                            return
+                        }
+                        Logger.e(
+                            TAG,
+                            "Container corruption recovery already exhausted for $currentVideoId; aborting loop",
+                        )
+                        if (isCrossfadeIncoming && secondaryPlayer === erroredPlayer) {
+                            commitIncomingAsCurrentInternal()
+                        }
+                        propagatePlayerError(error, forceUnrecoverable = true)
+                        return
                     }
                     if (isRetryableSourceError && currentVideoId != null && !com.maxrave.common.isLocalDeviceAudioId(currentVideoId)) {
                         // Reset retry count if this is a different track

@@ -24,6 +24,27 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+
+internal object CorruptDownloadCacheBypass {
+    private val bypassedIds = ConcurrentHashMap.newKeySet<String>()
+
+    fun bypass(mediaId: String) {
+        val baseId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        if (baseId.isBlank()) return
+        bypassedIds.add(baseId)
+        bypassedIds.add("${MERGING_DATA_TYPE.VIDEO}$baseId")
+    }
+
+    fun clear(mediaId: String) {
+        val baseId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        if (baseId.isBlank()) return
+        bypassedIds.remove(baseId)
+        bypassedIds.remove("${MERGING_DATA_TYPE.VIDEO}$baseId")
+    }
+
+    fun isBypassed(key: String?): Boolean = key != null && key in bypassedIds
+}
 
 @UnstableApi
 internal class MergingMediaSourceFactory(
@@ -34,6 +55,7 @@ internal class MergingMediaSourceFactory(
     private val dataStoreManager: DataStoreManager,
     private val context: Context,
     private val downloadCache: Cache,
+    private val playerCache: Cache,
     coroutineScope: CoroutineScope,
 ) : MediaSource.Factory {
     @Volatile
@@ -117,15 +139,53 @@ internal class MergingMediaSourceFactory(
         description: String?,
     ): Boolean {
         if (isLocalDeviceAudioId(mediaId)) return true
+        if (CorruptDownloadCacheBypass.isBypassed(mediaId)) return false
         if (!downloadCache.isFullyCached(mediaId, 0L)) return false
         val needsVideo = description == MERGING_DATA_TYPE.VIDEO && watchVideoEnabled
         return !needsVideo || downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$mediaId", 0L)
     }
 
+    fun isTrackFullyInPlayerCache(mediaId: String): Boolean {
+        if (isLocalDeviceAudioId(mediaId)) return false
+        return runCatching { playerCache.isFullyCached(mediaId, 0L) }.getOrDefault(false)
+    }
+
+    /**
+     * Evicts all spans of [mediaId] (audio + video) from `PLAYER_CACHE`.
+     * Callers MUST stop and clear the active player first and invoke this on `Dispatchers.IO`
+     * so `SimpleCache` holds no locked spans.
+     */
+    fun evictPlayerCacheResource(mediaId: String) {
+        val baseId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        if (baseId.isBlank()) return
+        runCatching { playerCache.removeResource(baseId) }
+        runCatching { playerCache.removeResource("${MERGING_DATA_TYPE.VIDEO}$baseId") }
+    }
+
+    /**
+     * When a track served from `DOWNLOAD_CACHE` fails container parsing, bypass `DOWNLOAD_CACHE`
+     * for the current session so playback can cleanly stream from network without deleting the
+     * user's download entry prematurely.
+     */
+    fun bypassDownloadCacheIfCorrupt(mediaId: String): Boolean {
+        val baseId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        if (baseId.isBlank()) return false
+        val inDownloadCache =
+            runCatching {
+                downloadCache.isFullyCached(baseId, 0L) ||
+                    downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$baseId", 0L)
+            }.getOrDefault(false)
+        if (inDownloadCache) {
+            CorruptDownloadCacheBypass.bypass(baseId)
+        }
+        return inDownloadCache
+    }
+
     // A track downloaded while video playback was off holds its audio only. Offline, its video
     // half can be neither read nor fetched, and one failing half fails the whole merged source.
     private fun isVideoUnreachable(mediaId: String): Boolean =
-        downloadCache.isFullyCached(mediaId, 0L) &&
+        !CorruptDownloadCacheBypass.isBypassed(mediaId) &&
+            downloadCache.isFullyCached(mediaId, 0L) &&
             !downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$mediaId", 0L) &&
             !isOnline()
 

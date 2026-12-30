@@ -107,7 +107,7 @@ internal class ExtractorTierPolicy(
                     while (trackRejectedTiers.size > maxTrackedIds) {
                         trackRejectedTiers.remove(trackRejectedTiers.keys.firstOrNull() ?: break)
                     }
-                    if (uv == null && served == "brave") {
+                    if (rejectedForTrack == "brave") {
                         trackPostHeadBraveRejected.remove(videoId)
                         trackPostHeadBraveRejected[videoId] = now + trackRejectedTtlMs
                         while (trackPostHeadBraveRejected.size > maxTrackedIds) {
@@ -163,7 +163,7 @@ internal class ExtractorTierPolicy(
         }
     }
 
-    private fun wasPostHeadBraveRejectedLocked(
+    private fun wasBraveRejectedLocked(
         videoId: String,
         now: Long,
     ): Boolean {
@@ -181,7 +181,8 @@ internal class ExtractorTierPolicy(
      *
      * - Logged-out sessions (`allowTrackTierSkip == false`) never skip anonymous tiers.
      * - When `VISIONOS` is in cooldown (`fastFailOnHead403 == true`) or `brave` already failed
-     *   with HTTP 403 after passing `HEAD`, escalate after just **1** anonymous rejection.
+     *   with HTTP 403 (whether `HEAD-verified` or `HEAD-skipped`), escalate after just **1**
+     *   anonymous rejection.
      * - Otherwise escalate after **2** anonymous rejections so `Max retries (2)` is never exhausted
      *   before reaching `IOS_PRODUCER`.
      */
@@ -199,7 +200,7 @@ internal class ExtractorTierPolicy(
                 trackRejectedTiers.remove(videoId)
                 return false
             }
-            val threshold = if (fastFailOnHead403 || wasPostHeadBraveRejectedLocked(videoId, now)) 1 else 2
+            val threshold = if (fastFailOnHead403 || wasBraveRejectedLocked(videoId, now)) 1 else 2
             tiers.size >= threshold
         }
     }

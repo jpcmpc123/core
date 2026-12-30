@@ -43,6 +43,7 @@ data class LyricsLookupRequest(
     val revalidateStaleCache: Boolean = false,
     val preferYtmOfficialFirst: Boolean = false,
     val networkFetchDelayMs: Long = 0L,
+    val allowNetwork: Boolean = true,
 )
 
 data class LyricsResolution(

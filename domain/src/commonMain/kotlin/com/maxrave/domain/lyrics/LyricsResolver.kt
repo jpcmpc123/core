@@ -115,7 +115,7 @@ class LyricsResolver(
                 )
                 return@channelFlow
             }
-            if (!isOnline()) {
+            if (!isOnline() || !request.allowNetwork) {
                 if (currentBestLyrics == null) {
                     send(LyricsResolutionEvent.Exhausted(request.videoId, definitiveNotFound = false))
                 }

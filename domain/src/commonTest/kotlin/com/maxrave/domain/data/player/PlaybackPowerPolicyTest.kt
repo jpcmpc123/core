@@ -38,7 +38,7 @@ class PlaybackPowerPolicyTest {
     }
 
     @Test
-    fun resolveWakeMode_distinguishesLocalAndRemoteStreaming() {
+    fun resolveWakeMode_distinguishesLocalCachedMeteredAndWifiStreaming() {
         assertEquals(
             PlayerWakeMode.LOCAL,
             PlaybackPowerPolicy.resolveWakeMode(
@@ -49,12 +49,36 @@ class PlaybackPowerPolicyTest {
             ),
         )
         assertEquals(
+            PlayerWakeMode.LOCAL,
+            PlaybackPowerPolicy.resolveWakeMode(
+                isPrecache = false,
+                isPlaceholder = false,
+                isPlayingOrBuffering = true,
+                isLocalOrDownloaded = false,
+                isFullyInPlayerCache = true,
+                isMeteredNetwork = false,
+            ),
+        )
+        assertEquals(
+            PlayerWakeMode.LOCAL,
+            PlaybackPowerPolicy.resolveWakeMode(
+                isPrecache = false,
+                isPlaceholder = false,
+                isPlayingOrBuffering = true,
+                isLocalOrDownloaded = false,
+                isFullyInPlayerCache = false,
+                isMeteredNetwork = true,
+            ),
+        )
+        assertEquals(
             PlayerWakeMode.NETWORK,
             PlaybackPowerPolicy.resolveWakeMode(
                 isPrecache = false,
                 isPlaceholder = false,
                 isPlayingOrBuffering = true,
                 isLocalOrDownloaded = false,
+                isFullyInPlayerCache = false,
+                isMeteredNetwork = false,
             ),
         )
     }

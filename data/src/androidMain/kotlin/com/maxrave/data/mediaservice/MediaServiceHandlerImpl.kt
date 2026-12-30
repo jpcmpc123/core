@@ -304,6 +304,7 @@ internal class MediaServiceHandlerImpl(
                         "Invalidating stored format URLs (reason=${if (switchedNetwork) "network_switched:$previousNetwork->$network" else "network_restored:wasLost=$wasLost"})",
                     )
                     streamRepository.invalidateAllFormats()
+                    player.onNetworkChanged()
                     if (isValidated) {
                         pendingNetworkRestoredEmit = false
                         _networkRestoredEvents.tryEmit(Unit)
@@ -3788,7 +3789,9 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun onPlayerError(error: PlayerError) {
-        if (!error.recoverable) {
+        if (error.isCorruption) {
+            Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
+        } else if (!error.recoverable) {
             Logger.w("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
             val videoId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
             if (!videoId.isNullOrBlank() && !isLocalDeviceAudioId(videoId) && !LiveStreamRegistry.isLive(videoId)) {
@@ -3796,6 +3799,8 @@ internal class MediaServiceHandlerImpl(
                     runCatching { songRepository.updateUnavailable(videoId, true) }
                 }
             }
+        } else if (error.isOffline) {
+            Logger.w("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
         } else {
             Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
         }

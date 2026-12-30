@@ -339,7 +339,7 @@ private val transportRecoveryMutex = Mutex()
 @UnstableApi
 private fun provideResolvingDataSourceFactory(
     context: Context,
-    cacheDataSourceFactory: CacheDataSource.Factory,
+    cacheDataSourceFactory: DataSource.Factory,
     downloadCache: SimpleCache,
     playerCache: SimpleCache,
     dataStoreManager: DataStoreManager,
@@ -361,7 +361,9 @@ private fun provideResolvingDataSourceFactory(
                 streamRepository.prepareAudioStreamForTrack(mediaId)
             }
         }
-        if (downloadCache.isFullyCached(mediaId, dataSpec.position)) {
+        if (!com.maxrave.media3.service.mediasourcefactory.CorruptDownloadCacheBypass.isBypassed(mediaId) &&
+            downloadCache.isFullyCached(mediaId, dataSpec.position)
+        ) {
             Logger.d("Stream", "Downloaded $mediaId")
             return@Factory dataSpec.subrange(dataSpec.uriPositionOffset, chunkLength)
         }
@@ -764,6 +766,7 @@ private fun provideMergingMediaSource(
         dataStoreManager,
         context,
         downloadCache,
+        playerCache,
         coroutineScope,
     )
 
@@ -806,17 +809,59 @@ private fun provideCacheDataSource(
     playerCache: SimpleCache,
     context: Context,
     proxy: Proxy? = null,
-): CacheDataSource.Factory =
-    CacheDataSource
-        .Factory()
-        .setCache(downloadCache)
-        .setUpstreamDataSourceFactory(
-            CacheDataSource
-                .Factory()
-                .setCache(playerCache)
-                .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context, proxy)),
-        ).setCacheWriteDataSinkFactory(null)
-        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+): DataSource.Factory {
+    val playerCacheFactory =
+        CacheDataSource
+            .Factory()
+            .setCache(playerCache)
+            .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context, proxy))
+    val downloadAndPlayerFactory =
+        CacheDataSource
+            .Factory()
+            .setCache(downloadCache)
+            .setUpstreamDataSourceFactory(playerCacheFactory)
+            .setCacheWriteDataSinkFactory(null)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    return DataSource.Factory {
+        val downloadSource = downloadAndPlayerFactory.createDataSource()
+        val playerOnlySource = playerCacheFactory.createDataSource()
+        object : DataSource {
+            private var activeSource: DataSource? = null
+
+            override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+                downloadSource.addTransferListener(transferListener)
+                playerOnlySource.addTransferListener(transferListener)
+            }
+
+            override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                val target =
+                    if (com.maxrave.media3.service.mediasourcefactory.CorruptDownloadCacheBypass.isBypassed(dataSpec.key)) {
+                        playerOnlySource
+                    } else {
+                        downloadSource
+                    }
+                activeSource = target
+                return target.open(dataSpec)
+            }
+
+            override fun read(
+                buffer: ByteArray,
+                offset: Int,
+                length: Int,
+            ): Int = activeSource?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+
+            override fun getUri(): android.net.Uri? = activeSource?.uri
+
+            override fun getResponseHeaders(): Map<String, List<String>> =
+                activeSource?.responseHeaders ?: emptyMap()
+
+            override fun close() {
+                activeSource?.close()
+                activeSource = null
+            }
+        }
+    }
+}
 
 @Volatile
 private var sharedMediaOkHttpInitialized = false
