@@ -2394,7 +2394,7 @@ internal class CrossfadeExoPlayerAdapter(
             val activePlayer = currentPlayer ?: return@launch
             val isActive =
                 internalPlayWhenReady &&
-                    (internalState == InternalState.PLAYING || internalState == InternalState.LOADING)
+                    (internalState == InternalState.PLAYING || internalState == InternalState.PREPARING)
             applyWakeModeForPlayer(
                 player = activePlayer,
                 mediaItem = playlist.getOrNull(localCurrentMediaItemIndex),
@@ -3149,7 +3149,7 @@ internal class CrossfadeExoPlayerAdapter(
                                         cancelCrossfadeAsAbortedInternal()
                                     }
                                     precachedPlayers.remove(currentVideoId)?.let { cleanupPrecachedEntryInternal(it) }
-                                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                         val bypassedDownload = mediaSourceFactory.bypassDownloadCacheIfCorrupt(currentVideoId)
                                         if (bypassedDownload) {
                                             Logger.w(TAG, "Bypassing corrupt DOWNLOAD_CACHE entry for $currentVideoId")
