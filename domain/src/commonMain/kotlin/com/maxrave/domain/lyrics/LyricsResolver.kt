@@ -53,71 +53,112 @@ class LyricsResolver(
             var onlineAcceptedAny = false
             val finishedSources = HashSet<LyricsSource>(8)
 
-            val titleInstrumental = LyricsInstrumentalDetector.isExplicitlyInstrumentalTitle(request.title)
+            val trackVariant = LyricsMetadataMatcher.classifyTrackVariant(request.title)
+            val titleInstrumental =
+                trackVariant == TrackVariantClass.NO_LYRICS_BY_NATURE ||
+                    LyricsInstrumentalDetector.isExplicitlyInstrumentalTitle(request.title)
+            val isDerivedVariant = trackVariant == TrackVariantClass.DERIVED_ALTERED
             if (request.preferCache) {
-                val cached = readCache(request.videoId)
-                val cachedLevel = LyricsQuality.level(cached)
-                if (cached != null && cachedLevel > LyricsQuality.LEVEL_INVALID) {
-                    val signature = LyricsQuality.contentSignature(cached)
+                val rawCached = readCache(request.videoId)
+                val cachedLevelRaw = LyricsQuality.level(rawCached)
+                if (rawCached != null && cachedLevelRaw > LyricsQuality.LEVEL_INVALID) {
+                    val signature = LyricsQuality.contentSignature(rawCached)
                     val isUserProtected = signature in request.userProtectedSignatures
-                    if (!isUserProtected && titleInstrumental) {
-                        send(
-                            LyricsResolutionEvent.Exhausted(
-                                videoId = request.videoId,
-                                definitiveNotFound = true,
-                                confirmedInstrumental = true,
-                            ),
-                        )
-                        return@channelFlow
-                    }
-                    val cachedContradicts =
-                        !isUserProtected &&
-                            (
-                                LyricsIdentityGuard.contradictsTrack(cached, request.title, request.artist) ||
-                                    LyricsContentQualityGuard.hasInvalidOrMismatchedSyncedTiming(cached, request.durationSeconds)
+                    val cached =
+                        if (isUserProtected) {
+                            rawCached
+                        } else {
+                            LyricsHeaderSanitizer.sanitize(
+                                lyrics = rawCached,
+                                songTitle = request.title,
+                                artistName = request.artist,
                             )
-                    if (cachedContradicts) {
+                        }
+                    val cachedLevel = LyricsQuality.level(cached)
+                    if (!isUserProtected && titleInstrumental) {
                         cacheInvalidated = true
-                    } else {
-                        val cachedOverflow = LyricsQuality.hasSyncedTimestampOverflow(cached, request.durationSeconds)
-                        cachedSignature = signature
-                        currentBestLyrics = cached
-                        currentBestLevel = cachedLevel
-                        currentBestOverflow = cachedOverflow
-                        currentBestSource = LyricsSource.OFFLINE
-                        currentFromCache = true
-                        send(
-                            LyricsResolutionEvent.Found(
-                                LyricsResolution(
+                        if (!isOnline() || !request.allowNetwork) {
+                            send(
+                                LyricsResolutionEvent.Exhausted(
                                     videoId = request.videoId,
-                                    lyrics = cached,
-                                    source = LyricsSource.OFFLINE,
-                                    fromCache = true,
-                                    isUserProtected = isUserProtected,
+                                    definitiveNotFound = false,
+                                    confirmedInstrumental = true,
+                                    cacheInvalidated = true,
                                 ),
-                            ),
-                        )
-                        if (isUserProtected ||
-                            (!cachedOverflow && !request.revalidateStaleCache && (cachedLevel >= LyricsQuality.LEVEL_RICH_SYNCED || !request.allowUpgradeScan))
-                        ) {
+                            )
                             return@channelFlow
+                        }
+                    } else if (cachedLevel > LyricsQuality.LEVEL_INVALID) {
+                        val cachedContradicts =
+                            !isUserProtected &&
+                                (
+                                    LyricsIdentityGuard.contradictsTrack(cached, request.title, request.artist) ||
+                                        LyricsContentQualityGuard.hasInvalidOrMismatchedSyncedTiming(cached, request.durationSeconds)
+                                )
+                        val holdVariantCacheForRevalidation =
+                            !isUserProtected && isDerivedVariant && request.revalidateStaleCache
+                        if (cachedContradicts || holdVariantCacheForRevalidation) {
+                            cacheInvalidated = true
+                        } else {
+                            val cachedOverflow = LyricsQuality.hasSyncedTimestampOverflow(cached, request.durationSeconds)
+                            cachedSignature = signature
+                            currentBestLyrics = cached
+                            currentBestLevel = cachedLevel
+                            currentBestOverflow = cachedOverflow
+                            currentBestSource = LyricsSource.OFFLINE
+                            currentFromCache = true
+                            send(
+                                LyricsResolutionEvent.Found(
+                                    LyricsResolution(
+                                        videoId = request.videoId,
+                                        lyrics = cached,
+                                        source = LyricsSource.OFFLINE,
+                                        fromCache = true,
+                                        isUserProtected = isUserProtected,
+                                    ),
+                                ),
+                            )
+                            if (isUserProtected ||
+                                (!cachedOverflow && !request.revalidateStaleCache && (cachedLevel >= LyricsQuality.LEVEL_RICH_SYNCED || !request.allowUpgradeScan))
+                            ) {
+                                return@channelFlow
+                            }
                         }
                     }
                 }
             }
             if (titleInstrumental) {
+                // Only allow exact videoId-backed lookup when online; never perform text search.
+                if (!isOnline() || !request.allowNetwork) {
+                    send(
+                        LyricsResolutionEvent.Exhausted(
+                            videoId = request.videoId,
+                            definitiveNotFound = false,
+                            confirmedInstrumental = true,
+                            cacheInvalidated = cacheInvalidated,
+                        ),
+                    )
+                    return@channelFlow
+                }
                 send(
                     LyricsResolutionEvent.Exhausted(
                         videoId = request.videoId,
                         definitiveNotFound = true,
                         confirmedInstrumental = true,
+                        cacheInvalidated = cacheInvalidated,
                     ),
                 )
                 return@channelFlow
             }
             if (!isOnline() || !request.allowNetwork) {
                 if (currentBestLyrics == null) {
-                    send(LyricsResolutionEvent.Exhausted(request.videoId, definitiveNotFound = false))
+                    send(
+                        LyricsResolutionEvent.Exhausted(
+                            videoId = request.videoId,
+                            definitiveNotFound = false,
+                            cacheInvalidated = cacheInvalidated,
+                        ),
+                    )
                 }
                 return@channelFlow
             }
@@ -128,7 +169,7 @@ class LyricsResolver(
             val sources = orderedSources(request.preferredSource, request.allowSpotify, request.preferYtmOfficialFirst)
             if (sources.isEmpty()) {
                 if (currentBestLyrics == null) {
-                    send(LyricsResolutionEvent.Exhausted(request.videoId, definitiveNotFound = true))
+                    send(LyricsResolutionEvent.Exhausted(request.videoId, definitiveNotFound = true, cacheInvalidated = cacheInvalidated))
                 }
                 return@channelFlow
             }
@@ -138,7 +179,12 @@ class LyricsResolver(
             fun hasPendingVerificationSource(): Boolean = verificationSources.any { it !in finishedSources }
 
             fun canAcceptBlindCandidate(candidate: Lyrics): Boolean {
-                val verified = verifiedBestLyrics ?: return true
+                val verified = verifiedBestLyrics
+                if (verified == null) {
+                    // Never blindly accept unverified/blind providers (e.g. BetterLyrics) on derived
+                    // variants (Remix, Slowed, Nightcore, Mashup) when no verified source confirmed it.
+                    return !isDerivedVariant
+                }
                 return LyricsIdentityGuard.checkTextualConsensus(verified, candidate) != TextualConsensus.CONFLICT
             }
 

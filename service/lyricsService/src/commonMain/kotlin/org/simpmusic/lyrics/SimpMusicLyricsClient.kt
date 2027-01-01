@@ -539,6 +539,12 @@ class SimpMusicLyricsClient(
         q_artist: String,
         durationSeconds: Int?,
     ) = suspendRunCatching {
+        val variant = LyricsMetadataMatcher.classifyTrackVariant(q_track)
+        if (variant == com.maxrave.domain.lyrics.TrackVariantClass.NO_LYRICS_BY_NATURE ||
+            variant == com.maxrave.domain.lyrics.TrackVariantClass.DERIVED_ALTERED
+        ) {
+            return@suspendRunCatching null
+        }
         val validDuration = durationSeconds?.takeIf { it > 0 }
         val candidates = LyricsQueryNormalizer.buildQueryCandidates(q_track, q_artist)
         for ((track, artist) in candidates) {
@@ -577,7 +583,8 @@ class SimpMusicLyricsClient(
                             LyricsMetadataMatcher.durationsMatch(
                                 expectedSeconds = validDuration,
                                 candidateSeconds = ttmlMeta.durationSeconds,
-                                toleranceSeconds = 6,
+                                toleranceSeconds = LyricsMetadataMatcher.DEFAULT_SYNCED_DURATION_TOLERANCE_SECONDS,
+                                rejectUnknownCandidateDuration = variant == com.maxrave.domain.lyrics.TrackVariantClass.PERFORMANCE,
                             )
                         if (!tagsContradict && editionOk && durationOk) {
                             return@suspendRunCatching ttml
@@ -622,6 +629,10 @@ class SimpMusicLyricsClient(
                     404, 204 -> Unit
                     else -> throw SimpMusicLyricsApiException(byVideo.status.value, "Unison failed: ${byVideo.status.value}")
                 }
+            }
+
+            if (LyricsMetadataMatcher.classifyTrackVariant(q_track) == com.maxrave.domain.lyrics.TrackVariantClass.NO_LYRICS_BY_NATURE) {
+                return@suspendRunCatching UnisonSearchResult.NotFound
             }
 
             val candidates = LyricsQueryNormalizer.buildQueryCandidates(q_track, q_artist)

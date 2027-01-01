@@ -10,12 +10,12 @@ private val BRACKETED_TOKEN_REGEX = Regex("""[\(\[]\s*([^\)\]]+?)\s*[\)\]]""")
 
 private val EXPLICIT_INSTRUMENTAL_TITLE_TAG_REGEX =
     Regex(
-        """[\(\[]\s*(?:instrumental|off\s*vocal|karaoke(?:\s+version)?|no\s*vocals?|vocaless|beat\s*only|accompaniment|playback|pure\s*music|music\s*only|bgm|backing\s*track|(?:piano|guitar|violin|cello|acoustic)\s+solo|(?:original|instrumental)\s+score)\s*[\)\]]""",
+        """[\(\[]\s*(?:instrumental|off\s*vocal|karaoke(?:\s+version)?|no\s*vocals?|vocaless|beat(?:\s+only)?|accompaniment|playback|pure\s*music|music\s*only|bgm|backing\s*track|(?:piano|guitar|violin|cello|acoustic)\s+solo|(?:original|instrumental)\s+score)\s*[\)\]]""",
         RegexOption.IGNORE_CASE,
     )
 private val TRAILING_INSTRUMENTAL_DASH_REGEX =
     Regex(
-        """\s*[-–—]\s*(?:instrumental|off\s*vocal|karaoke(?:\s+version)?|no\s*vocals?|beat\s*only|pure\s*music|bgm|(?:piano|guitar|violin|cello)\s+solo)\s*$""",
+        """\s*[-–—]\s*(?:instrumental|off\s*vocal|karaoke(?:\s+version)?|no\s*vocals?|beat(?:\s+only)?|backing\s*track|pure\s*music|bgm|(?:piano|guitar|violin|cello)\s+solo)\s*$""",
         RegexOption.IGNORE_CASE,
     )
 private val TYPE_BEAT_REGEX = Regex("""\btype\s+beat\b""", RegexOption.IGNORE_CASE)
@@ -470,9 +470,14 @@ object LyricsContentQualityGuard {
 
         val validDuration = durationSeconds?.takeIf { it > 0 } ?: return false
         val durationMs = validDuration * 1_000L
-        if (maxSungMs > durationMs + 8_000L) return true
-        if (validDuration >= 90 && sungLineCount >= 5 && maxSungMs < (durationMs * 0.35).toLong()) {
-            return true
+        if (maxSungMs > durationMs + 7_000L) return true
+        if (validDuration >= 90 && sungLineCount >= 5) {
+            if (maxSungMs < (durationMs * 0.45).toLong()) {
+                return true
+            }
+            if (sungLineCount < 25 && maxSungMs < (durationMs * 0.58).toLong()) {
+                return true
+            }
         }
         return false
     }

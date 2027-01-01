@@ -190,6 +190,24 @@ class LyricsContentQualityGuardTest {
         assertTrue(LyricsContentQualityGuard.isSyncedEndingPossiblyTruncated(cutCandidate, durationSeconds = 180))
     }
 
+    @Test
+    fun rejectsMidSongTruncatedSyncedLyrics() {
+        val truncatedAt85s =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    List(10) { idx ->
+                        line((5_000 + idx * 8_000).toString(), "Sung verse line $idx")
+                    } + listOf(line("85000", "Last line cut off mid song")),
+            )
+        assertTrue(
+            LyricsContentQualityGuard.hasInvalidOrMismatchedSyncedTiming(
+                lyrics = truncatedAt85s,
+                durationSeconds = 210,
+            ),
+        )
+    }
+
     private fun line(
         startMs: String,
         words: String,

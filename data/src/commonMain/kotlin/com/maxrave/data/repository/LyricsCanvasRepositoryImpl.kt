@@ -960,14 +960,23 @@ internal class LyricsCanvasRepositoryImpl(
     // SimpMusic Lyrics
     private val simpMusicLyricsTag = "SimpMusicLyricsRepository"
 
-    /** A 404 only means nobody has added lyrics for this song yet; anything else is a real failure. */
+    /** A 404 only means nobody has added lyrics for this song yet; 429/cooldown is expected throttling. */
     private fun logSimpMusicLyricsFailure(
         what: String,
         error: Throwable,
     ) {
         val message = "$what: ${error.message}"
+        val apiCode = (error as? SimpMusicLyricsApiException)?.code
         when {
-            (error as? SimpMusicLyricsApiException)?.code == 404 -> Logger.d(simpMusicLyricsTag, message)
+            apiCode == 404 -> Logger.d(simpMusicLyricsTag, message)
+            apiCode == 429 -> {
+                val isLocalCooldownRejection = error.message?.contains("remaining", ignoreCase = true) == true
+                if (isLocalCooldownRejection) {
+                    Logger.d(simpMusicLyricsTag, message)
+                } else {
+                    Logger.w(simpMusicLyricsTag, message)
+                }
+            }
             !com.maxrave.common.NetworkCoordinator.isOnline || com.maxrave.common.NetworkCoordinator.isOfflineNetworkError(error) -> Logger.d(simpMusicLyricsTag, message)
             com.maxrave.common.NetworkCoordinator.isTransientNetworkError(error) -> Logger.w(simpMusicLyricsTag, message)
             else -> Logger.e(simpMusicLyricsTag, message)
@@ -1471,18 +1480,25 @@ internal class LyricsCanvasRepositoryImpl(
             }
 
             LyricsSource.LETRAS -> {
-                simpMusicLyrics.searchLetrasLyrics(request.title, request.artist).fold(
-                    onSuccess = { lyrics ->
-                        if (lyrics != null && LyricsQuality.level(lyrics) > LyricsQuality.LEVEL_INVALID) {
-                            ProviderFetchOutcome.Success(lyrics)
-                        } else {
-                            ProviderFetchOutcome.DefinitiveNotFound
-                        }
-                    },
-                    onFailure = { error ->
-                        ProviderFetchOutcome.TransientFailure(error.message)
-                    },
-                )
+                val variant = LyricsMetadataMatcher.classifyTrackVariant(request.title)
+                if (variant == com.maxrave.domain.lyrics.TrackVariantClass.NO_LYRICS_BY_NATURE ||
+                    variant == com.maxrave.domain.lyrics.TrackVariantClass.DERIVED_ALTERED
+                ) {
+                    ProviderFetchOutcome.DefinitiveNotFound
+                } else {
+                    simpMusicLyrics.searchLetrasLyrics(request.title, request.artist).fold(
+                        onSuccess = { lyrics ->
+                            if (lyrics != null && LyricsQuality.level(lyrics) > LyricsQuality.LEVEL_INVALID) {
+                                ProviderFetchOutcome.Success(lyrics)
+                            } else {
+                                ProviderFetchOutcome.DefinitiveNotFound
+                            }
+                        },
+                        onFailure = { error ->
+                            ProviderFetchOutcome.TransientFailure(error.message)
+                        },
+                    )
+                }
             }
 
             LyricsSource.SPOTIFY -> {

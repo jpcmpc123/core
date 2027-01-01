@@ -164,22 +164,27 @@ internal class MergingMediaSourceFactory(
 
     /**
      * When a track served from `DOWNLOAD_CACHE` fails container parsing, bypass `DOWNLOAD_CACHE`
-     * for the current session so playback can cleanly stream from network without deleting the
-     * user's download entry prematurely.
+     * immediately in memory and permanently evict only that track's corrupt spans from
+     * `downloadCache` on `Dispatchers.IO` without affecting any other downloaded track.
      */
-    fun bypassDownloadCacheIfCorrupt(mediaId: String): Boolean {
+    fun purgeCorruptDownloadCacheResource(mediaId: String): Boolean {
         val baseId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
         if (baseId.isBlank()) return false
-        val inDownloadCache =
+        val videoKey = "${MERGING_DATA_TYPE.VIDEO}$baseId"
+        val hasDownloadSpans =
             runCatching {
-                downloadCache.isFullyCached(baseId, 0L) ||
-                    downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$baseId", 0L)
+                downloadCache.getCachedSpans(baseId).isNotEmpty() ||
+                    downloadCache.getCachedSpans(videoKey).isNotEmpty()
             }.getOrDefault(false)
-        if (inDownloadCache) {
+        if (hasDownloadSpans) {
             CorruptDownloadCacheBypass.bypass(baseId)
+            runCatching { downloadCache.removeResource(baseId) }
+            runCatching { downloadCache.removeResource(videoKey) }
         }
-        return inDownloadCache
+        return hasDownloadSpans
     }
+
+    fun bypassDownloadCacheIfCorrupt(mediaId: String): Boolean = purgeCorruptDownloadCacheResource(mediaId)
 
     // A track downloaded while video playback was off holds its audio only. Offline, its video
     // half can be neither read nor fetched, and one failing half fails the whole merged source.

@@ -5,6 +5,8 @@ import com.maxrave.domain.data.model.metadata.Lyrics
 
 private const val HEADER_TITLE_ARTIST_MAX_TIME_MS = 15_000L
 private const val HEADER_PAIR_MAX_TIME_MS = 5_000L
+private const val STANDALONE_TITLE_LINE0_MAX_TIME_MS = 3_000L
+private val TITLE_LYRICS_SUFFIX_REGEX = Regex("""\s+(?:lyrics?|letra)\s*$""", RegexOption.IGNORE_CASE)
 private const val HEAD_SCAN_LIMIT = 4
 private const val CREDIT_HEAD_SCAN_LIMIT = 5
 private const val CREDIT_TAIL_SCAN_LIMIT = 2
@@ -193,18 +195,40 @@ object LyricsHeaderSanitizer {
                 .groupingBy { it }
                 .eachCount()
 
-        // 1. Consecutive [Title, Artist] or [Artist, Title] pair at the very start (<= 5s).
-        if (titleVariants.isNotEmpty() && primaryArtists.isNotEmpty() && originalLines.size >= 3) {
+        // 1. Consecutive [Title, Artist] or [Artist, Title] pair at the very start (<= 5s),
+        // or standalone line 0 matching the song title / "<Title> Lyrics" at <= 3000ms (with
+        // optional line 1 artist) when it does not repeat immediately as a real sung hook/chorus.
+        if (titleVariants.isNotEmpty() && originalLines.size >= 2) {
             val t0 = originalLines[0].startTimeMs.toLongOrNull() ?: 0L
             val t1 = originalLines[1].startTimeMs.toLongOrNull() ?: 0L
-            if (isUnsynced || (t0 <= HEADER_PAIR_MAX_TIME_MS && t1 <= HEADER_PAIR_MAX_TIME_MS)) {
-                val p0IsTitle = matchesTitleVariants(plainTexts[0], titleVariants)
-                val p1IsArtist = matchesAnyArtistText(plainTexts[1], primaryArtists)
-                val p0IsArtist = matchesAnyArtistText(plainTexts[0], primaryArtists)
-                val p1IsTitle = matchesTitleVariants(plainTexts[1], titleVariants)
-                if ((p0IsTitle && p1IsArtist) || (p0IsArtist && p1IsTitle)) {
+            val p0IsTitle = matchesTitleOrTitleLyrics(plainTexts[0], titleVariants)
+            val p1IsArtist = primaryArtists.isNotEmpty() && matchesAnyArtistText(plainTexts[1], primaryArtists)
+            val p0IsArtist = primaryArtists.isNotEmpty() && matchesAnyArtistText(plainTexts[0], primaryArtists)
+            val p1IsTitle = matchesTitleOrTitleLyrics(plainTexts[1], titleVariants)
+
+            if (originalLines.size >= 3 &&
+                (isUnsynced || (t0 <= HEADER_PAIR_MAX_TIME_MS && t1 <= HEADER_PAIR_MAX_TIME_MS)) &&
+                ((p0IsTitle && p1IsArtist) || (p0IsArtist && p1IsTitle))
+            ) {
+                dropIndices.add(0)
+                dropIndices.add(1)
+            } else if (p0IsTitle && (isUnsynced || t0 <= STANDALONE_TITLE_LINE0_MAX_TIME_MS)) {
+                val p0Norm = normalizeComparable(plainTexts[0])
+                val hasExplicitLyricsSuffix = TITLE_LYRICS_SUFFIX_REGEX.containsMatchIn(plainTexts[0].trim())
+                val looksLikeSyncedIntroHeader =
+                    isUnsynced ||
+                        hasExplicitLyricsSuffix ||
+                        (originalLines.size >= 3 && (t0 == 0L || (t1 - t0) >= 4_000L))
+                val repeatsImmediately =
+                    (1 until minOf(originalLines.size, 4)).any { idx ->
+                        val nextNorm = normalizeComparable(plainTexts[idx])
+                        nextNorm.isNotEmpty() && nextNorm == p0Norm
+                    }
+                if (looksLikeSyncedIntroHeader && !repeatsImmediately) {
                     dropIndices.add(0)
-                    dropIndices.add(1)
+                    if (originalLines.size >= 3 && p1IsArtist && (isUnsynced || t1 <= HEADER_PAIR_MAX_TIME_MS)) {
+                        dropIndices.add(1)
+                    }
                 }
             }
         }
@@ -622,6 +646,17 @@ object LyricsHeaderSanitizer {
         if (expectedVariants.isEmpty() || candidateText.isBlank()) return false
         val candidateVariants = extractTitleVariants(candidateText)
         return candidateVariants.any { it in expectedVariants }
+    }
+
+    private fun matchesTitleOrTitleLyrics(
+        candidateText: String,
+        expectedVariants: Set<String>,
+    ): Boolean {
+        if (matchesTitleVariants(candidateText, expectedVariants)) return true
+        val strippedSuffix = TITLE_LYRICS_SUFFIX_REGEX.replace(candidateText.trim(), "").trim()
+        return strippedSuffix.isNotEmpty() &&
+            strippedSuffix != candidateText.trim() &&
+            matchesTitleVariants(strippedSuffix, expectedVariants)
     }
 
     private fun splitArtists(artistName: String): Set<String> {

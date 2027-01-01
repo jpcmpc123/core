@@ -403,6 +403,42 @@ class LyricsHeaderSanitizerTest {
         )
     }
 
+    @Test
+    fun stripsStandaloneTitleOnLine0AtOpeningTimestampWithoutRemovingRepeatedChorus() {
+        val ldnLyrics =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        line("0", "LDN"),
+                        line("5000", "Riding through the city on my bike all day"),
+                        line("9000", "Cause the filth took away my license"),
+                    ),
+            )
+        val cleaned = LyricsHeaderSanitizer.sanitize(ldnLyrics, songTitle = "LDN", artistName = "Lily Allen")
+        assertEquals(
+            listOf(
+                "Riding through the city on my bike all day",
+                "Cause the filth took away my license",
+            ),
+            cleaned.lines?.map { it.words },
+        )
+
+        // When the title repeats immediately as a real opening chant/hook, preserve it.
+        val repeatedChant =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        line("1000", "LDN"),
+                        line("3000", "LDN"),
+                        line("6000", "Riding through the city on my bike all day"),
+                    ),
+            )
+        val preserved = LyricsHeaderSanitizer.sanitize(repeatedChant, songTitle = "LDN", artistName = "Lily Allen")
+        assertEquals(3, preserved.lines?.size)
+    }
+
     private fun line(
         startMs: String,
         words: String,

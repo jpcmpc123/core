@@ -128,6 +128,7 @@ internal class CrossfadeExoPlayerAdapter(
     private val waveformReader: WaveformReader,
     private val trackCachePreloader: TrackCachePreloader,
     private val streamResolveCoordinator: StreamResolveCoordinator? = null,
+    private val onCorruptDownloadPurged: ((String) -> Unit)? = null,
 ) : MediaPlayerInterface {
     // ========== Internal State Enum (same as GstreamerPlayerAdapter) ==========
 
@@ -2573,8 +2574,11 @@ internal class CrossfadeExoPlayerAdapter(
                 (
                     error.isOfflineStreamFailure() ||
                         (
-                            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED &&
-                                !NetworkCoordinator.isOnline
+                            !NetworkCoordinator.isOnline &&
+                                (
+                                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                                        error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT
+                                )
                         )
                 )
         val genericError =
@@ -3149,14 +3153,19 @@ internal class CrossfadeExoPlayerAdapter(
                                         cancelCrossfadeAsAbortedInternal()
                                     }
                                     precachedPlayers.remove(currentVideoId)?.let { cleanupPrecachedEntryInternal(it) }
-                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                        val bypassedDownload = mediaSourceFactory.bypassDownloadCacheIfCorrupt(currentVideoId)
-                                        if (bypassedDownload) {
-                                            Logger.w(TAG, "Bypassing corrupt DOWNLOAD_CACHE entry for $currentVideoId")
+                                    val purgedCorruptDownload =
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            val purged = mediaSourceFactory.purgeCorruptDownloadCacheResource(currentVideoId)
+                                            if (purged) {
+                                                Logger.w(TAG, "Purged corrupt DOWNLOAD_CACHE entry for $currentVideoId")
+                                            }
+                                            mediaSourceFactory.evictPlayerCacheResource(currentVideoId)
+                                            streamRepository.invalidateFormat(currentVideoId)
+                                            streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                            purged
                                         }
-                                        mediaSourceFactory.evictPlayerCacheResource(currentVideoId)
-                                        streamRepository.invalidateFormat(currentVideoId)
-                                        streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                    if (purgedCorruptDownload) {
+                                        onCorruptDownloadPurged?.invoke(currentVideoId)
                                     }
                                     val latestIdx =
                                         if (playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId == currentVideoId) {

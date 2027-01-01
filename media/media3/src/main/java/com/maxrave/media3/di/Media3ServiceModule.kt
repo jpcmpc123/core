@@ -285,6 +285,9 @@ private val mediaServiceModule =
                 waveformReader = get(),
                 trackCachePreloader = get(),
                 streamResolveCoordinator = get(),
+                onCorruptDownloadPurged = { videoId ->
+                    runCatching { getOrNull<DownloadHandler>()?.removeDownload(videoId) }
+                },
             )
         }
 
