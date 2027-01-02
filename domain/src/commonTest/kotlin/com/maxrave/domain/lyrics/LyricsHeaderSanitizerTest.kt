@@ -439,6 +439,28 @@ class LyricsHeaderSanitizerTest {
         assertEquals(3, preserved.lines?.size)
     }
 
+    @Test
+    fun stripsStandaloneTitleAtSevenSecondsWithoutLargeGap() {
+        val ldnShortGap =
+            Lyrics(
+                syncType = "LINE_SYNCED",
+                lines =
+                    listOf(
+                        line("7000", "LDN"),
+                        line("8500", "Riding through the city on my bike all day"),
+                        line("12000", "Cause the filth took away my license"),
+                    ),
+            )
+        val cleaned = LyricsHeaderSanitizer.sanitize(ldnShortGap, songTitle = "LDN", artistName = "Lily Allen")
+        assertEquals(
+            listOf(
+                "Riding through the city on my bike all day",
+                "Cause the filth took away my license",
+            ),
+            cleaned.lines?.map { it.words },
+        )
+    }
+
     private fun line(
         startMs: String,
         words: String,

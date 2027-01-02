@@ -55,6 +55,7 @@ data class LyricsResolution(
     val simpMusicNotFoundObserved: Boolean = false,
     val isUserProtected: Boolean = false,
     val attribution: LyricsAttribution? = null,
+    val cacheSanitized: Boolean = false,
 )
 
 sealed interface LyricsResolutionEvent {

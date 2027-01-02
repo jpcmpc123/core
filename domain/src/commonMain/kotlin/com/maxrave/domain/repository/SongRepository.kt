@@ -194,4 +194,7 @@ interface SongRepository {
     fun performCommentAction(action: String): Flow<Resource<Unit>>
 
     fun getRadioFromEndpoint(endpoint: YouTubeWatchEndpoint): Flow<Resource<Pair<List<Track>, String?>>>
+
+    /** Resolves the paired official music video (`OMV`) counterpart ID for an audio track, if any. */
+    suspend fun getVideoCounterpartId(videoId: String): String? = null
 }

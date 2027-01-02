@@ -122,12 +122,7 @@ class MpvPlayerAdapter(
             }
         }
 
-        coroutineScope.launch {
-            dataStoreManager.watchVideoInsteadOfPlayingAudio.collect { enabled ->
-                watchVideoEnabled = (enabled == DataStoreManager.TRUE)
-                Logger.d(TAG, "Watch video enabled: $watchVideoEnabled")
-            }
-        }
+        // Video mode is strictly on-demand; never auto-enable from legacy DataStore preference.
 
         coroutineScope.launch {
             dataStoreManager.crossfadeSkipAlbum.collect { enabled ->
@@ -3365,9 +3360,7 @@ class MpvPlayerAdapter(
      */
     private suspend fun extractPlayableUrl(mediaItem: GenericMediaItem): PlayableSource? {
         Logger.w(TAG, "Extracting playable URL for ${mediaItem.mediaId}")
-        val shouldFindVideo =
-            mediaItem.isVideo() &&
-                dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.TRUE
+        val shouldFindVideo = false
         val videoId = mediaItem.mediaId
 
         // Check downloads first

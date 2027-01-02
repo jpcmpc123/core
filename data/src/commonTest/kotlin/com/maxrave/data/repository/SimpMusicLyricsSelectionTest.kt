@@ -164,6 +164,29 @@ class SimpMusicLyricsSelectionTest {
         assertEquals("16260", cleanedYagami.lines?.first()?.startTimeMs)
     }
 
+    @Test
+    fun `derived remix rejects UNSYNCED original track candidate`() {
+        val originalPlain =
+            candidate(
+                id = "orig-plain",
+                vote = 5,
+                songTitle = "Change",
+                durationSeconds = 200,
+                syncedLyrics = null,
+                richSyncLyrics = null,
+                plainLyric = "I watched you change\nInto a fly",
+            ).copy(artistName = "Deftones")
+
+        val picked =
+            pickBestSimpMusicCandidate(
+                candidates = listOf(originalPlain),
+                expectedTitle = "Change (B3AKY Remix)",
+                expectedArtist = "Deftones",
+                expectedDurationSeconds = 200,
+            )
+        assertNull(picked)
+    }
+
     private fun candidate(
         id: String,
         vote: Int,

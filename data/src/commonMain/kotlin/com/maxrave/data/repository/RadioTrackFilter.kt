@@ -80,11 +80,10 @@ internal suspend fun List<SongItem>.preferAudioVariant(
     isRadio: Boolean,
 ): List<SongItem> {
     val radioAudioOnly = dataStoreManager.radioAudioOnly.first() == TRUE
-    val watchVideo = dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == TRUE
     return preferAudioVariant(
         isRadio = isRadio,
         radioAudioOnly = radioAudioOnly,
-        watchVideoInsteadOfPlayingAudio = watchVideo,
+        watchVideoInsteadOfPlayingAudio = false,
     )
 }
 
@@ -100,12 +99,11 @@ internal suspend fun List<SongItem>.filterRadioItems(
     isRadio: Boolean,
 ): List<SongItem> {
     val radioAudioOnly = dataStoreManager.radioAudioOnly.first() == TRUE
-    val watchVideo = dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == TRUE
     val explicitEnabled = dataStoreManager.explicitContentEnabled.first() != FALSE
     return filterRadioItems(
         isRadio = isRadio,
         radioAudioOnly = radioAudioOnly,
-        watchVideoInsteadOfPlayingAudio = watchVideo,
+        watchVideoInsteadOfPlayingAudio = false,
         explicitContentEnabled = explicitEnabled,
     )
 }

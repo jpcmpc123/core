@@ -169,6 +169,21 @@ interface MediaPlayerHandler {
      */
     fun previewEqualizerConfig(config: EqualizerConfig?) {}
 
+    val isVideoModeActive: StateFlow<Boolean>
+        get() = MutableStateFlow(false)
+
+    val activeCounterpartVideoId: StateFlow<String?>
+        get() = MutableStateFlow(null)
+
+    suspend fun switchCurrentTrackVideoMode(
+        enableVideo: Boolean,
+        counterpartVideoId: String? = null,
+    ): Boolean = false
+
+    fun onAppForegroundChanged(isForeground: Boolean) {}
+
+    suspend fun reloadCurrentVideoQuality() {}
+
     fun mayBeSaveRecentSong(runBlocking: Boolean = false)
 
     fun mayBeSavePlaybackState()

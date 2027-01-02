@@ -5,7 +5,7 @@ import com.maxrave.domain.data.model.metadata.Lyrics
 
 private const val HEADER_TITLE_ARTIST_MAX_TIME_MS = 15_000L
 private const val HEADER_PAIR_MAX_TIME_MS = 5_000L
-private const val STANDALONE_TITLE_LINE0_MAX_TIME_MS = 3_000L
+private const val STANDALONE_TITLE_LINE0_MAX_TIME_MS = 10_000L
 private val TITLE_LYRICS_SUFFIX_REGEX = Regex("""\s+(?:lyrics?|letra)\s*$""", RegexOption.IGNORE_CASE)
 private const val HEAD_SCAN_LIMIT = 4
 private const val CREDIT_HEAD_SCAN_LIMIT = 5
@@ -218,7 +218,7 @@ object LyricsHeaderSanitizer {
                 val looksLikeSyncedIntroHeader =
                     isUnsynced ||
                         hasExplicitLyricsSuffix ||
-                        (originalLines.size >= 3 && (t0 == 0L || (t1 - t0) >= 4_000L))
+                        originalLines.size >= 3
                 val repeatsImmediately =
                     (1 until minOf(originalLines.size, 4)).any { idx ->
                         val nextNorm = normalizeComparable(plainTexts[idx])

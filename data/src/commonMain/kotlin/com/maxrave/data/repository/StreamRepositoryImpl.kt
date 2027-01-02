@@ -165,8 +165,6 @@ internal class StreamRepositoryImpl(
     @kotlin.concurrent.Volatile
     private var cachedPreferredAudioLanguage: String? = null
     @kotlin.concurrent.Volatile
-    private var cachedWatchVideo: String? = null
-    @kotlin.concurrent.Volatile
     private var cachedSendBackToGoogle: String? = null
     @kotlin.concurrent.Volatile
     private var activeDataStoreManager: DataStoreManager? = null
@@ -182,7 +180,6 @@ internal class StreamRepositoryImpl(
         backgroundScope.launch { dataStoreManager.videoQuality.distinctUntilChanged().collect { cachedVideoQuality = it } }
         backgroundScope.launch { dataStoreManager.videoDownloadQuality.distinctUntilChanged().collect { cachedVideoDownloadQuality = it } }
         backgroundScope.launch { dataStoreManager.preferredAudioLanguage.distinctUntilChanged().collect { cachedPreferredAudioLanguage = it } }
-        backgroundScope.launch { dataStoreManager.watchVideoInsteadOfPlayingAudio.distinctUntilChanged().collect { cachedWatchVideo = it } }
         backgroundScope.launch { dataStoreManager.sendBackToGoogle.distinctUntilChanged().collect { cachedSendBackToGoogle = it } }
         backgroundScope.launch {
             dataStoreManager.omvToAtvMappingJson.distinctUntilChanged().collect { raw ->
@@ -435,8 +432,6 @@ internal class StreamRepositoryImpl(
         if (manager != null) {
             ensurePrefCollectors(manager)
         }
-        val watchVideo = cachedWatchVideo ?: manager?.let { runCatching { it.watchVideoInsteadOfPlayingAudio.first() }.getOrNull() }
-        if (watchVideo == DataStoreManager.Values.TRUE) return
         withContext(Dispatchers.IO) {
             if (manager != null) {
                 ensureOmvMappingsHydrated(manager)
@@ -762,8 +757,6 @@ internal class StreamRepositoryImpl(
                 }
             val preferredAudioLanguage =
                 cachedPreferredAudioLanguage ?: dataStoreManager.preferredAudioLanguage.first()
-            val watchVideoEnabled =
-                (cachedWatchVideo ?: dataStoreManager.watchVideoInsteadOfPlayingAudio.first()) == DataStoreManager.Values.TRUE
             val sendTracking =
                 (cachedSendBackToGoogle ?: dataStoreManager.sendBackToGoogle.first()) == DataStoreManager.Values.TRUE
             val preferImmediate =
@@ -773,7 +766,7 @@ internal class StreamRepositoryImpl(
                     isLoggedIn = !youTube.cookie.isNullOrBlank(),
                     requestedItag = itag,
                 )
-            val allowAudioUpgrade = !isVideo && !muxed && !watchVideoEnabled
+            val allowAudioUpgrade = !isVideo && !muxed
             val localSong =
                 if (!isVideo && !muxed) {
                     localDataSource.getSong(videoId)

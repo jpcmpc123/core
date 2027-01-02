@@ -917,6 +917,43 @@ class YouTube {
             }
         } ?: AudioVariantResolution.TransientFailure("timeout")
 
+    private val videoCounterpartCacheLock = Mutex()
+    private val videoCounterpartCache = LinkedHashMap<String, String?>(64)
+
+    /**
+     * Resolves the paired official music video (`OMV`) counterpart ID for an audio track using
+     * YouTube Music's `next` response (`playlistPanelVideoWrapperRenderer.counterpart`).
+     * Cached in memory (LRU 64 entries) so repeated opens/toggles do not hit the network.
+     */
+    suspend fun fetchVideoCounterpartId(videoId: String): Result<String?> =
+        runCatching {
+            if (videoId.isBlank()) return@runCatching null
+            videoCounterpartCacheLock.withLock {
+                if (videoCounterpartCache.containsKey(videoId)) {
+                    return@runCatching videoCounterpartCache[videoId]
+                }
+            }
+            val nextResult =
+                withTimeoutOrNull(4_000L) {
+                    next(WatchEndpoint(videoId = videoId)).getOrNull()
+                } ?: return@runCatching null
+            val counterpartId =
+                nextResult.items
+                    .firstOrNull { it.id == videoId }
+                    ?.counterpart
+                    ?.takeIf { counterpart ->
+                        counterpart.id != videoId &&
+                            MusicVideoType.isVideoSong(counterpart.musicVideoType)
+                    }?.id
+            videoCounterpartCacheLock.withLock {
+                if (videoCounterpartCache.size >= 64) {
+                    videoCounterpartCache.keys.firstOrNull()?.let(videoCounterpartCache::remove)
+                }
+                videoCounterpartCache[videoId] = counterpartId
+            }
+            counterpartId
+        }
+
     internal object AudioVariantMatcher {
         private val VIDEO_SUFFIX_REGEX =
             Regex(

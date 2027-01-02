@@ -59,17 +59,7 @@ internal class MergingMediaSourceFactory(
     coroutineScope: CoroutineScope,
 ) : MediaSource.Factory {
     @Volatile
-    private var watchVideoEnabled: Boolean = false
-
-    init {
-        coroutineScope.launch(Dispatchers.IO) {
-            dataStoreManager.watchVideoInsteadOfPlayingAudio
-                .distinctUntilChanged()
-                .collect { value ->
-                    watchVideoEnabled = value == DataStoreManager.Values.TRUE
-                }
-        }
-    }
+    var onDemandVideoMediaId: String? = null
 
     override fun setDrmSessionManagerProvider(drmSessionManagerProvider: DrmSessionManagerProvider): MediaSource.Factory {
         defaultMediaSourceFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
@@ -113,15 +103,18 @@ internal class MergingMediaSourceFactory(
                     .build(),
             )
         }
-        Logger.d("Merging Media Source", mediaItem.mediaMetadata.description.toString())
-        val getVideo = watchVideoEnabled
-        Logger.d("Merging Media Source", getVideo.toString())
-        if (mediaItem.mediaMetadata.description == MERGING_DATA_TYPE.VIDEO && getVideo && !isVideoUnreachable(mediaItem.mediaId)) {
+        val baseId = mediaItem.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        val mergeVideoOnDemand =
+            onDemandVideoMediaId != null &&
+                onDemandVideoMediaId == baseId &&
+                isOnline() &&
+                !isVideoUnreachable(baseId)
+        if (mergeVideoOnDemand) {
             val videoItem =
                 mediaItem
                     .buildUpon()
-                    .setMediaId("${MERGING_DATA_TYPE.VIDEO}${mediaItem.mediaId}")
-                    .setCustomCacheKey("${MERGING_DATA_TYPE.VIDEO}${mediaItem.mediaId}")
+                    .setMediaId("${MERGING_DATA_TYPE.VIDEO}$baseId")
+                    .setCustomCacheKey("${MERGING_DATA_TYPE.VIDEO}$baseId")
                     .build()
             return MergingMediaSource(
                 defaultMediaSourceFactory.createMediaSource(videoItem),
@@ -141,8 +134,9 @@ internal class MergingMediaSourceFactory(
         if (isLocalDeviceAudioId(mediaId)) return true
         if (CorruptDownloadCacheBypass.isBypassed(mediaId)) return false
         if (!downloadCache.isFullyCached(mediaId, 0L)) return false
-        val needsVideo = description == MERGING_DATA_TYPE.VIDEO && watchVideoEnabled
-        return !needsVideo || downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$mediaId", 0L)
+        val baseId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        val needsVideo = onDemandVideoMediaId != null && onDemandVideoMediaId == baseId
+        return !needsVideo || downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$baseId", 0L)
     }
 
     fun isTrackFullyInPlayerCache(mediaId: String): Boolean {

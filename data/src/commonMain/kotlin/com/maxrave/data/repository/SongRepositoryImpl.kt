@@ -891,12 +891,11 @@ internal class SongRepositoryImpl(
         flow {
             runCatching {
                 val radioAudioOnly = dataStoreManager.radioAudioOnly.first() == TRUE
-                val watchVideo = dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == TRUE
                 val explicitEnabled = dataStoreManager.explicitContentEnabled.first() != FALSE
                 fetchRelatedTracksWithFallback(
                     videoId = videoId,
                     radioAudioOnly = radioAudioOnly,
-                    watchVideoInsteadOfPlayingAudio = watchVideo,
+                    watchVideoInsteadOfPlayingAudio = false,
                     explicitContentEnabled = explicitEnabled,
                 ) { endpoint ->
                     youTube.next(endpoint)
@@ -1017,6 +1016,13 @@ internal class SongRepositoryImpl(
                 if (it is CancellationException) throw it
             }
         }
+
+    override suspend fun getVideoCounterpartId(videoId: String): String? {
+        if (videoId.isBlank() || !NetworkCoordinator.isOnline) return null
+        return withContext(Dispatchers.IO) {
+            youTube.fetchVideoCounterpartId(videoId).getOrNull()
+        }
+    }
 }
 
 private const val SMART_DOWNLOADS_WINDOW_DAYS = 30

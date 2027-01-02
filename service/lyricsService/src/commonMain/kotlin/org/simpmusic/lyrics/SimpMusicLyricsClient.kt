@@ -1263,7 +1263,12 @@ internal fun parseUnisonPayload(
     }
     if (data.lyrics.isBlank()) return UnisonSearchResult.NotFound
 
-    if (!matchedByVideoId || data.matchedBy != null) {
+    val expectedVariant = LyricsMetadataMatcher.classifyTrackVariant(expectedTrack)
+    val requireMetadataCheck =
+        !matchedByVideoId ||
+            data.matchedBy != null ||
+            expectedVariant == com.maxrave.domain.lyrics.TrackVariantClass.DERIVED_ALTERED
+    if (requireMetadataCheck) {
         if (LyricsInstrumentalDetector.isExplicitlyInstrumentalTitle(data.song)) {
             return UnisonSearchResult.NotFound
         }
@@ -1274,6 +1279,14 @@ internal fun parseUnisonPayload(
         }
         if (expectedArtist.isNotBlank() && data.artist.isNotBlank() &&
             !LyricsMetadataMatcher.artistsMatch(expectedArtist, data.artist, expectedTrack)
+        ) {
+            return UnisonSearchResult.NotFound
+        }
+        if (!LyricsMetadataMatcher.editionsCompatibleForMatch(
+                expectedTitle = expectedTrack,
+                candidateTitle = data.song,
+                candidateAlbum = data.album,
+            )
         ) {
             return UnisonSearchResult.NotFound
         }

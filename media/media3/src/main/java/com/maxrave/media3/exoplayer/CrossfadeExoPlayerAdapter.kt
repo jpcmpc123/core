@@ -196,15 +196,6 @@ internal class CrossfadeExoPlayerAdapter(
             }
         }
         adapterScope.launch {
-            dataStoreManager.watchVideoInsteadOfPlayingAudio.distinctUntilChanged().collect { enabled ->
-                watchVideoEnabled = (enabled == DataStoreManager.TRUE)
-                Logger.d(TAG, "Watch video enabled: $watchVideoEnabled")
-                runOnAdapterMain {
-                    currentPlayer?.let { applyVideoTrackSelection(it, isPrecache = false) }
-                }
-            }
-        }
-        adapterScope.launch {
             dataStoreManager.crossfadeSkipAlbum.distinctUntilChanged().collect { enabled ->
                 skipCrossfadeInAlbum = (enabled == DataStoreManager.TRUE)
                 Logger.d(TAG, "Skip crossfade inside album: $skipCrossfadeInAlbum")
@@ -580,10 +571,15 @@ internal class CrossfadeExoPlayerAdapter(
     @Volatile
     private var djCrossfadeEnabled = true
 
-    // Whether video content plays as video (watch-video setting) — the same condition
-    // MergingMediaSourceFactory uses to build a merged audio+video source.
+    // On-demand video playback state for the active track only. Always resets to null on track change.
     @Volatile
-    private var watchVideoEnabled = false
+    private var activeVideoMediaId: String? = null
+
+    @Volatile
+    private var isAppForeground: Boolean = true
+
+    @Volatile
+    private var isSwitchingVideoMode: Boolean = false
 
     /** User setting: leave transitions inside an album alone. */
     @Volatile
@@ -1894,6 +1890,99 @@ internal class CrossfadeExoPlayerAdapter(
         }
     }
 
+    override fun replaceMediaItemAtPosition(
+        index: Int,
+        mediaItem: GenericMediaItem,
+        positionMs: Long,
+        enableVideo: Boolean,
+    ) {
+        runOnAdapterMain {
+            if (index !in playlist.indices) return@runOnAdapterMain
+            val oldItem = playlist[index]
+            playlist[index] = mediaItem
+
+            precachedPlayers.remove(oldItem.mediaId)?.let { cached ->
+                cleanupPrecachedEntryInternal(cached)
+            }
+            if (mediaItem.mediaId != oldItem.mediaId) {
+                precachedPlayers.remove(mediaItem.mediaId)?.let { cached ->
+                    cleanupPrecachedEntryInternal(cached)
+                }
+            }
+
+            if (internalShuffleModeEnabled) {
+                createShuffleOrder()
+            }
+
+            notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
+
+            val targetVideoId = if (enableVideo) mediaItem.mediaId else null
+            activeVideoMediaId = targetVideoId
+            mediaSourceFactory.onDemandVideoMediaId = targetVideoId
+            if (!enableVideo) {
+                runCatching { currentPlayer?.clearVideoSurface() }
+            }
+
+            if (index == localCurrentMediaItemIndex) {
+                isSwitchingVideoMode = true
+                try {
+                    loadAndPlayTrackInternal(index, positionMs.coerceAtLeast(0L), internalPlayWhenReady)
+                } finally {
+                    isSwitchingVideoMode = false
+                }
+            } else {
+                triggerPrecachingInternal()
+            }
+        }
+    }
+
+    override fun setOnDemandVideoMode(
+        enabled: Boolean,
+        mediaId: String?,
+        seekPositionMs: Long?,
+    ) {
+        runOnAdapterMain {
+            val targetIndex = localCurrentMediaItemIndex
+            val currentItem = playlist.getOrNull(targetIndex)
+            val targetVideoId = if (enabled) (mediaId ?: currentItem?.mediaId) else null
+            if (activeVideoMediaId == targetVideoId && mediaSourceFactory.onDemandVideoMediaId == targetVideoId) {
+                currentPlayer?.let { applyVideoTrackSelection(it, isPrecache = false) }
+                return@runOnAdapterMain
+            }
+
+            activeVideoMediaId = targetVideoId
+            mediaSourceFactory.onDemandVideoMediaId = targetVideoId
+            if (!enabled) {
+                runCatching { currentPlayer?.clearVideoSurface() }
+            }
+
+            if (currentItem != null) {
+                val pos = (seekPositionMs ?: currentPlayer?.currentPosition ?: cachedPosition).coerceAtLeast(0L)
+                precachedPlayers.remove(currentItem.mediaId)?.let { cached ->
+                    cleanupPrecachedEntryInternal(cached)
+                }
+                isSwitchingVideoMode = true
+                try {
+                    loadAndPlayTrackInternal(targetIndex, pos, internalPlayWhenReady)
+                } finally {
+                    isSwitchingVideoMode = false
+                }
+            }
+        }
+    }
+
+    override fun setAppForeground(isForeground: Boolean) {
+        runOnAdapterMain {
+            if (isAppForeground == isForeground) return@runOnAdapterMain
+            isAppForeground = isForeground
+            val player = currentPlayer ?: return@runOnAdapterMain
+            applyVideoTrackSelection(player, isPrecache = false)
+            if (!isForeground) {
+                runCatching { player.clearVideoSurface() }
+            }
+        }
+    }
+
     override fun getMediaItemAt(index: Int): GenericMediaItem? = playlist.getOrNull(index)
 
     override fun getCurrentMediaTimeLine(): List<GenericMediaItem> =
@@ -2276,7 +2365,7 @@ internal class CrossfadeExoPlayerAdapter(
         val cleanId = mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
         val isVideo =
             (mediaId != null && mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)) ||
-                (watchVideoEnabled && isCurrentTrackVideo())
+                isCurrentTrackVideo()
         val isLive = cleanId != null && LiveStreamRegistry.isLive(cleanId)
         val crossfadeArmed =
             crossfadeEnabled &&
@@ -2332,10 +2421,16 @@ internal class CrossfadeExoPlayerAdapter(
         player: ExoPlayer,
         isPrecache: Boolean,
     ) {
+        val playerMediaId = player.currentMediaItem?.mediaId ?: currentMediaItem?.mediaId
+        val isVideoActiveForPlayer =
+            !isPrecache &&
+                activeVideoMediaId != null &&
+                (playerMediaId == null || playerMediaId == activeVideoMediaId)
         val disableVideo =
             PlaybackPowerPolicy.shouldDisableVideoTrack(
                 isPrecache = isPrecache,
-                watchVideoEnabled = watchVideoEnabled,
+                watchVideoEnabled = isVideoActiveForPlayer,
+                isAppForeground = isAppForeground,
             )
         // Always buildUpon() existing trackSelectionParameters so AudioOffloadPreferences are preserved.
         player.trackSelectionParameters =
@@ -2717,6 +2812,12 @@ internal class CrossfadeExoPlayerAdapter(
         val mediaItem = playlist[index]
         val videoId = mediaItem.mediaId
 
+        if (!isSwitchingVideoMode && activeVideoMediaId != null) {
+            activeVideoMediaId = null
+            mediaSourceFactory.onDemandVideoMediaId = null
+            runCatching { currentPlayer?.clearVideoSurface() }
+        }
+
         // While casting, playback starts on the receiver — never on a local ExoPlayer.
         castPlaybackRouter?.takeIf { isCastActive }?.let { router ->
             currentLoadJob?.cancel()
@@ -2753,22 +2854,25 @@ internal class CrossfadeExoPlayerAdapter(
             clearStalePrecachesOnSkipInternal(index, videoId)
 
             // Use precached player if available — unless it already failed, was not prepared
-            // (STATE_IDLE), or already ended (STATE_ENDED). A precache that ran into a live
-            // broadcast holds nothing playable (its progressive source threw
-            // LiveStreamDetectedException while nobody was listening), so it is dropped and
-            // the track is built afresh, which now gives it an HLS source.
+            // (STATE_IDLE), or already ended (STATE_ENDED). When on-demand video mode is active
+            // for this track, never reuse an audio-only precached player.
             val cachedPlayerEntry =
-                precachedPlayers.remove(videoId)?.let { cached ->
-                    cached.retryListener?.let { cached.player.removeListener(it) }
-                    val playbackState = cached.player.playbackState
-                    if (cached.player.playerError == null &&
-                        playbackState != Player.STATE_IDLE &&
-                        playbackState != Player.STATE_ENDED
-                    ) {
-                        cached
-                    } else {
-                        cleanupPlayerInternal(cached.player)
-                        null
+                if (activeVideoMediaId == videoId) {
+                    precachedPlayers.remove(videoId)?.let { cleanupPrecachedEntryInternal(it) }
+                    null
+                } else {
+                    precachedPlayers.remove(videoId)?.let { cached ->
+                        cached.retryListener?.let { cached.player.removeListener(it) }
+                        val playbackState = cached.player.playbackState
+                        if (cached.player.playerError == null &&
+                            playbackState != Player.STATE_IDLE &&
+                            playbackState != Player.STATE_ENDED
+                        ) {
+                            cached
+                        } else {
+                            cleanupPlayerInternal(cached.player)
+                            null
+                        }
                     }
                 }
 
@@ -3521,10 +3625,10 @@ internal class CrossfadeExoPlayerAdapter(
      * instead of fading in under the outgoing song — so the transition takes the normal
      * (non-crossfade) path.
      */
-    private fun isNextTrackVideo(): Boolean = watchVideoEnabled && playlist.getOrNull(getNextMediaItemIndex())?.isVideo() == true
+    private fun isNextTrackVideo(): Boolean = false
 
-    /** Same skip rule for the CURRENT track: a video should play out to its last frame instead of fading out under the incoming song. */
-    private fun isCurrentTrackVideo(): Boolean = watchVideoEnabled && currentMediaItem?.isVideo() == true
+    /** Same skip rule for the CURRENT track: an active on-demand video should play out cleanly instead of fading out under the incoming song. */
+    private fun isCurrentTrackVideo(): Boolean = activeVideoMediaId != null && currentMediaItem?.mediaId == activeVideoMediaId
 
     /** A live broadcast never reaches an end to fade out of, and its "remaining time" is only how far behind the live edge it is. */
     private fun isCurrentTrackLive(): Boolean = currentMediaItem?.mediaId?.let(LiveStreamRegistry::isLive) == true
@@ -3821,6 +3925,11 @@ internal class CrossfadeExoPlayerAdapter(
                     forwardingPlayer.swapDelegate(nextPlayer)
 
                     // 2. Now play - MediaSession's listener is attached and receives state change events
+                    if (activeVideoMediaId != null) {
+                        activeVideoMediaId = null
+                        mediaSourceFactory.onDemandVideoMediaId = null
+                        runCatching { currentPlayer?.clearVideoSurface() }
+                    }
                     applyVideoTrackSelection(nextPlayer, isPrecache = false)
                     applyWakeModeForPlayer(
                         nextPlayer,

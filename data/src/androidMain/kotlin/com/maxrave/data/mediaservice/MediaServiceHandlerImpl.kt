@@ -417,6 +417,188 @@ internal class MediaServiceHandlerImpl(
     private val _currentSongIndex: MutableStateFlow<Int> = MutableStateFlow(player.currentMediaItemIndex)
     override val currentSongIndex: StateFlow<Int> = _currentSongIndex.asStateFlow()
 
+    private val _isVideoModeActive = MutableStateFlow(false)
+    override val isVideoModeActive: StateFlow<Boolean> = _isVideoModeActive.asStateFlow()
+
+    private val _activeCounterpartVideoId = MutableStateFlow<String?>(null)
+    override val activeCounterpartVideoId: StateFlow<String?> = _activeCounterpartVideoId.asStateFlow()
+
+    private data class ActiveCounterpartOriginal(
+        val originalMediaItem: GenericMediaItem,
+        val originalSongId: String,
+        val counterpartVideoId: String,
+        val originalDurationMs: Long,
+    )
+
+    @Volatile
+    private var activeCounterpartOriginal: ActiveCounterpartOriginal? = null
+
+    @Volatile
+    private var isSwitchingVideoModeInternal: Boolean = false
+
+    private fun findQueueIndexByMediaId(mediaId: String): Int {
+        val currentIdx = player.currentMediaItemIndex
+        if (currentIdx >= 0 && player.getMediaItemAt(currentIdx)?.mediaId == mediaId) {
+            return currentIdx
+        }
+        val count = player.mediaItemCount
+        for (i in 0 until count) {
+            if (player.getMediaItemAt(i)?.mediaId == mediaId) return i
+        }
+        return -1
+    }
+
+    override suspend fun switchCurrentTrackVideoMode(
+        enableVideo: Boolean,
+        counterpartVideoId: String?,
+    ): Boolean =
+        withContext(Dispatchers.Main) {
+            if (enableVideo && !NetworkCoordinator.isOnline) {
+                Logger.w(TAG, "switchCurrentTrackVideoMode: offline, keeping AUDIO mode")
+                _isVideoModeActive.value = false
+                _activeCounterpartVideoId.value = null
+                return@withContext false
+            }
+            val currentIndex = player.currentMediaItemIndex
+            val currentItem = player.currentMediaItem ?: return@withContext false
+            val currentPositionMs = player.currentPosition.coerceAtLeast(0L)
+            val currentDurationMs =
+                player.duration.takeIf { it > 0L }
+                    ?: ((nowPlayingState.value.songEntity?.durationSeconds ?: 0).toLong() * 1000L)
+
+            if (enableVideo) {
+                val cleanCounterpart =
+                    counterpartVideoId
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() && it != currentItem.mediaId }
+                if (cleanCounterpart != null) {
+                    activeCounterpartOriginal =
+                        ActiveCounterpartOriginal(
+                            originalMediaItem = currentItem,
+                            originalSongId = currentItem.mediaId,
+                            counterpartVideoId = cleanCounterpart,
+                            originalDurationMs = currentDurationMs,
+                        )
+                    val counterpartItem =
+                        GenericMediaItem(
+                            mediaId = cleanCounterpart,
+                            uri = cleanCounterpart,
+                            metadata =
+                                currentItem.metadata.copy(
+                                    description = MERGING_DATA_TYPE.VIDEO,
+                                ),
+                            customCacheKey = cleanCounterpart,
+                        )
+                    _activeCounterpartVideoId.value = cleanCounterpart
+                    _isVideoModeActive.value = true
+                    val targetPos =
+                        com.maxrave.domain.data.player.VideoModePolicy.mapSeekPositionMs(
+                            currentPositionMs = currentPositionMs,
+                            fromDurationMs = currentDurationMs,
+                            toDurationMs = 0L,
+                            sameVideoId = false,
+                        )
+                    isSwitchingVideoModeInternal = true
+                    try {
+                        player.replaceMediaItemAtPosition(
+                            index = currentIndex,
+                            mediaItem = counterpartItem,
+                            positionMs = targetPos,
+                            enableVideo = true,
+                        )
+                    } finally {
+                        isSwitchingVideoModeInternal = false
+                    }
+                } else {
+                    activeCounterpartOriginal = null
+                    _activeCounterpartVideoId.value = null
+                    _isVideoModeActive.value = true
+                    isSwitchingVideoModeInternal = true
+                    try {
+                        player.setOnDemandVideoMode(
+                            enabled = true,
+                            mediaId = currentItem.mediaId,
+                            seekPositionMs = currentPositionMs,
+                        )
+                    } finally {
+                        isSwitchingVideoModeInternal = false
+                    }
+                }
+                true
+            } else {
+                val saved = activeCounterpartOriginal
+                activeCounterpartOriginal = null
+                _activeCounterpartVideoId.value = null
+                _isVideoModeActive.value = false
+                if (saved != null) {
+                    val idx = findQueueIndexByMediaId(saved.counterpartVideoId)
+                    if (idx >= 0) {
+                        val safePos =
+                            com.maxrave.domain.data.player.VideoModePolicy.mapSeekPositionMs(
+                                currentPositionMs = currentPositionMs,
+                                fromDurationMs = currentDurationMs,
+                                toDurationMs = saved.originalDurationMs,
+                                sameVideoId = false,
+                            )
+                        isSwitchingVideoModeInternal = true
+                        try {
+                            player.replaceMediaItemAtPosition(
+                                index = idx,
+                                mediaItem = saved.originalMediaItem,
+                                positionMs = safePos,
+                                enableVideo = false,
+                            )
+                        } finally {
+                            isSwitchingVideoModeInternal = false
+                        }
+                    } else {
+                        player.setOnDemandVideoMode(enabled = false, mediaId = null, seekPositionMs = null)
+                    }
+                } else {
+                    isSwitchingVideoModeInternal = true
+                    try {
+                        player.setOnDemandVideoMode(
+                            enabled = false,
+                            mediaId = null,
+                            seekPositionMs = currentPositionMs,
+                        )
+                    } finally {
+                        isSwitchingVideoModeInternal = false
+                    }
+                }
+                true
+            }
+        }
+
+    override fun onAppForegroundChanged(isForeground: Boolean) {
+        player.setAppForeground(isForeground)
+    }
+
+    override suspend fun reloadCurrentVideoQuality() {
+        withContext(Dispatchers.Main) {
+            if (!_isVideoModeActive.value) return@withContext
+            val currentIndex = player.currentMediaItemIndex
+            val currentItem = player.currentMediaItem ?: return@withContext
+            val baseId = currentItem.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            withContext(Dispatchers.IO) {
+                streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$baseId")
+            }
+            if (!_isVideoModeActive.value) return@withContext
+            isSwitchingVideoModeInternal = true
+            try {
+                player.replaceMediaItemAtPosition(
+                    index = currentIndex,
+                    mediaItem = currentItem,
+                    positionMs = pos,
+                    enableVideo = true,
+                )
+            } finally {
+                isSwitchingVideoModeInternal = false
+            }
+        }
+    }
+
     private val _castState = MutableStateFlow(GenericCastState.NOT_CASTING)
     override val castState: StateFlow<GenericCastState> = _castState.asStateFlow()
 
@@ -3601,6 +3783,27 @@ internal class MediaServiceHandlerImpl(
         mediaItem: GenericMediaItem?,
         reason: Int,
     ) {
+        val savedCounterpart = activeCounterpartOriginal
+        if (savedCounterpart != null && mediaItem?.mediaId == savedCounterpart.counterpartVideoId) {
+            Logger.d(TAG, "onMediaItemTransition: preserving song identity ${savedCounterpart.originalSongId} during counterpart video ${savedCounterpart.counterpartVideoId}")
+            _nowPlaying.value = mediaItem
+            updateNextPreviousTrackAvailability()
+            updateNotification()
+            return
+        }
+        if (!isSwitchingVideoModeInternal) {
+            if (_isVideoModeActive.value || _activeCounterpartVideoId.value != null) {
+                _isVideoModeActive.value = false
+                _activeCounterpartVideoId.value = null
+            }
+            if (savedCounterpart != null) {
+                activeCounterpartOriginal = null
+                val oldCounterpartIdx = findQueueIndexByMediaId(savedCounterpart.counterpartVideoId)
+                if (oldCounterpartIdx >= 0 && oldCounterpartIdx != player.currentMediaItemIndex) {
+                    player.replaceMediaItem(oldCounterpartIdx, savedCounterpart.originalMediaItem)
+                }
+            }
+        }
         val nextBaseId = mediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)?.takeIf { it.isNotBlank() }
         flushPendingQualityEvictions(keepBaseId = nextBaseId)
         Logger.d(TAG, "Checking current state before transition ${simpleMediaState.value}")
@@ -3789,6 +3992,16 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun onPlayerError(error: PlayerError) {
+        if (_isVideoModeActive.value) {
+            Logger.w(
+                "Player Error",
+                "Video stream error (${error.errorCodeName}) while in on-demand video mode; reverting to AUDIO",
+            )
+            coroutineScope.launch {
+                switchCurrentTrackVideoMode(enableVideo = false)
+            }
+            return
+        }
         if (error.isCorruption) {
             Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
         } else if (!error.recoverable) {

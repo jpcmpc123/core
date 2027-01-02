@@ -89,11 +89,13 @@ class LyricsResolver(
                             return@channelFlow
                         }
                     } else if (cachedLevel > LyricsQuality.LEVEL_INVALID) {
+                        val cachedIsUnsynced = cachedLevel == LyricsQuality.LEVEL_UNSYNCED
                         val cachedContradicts =
                             !isUserProtected &&
                                 (
                                     LyricsIdentityGuard.contradictsTrack(cached, request.title, request.artist) ||
-                                        LyricsContentQualityGuard.hasInvalidOrMismatchedSyncedTiming(cached, request.durationSeconds)
+                                        LyricsContentQualityGuard.hasInvalidOrMismatchedSyncedTiming(cached, request.durationSeconds) ||
+                                        (isDerivedVariant && cachedIsUnsynced)
                                 )
                         val holdVariantCacheForRevalidation =
                             !isUserProtected && isDerivedVariant && request.revalidateStaleCache
@@ -107,6 +109,8 @@ class LyricsResolver(
                             currentBestOverflow = cachedOverflow
                             currentBestSource = LyricsSource.OFFLINE
                             currentFromCache = true
+                            val cacheWasSanitized =
+                                !isUserProtected && cached.lines?.size != rawCached.lines?.size
                             send(
                                 LyricsResolutionEvent.Found(
                                     LyricsResolution(
@@ -115,6 +119,7 @@ class LyricsResolver(
                                         source = LyricsSource.OFFLINE,
                                         fromCache = true,
                                         isUserProtected = isUserProtected,
+                                        cacheSanitized = cacheWasSanitized,
                                     ),
                                 ),
                             )
@@ -266,6 +271,7 @@ class LyricsResolver(
             }
 
             fun bestFallbackJudgeResolution(): Pair<LyricsSource, Lyrics>? {
+                if (isDerivedVariant) return null
                 val ytmOutcome = cachedYtmOfficialOutcome
                 if (ytmOutcome is ProviderFetchOutcome.Success &&
                     LyricsQuality.level(ytmOutcome.lyrics) > LyricsQuality.LEVEL_INVALID &&
@@ -535,11 +541,19 @@ class LyricsResolver(
                                 !needsConsensus &&
                                 verifiedBestLyrics != null &&
                                 LyricsIdentityGuard.checkTextualConsensus(verifiedBestLyrics, outcome.lyrics) == TextualConsensus.CONFLICT
+                        val derivedVariantStaticBlocked =
+                            isDerivedVariant &&
+                                (
+                                    source == LyricsSource.YTM_OFFICIAL ||
+                                        (candidateLevel == LyricsQuality.LEVEL_UNSYNCED &&
+                                            (source == LyricsSource.LETRAS || source == LyricsSource.YOUTUBE))
+                                )
                         if (candidateLevel > LyricsQuality.LEVEL_INVALID &&
                             !contradicts &&
                             !brokenTiming &&
                             !conflictsWithVerified &&
-                            !truncatedAgainstVerified
+                            !truncatedAgainstVerified &&
+                            !derivedVariantStaticBlocked
                         ) {
                             val candidateOverflow =
                                 LyricsQuality.hasSyncedTimestampOverflow(outcome.lyrics, request.durationSeconds)

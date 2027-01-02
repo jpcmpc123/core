@@ -781,6 +781,34 @@ fun MediaPlayerViewWithSubtitle(
         }
     }
 
+    val videoLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var isVideoLifecycleStarted by remember {
+        mutableStateOf(
+            videoLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED),
+        )
+    }
+    DisposableEffect(videoLifecycleOwner, player, activity) {
+        val observer =
+            androidx.lifecycle.LifecycleEventObserver { _, event ->
+                when (event) {
+                    androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                        if (activity?.isChangingConfigurations != true) {
+                            isVideoLifecycleStarted = false
+                            runCatching { player.clearVideoSurface() }
+                        }
+                    }
+                    androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                        isVideoLifecycleStarted = true
+                    }
+                    else -> Unit
+                }
+            }
+        videoLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            videoLifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     Box(
         modifier =
             modifier
@@ -799,10 +827,10 @@ fun MediaPlayerViewWithSubtitle(
                 ),
         contentAlignment = Alignment.Center,
     ) {
-        if (isPlayerPlaying) {
+        if (isPlayerPlaying && isVideoLifecycleStarted) {
             KeepScreenOn()
         }
-        Crossfade(showArtwork) {
+        Crossfade(showArtwork || !isVideoLifecycleStarted) {
             if (it) {
                 AsyncImage(
                     model =

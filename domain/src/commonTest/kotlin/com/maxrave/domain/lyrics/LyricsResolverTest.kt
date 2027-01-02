@@ -1193,4 +1193,110 @@ class LyricsResolverTest {
 
             assertEquals(0, fetchCalls)
         }
+
+    @Test
+    fun offlineStaleUnsyncedCacheIsBlockedForDerivedAlteredTrack() =
+        runBlocking {
+            val resolver =
+                LyricsResolver(
+                    readCache = { unsynced("I watched you change") },
+                    fetchSource = { _, _ -> ProviderFetchOutcome.DefinitiveNotFound },
+                    providerTimeoutMs = 500L,
+                    hedgeDelayMs = 20L,
+                )
+
+            val req =
+                request().copy(
+                    allowNetwork = false,
+                    title = "Change (B3AKY Remix)",
+                    artist = "Deftones",
+                )
+            val events = withTimeout(1_000L) { resolver.resolve(req).toList() }
+            assertFalse(events.any { it is LyricsResolutionEvent.Found })
+            val exhausted = events.single() as LyricsResolutionEvent.Exhausted
+            assertTrue(exhausted.cacheInvalidated)
+        }
+
+    @Test
+    fun ytmOfficialLyricsAreRejectedForDerivedRemix() =
+        runBlocking {
+            val resolver =
+                LyricsResolver(
+                    readCache = { null },
+                    fetchSource = { source, _ ->
+                        when (source) {
+                            LyricsSource.YTM_OFFICIAL -> ProviderFetchOutcome.Success(lineSynced("Original song lyrics"))
+                            LyricsSource.LETRAS -> ProviderFetchOutcome.Success(unsynced("Original plain lyrics"))
+                            else -> ProviderFetchOutcome.DefinitiveNotFound
+                        }
+                    },
+                    providerTimeoutMs = 500L,
+                    hedgeDelayMs = 20L,
+                )
+
+            val req =
+                request().copy(
+                    title = "Change (B3AKY Remix)",
+                    artist = "Deftones",
+                )
+            val events = withTimeout(2_000L) { resolver.resolve(req).toList() }
+            assertFalse(events.any { it is LyricsResolutionEvent.Found })
+            assertTrue(events.single() is LyricsResolutionEvent.Exhausted)
+        }
+
+    @Test
+    fun cachedLdnWithLine0TitleHeaderEmitsSanitizedAndFlagsCacheSanitized() =
+        runBlocking {
+            val cachedLdn =
+                Lyrics(
+                    error = false,
+                    syncType = "LINE_SYNCED",
+                    lines =
+                        listOf(
+                            com.maxrave.domain.data.model.metadata.Line(
+                                startTimeMs = "6000",
+                                endTimeMs = "7000",
+                                syllables = null,
+                                words = "LDN",
+                            ),
+                            com.maxrave.domain.data.model.metadata.Line(
+                                startTimeMs = "8000",
+                                endTimeMs = "11000",
+                                syllables = null,
+                                words = "Riding through the city on my bike all day",
+                            ),
+                            com.maxrave.domain.data.model.metadata.Line(
+                                startTimeMs = "12000",
+                                endTimeMs = "15000",
+                                syllables = null,
+                                words = "Cause the filth took away my license",
+                            ),
+                        ),
+                )
+            val resolver =
+                LyricsResolver(
+                    readCache = { cachedLdn },
+                    fetchSource = { _, _ -> ProviderFetchOutcome.DefinitiveNotFound },
+                    providerTimeoutMs = 500L,
+                    hedgeDelayMs = 20L,
+                )
+
+            val req =
+                request().copy(
+                    allowNetwork = false,
+                    title = "LDN",
+                    artist = "Lily Allen",
+                )
+            val events = withTimeout(1_000L) { resolver.resolve(req).toList() }
+            val found = events.single() as LyricsResolutionEvent.Found
+            assertTrue(found.resolution.fromCache)
+            assertTrue(found.resolution.cacheSanitized)
+            assertEquals(
+                listOf(
+                    "Riding through the city on my bike all day",
+                    "Cause the filth took away my license",
+                ),
+                found.resolution.lyrics.lines?.map { it.words },
+            )
+        }
 }

@@ -584,27 +584,7 @@ internal class DownloadUtils(
             _downloadTask.update { it + (videoId to DownloadState.STATE_DOWNLOADED) }
             return
         }
-        var isVideo = false
-        if (dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.Values.TRUE) {
-            val request =
-                ImageRequest
-                    .Builder(context)
-                    .data(thumbnail)
-                    .size(64, 64)
-                    .diskCachePolicy(CachePolicy.ENABLED)
-                    .build()
-            val imageResult =
-                try {
-                    context.imageLoader.execute(request)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
-            if (imageResult?.image?.height != imageResult?.image?.width && imageResult?.image != null) {
-                isVideo = true
-            }
-        }
+        val isVideo = false
         val downloadRequest =
             DownloadRequest
                 .Builder(videoId, videoId.toUri())

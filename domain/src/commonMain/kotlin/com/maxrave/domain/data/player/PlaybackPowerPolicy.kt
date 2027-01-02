@@ -52,7 +52,8 @@ object PlaybackPowerPolicy {
     fun shouldDisableVideoTrack(
         isPrecache: Boolean,
         watchVideoEnabled: Boolean,
-    ): Boolean = isPrecache || !watchVideoEnabled
+        isAppForeground: Boolean = true,
+    ): Boolean = isPrecache || !watchVideoEnabled || !isAppForeground
 
     /**
      * True when a player stuck in `STATE_BUFFERING` with `playWhenReady = true` must be stopped

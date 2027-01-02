@@ -1532,6 +1532,12 @@ internal class LyricsCanvasRepositoryImpl(
     private suspend fun fetchYtmOfficialLyricsOutcome(request: LyricsLookupRequest): ProviderFetchOutcome {
         val videoId = request.videoId
         if (videoId.isBlank()) return ProviderFetchOutcome.DefinitiveNotFound
+        val variant = LyricsMetadataMatcher.classifyTrackVariant(request.title)
+        if (variant == com.maxrave.domain.lyrics.TrackVariantClass.NO_LYRICS_BY_NATURE ||
+            variant == com.maxrave.domain.lyrics.TrackVariantClass.DERIVED_ALTERED
+        ) {
+            return ProviderFetchOutcome.DefinitiveNotFound
+        }
         val sessionTag = if (youTube.cookie.isNullOrBlank()) 0 else 1
         val cacheKey = "$videoId:$sessionTag"
         ytmOfficialCacheLock.withLock {
@@ -2003,13 +2009,28 @@ internal fun pickBestSimpMusicCandidate(
     var bestOverflow = true
     var bestVote = Int.MIN_VALUE
 
+    val expectedVariant = LyricsMetadataMatcher.classifyTrackVariant(expectedTitle)
     for (candidate in candidates) {
         if (candidate.vote < 0) continue
+        if (expectedVariant == com.maxrave.domain.lyrics.TrackVariantClass.NO_LYRICS_BY_NATURE) continue
+        if (expectedVariant == com.maxrave.domain.lyrics.TrackVariantClass.DERIVED_ALTERED &&
+            (candidate.songTitle.isBlank() || candidate.artistName.isBlank())
+        ) {
+            continue
+        }
         if (!expectedTitle.isNullOrBlank() && candidate.songTitle.isNotBlank()) {
             if (!LyricsMetadataMatcher.titlesMatch(expectedTitle, candidate.songTitle)) continue
         }
         if (!expectedArtist.isNullOrBlank() && candidate.artistName.isNotBlank()) {
             if (!LyricsMetadataMatcher.artistsMatch(expectedArtist, candidate.artistName, expectedTitle)) continue
+        }
+        if (!LyricsMetadataMatcher.editionsCompatibleForMatch(
+                expectedTitle = expectedTitle,
+                candidateTitle = candidate.songTitle.takeIf { it.isNotBlank() },
+                candidateAlbum = candidate.albumName.takeIf { it.isNotBlank() },
+            )
+        ) {
+            continue
         }
         val validExpectedDur = expectedDurationSeconds?.takeIf { it > 0 }
         if (validExpectedDur != null && candidate.durationSeconds > 0) {

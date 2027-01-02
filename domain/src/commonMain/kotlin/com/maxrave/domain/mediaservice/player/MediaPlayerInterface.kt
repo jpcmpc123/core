@@ -243,6 +243,35 @@ interface MediaPlayerInterface {
         get() = "software float32"
 
     /**
+     * Enables or disables on-demand video playback for the active track.
+     * Passing `enabled = false` immediately disables `C.TRACK_TYPE_VIDEO` and releases the surface.
+     */
+    fun setOnDemandVideoMode(
+        enabled: Boolean,
+        mediaId: String? = null,
+        seekPositionMs: Long? = null,
+    ) = Unit
+
+    /**
+     * Notifies the player of Activity foreground state (`ON_START` / `ON_STOP`, ignoring config
+     * changes) so `C.TRACK_TYPE_VIDEO` and `Surface` are released in background (`remained hw codec count 0`).
+     */
+    fun setAppForeground(isForeground: Boolean) = Unit
+
+    /**
+     * Replaces the item at [index] in-place while preserving playback position [positionMs] and
+     * active video mode state during an Audio <-> Video counterpart swap.
+     */
+    fun replaceMediaItemAtPosition(
+        index: Int,
+        mediaItem: GenericMediaItem,
+        positionMs: Long,
+        enableVideo: Boolean = false,
+    ) {
+        replaceMediaItem(index, mediaItem)
+    }
+
+    /**
      * Apply the delay/echo and reverb effects, or remove them.
      *
      * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes both —
