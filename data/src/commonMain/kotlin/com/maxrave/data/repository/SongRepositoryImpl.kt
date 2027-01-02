@@ -1017,10 +1017,21 @@ internal class SongRepositoryImpl(
             }
         }
 
-    override suspend fun getVideoCounterpartId(videoId: String): String? {
+    override suspend fun getVideoCounterpartId(
+        videoId: String,
+        title: String?,
+        artist: String?,
+        durationSec: Int?,
+    ): String? {
         if (videoId.isBlank() || !NetworkCoordinator.isOnline) return null
         return withContext(Dispatchers.IO) {
-            youTube.fetchVideoCounterpartId(videoId).getOrNull()
+            youTube
+                .fetchVideoCounterpartId(
+                    videoId = videoId,
+                    title = title,
+                    artist = artist,
+                    durationSec = durationSec,
+                ).getOrNull()
         }
     }
 }

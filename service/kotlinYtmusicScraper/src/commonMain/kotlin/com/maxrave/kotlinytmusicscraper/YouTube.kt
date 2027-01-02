@@ -921,11 +921,18 @@ class YouTube {
     private val videoCounterpartCache = LinkedHashMap<String, String?>(64)
 
     /**
-     * Resolves the paired official music video (`OMV`) counterpart ID for an audio track using
-     * YouTube Music's `next` response (`playlistPanelVideoWrapperRenderer.counterpart`).
+     * Resolves the paired official music video (`OMV`) counterpart ID for an audio track using:
+     * 1. YouTube Music's `next` response (`playlistPanelVideoWrapperRenderer.counterpart`) when present;
+     * 2. Fallback to YouTube Music `FILTER_VIDEO` search matched strictly by title, artist, and duration
+     *    (required for non-Premium / anonymous sessions where `next` strips counterpart wrappers).
      * Cached in memory (LRU 64 entries) so repeated opens/toggles do not hit the network.
      */
-    suspend fun fetchVideoCounterpartId(videoId: String): Result<String?> =
+    suspend fun fetchVideoCounterpartId(
+        videoId: String,
+        title: String? = null,
+        artist: String? = null,
+        durationSec: Int? = null,
+    ): Result<String?> =
         runCatching {
             if (videoId.isBlank()) return@runCatching null
             videoCounterpartCacheLock.withLock {
@@ -933,26 +940,188 @@ class YouTube {
                     return@runCatching videoCounterpartCache[videoId]
                 }
             }
+            var completedCleanly = false
             val nextResult =
-                withTimeoutOrNull(4_000L) {
-                    next(WatchEndpoint(videoId = videoId)).getOrNull()
-                } ?: return@runCatching null
-            val counterpartId =
-                nextResult.items
-                    .firstOrNull { it.id == videoId }
+                withTimeoutOrNull(3_000L) {
+                    val res = next(WatchEndpoint(videoId = videoId))
+                    if (res.isSuccess) completedCleanly = true
+                    res.getOrNull()
+                }
+            var counterpartId =
+                nextResult?.items
+                    ?.firstOrNull { it.id == videoId }
                     ?.counterpart
                     ?.takeIf { counterpart ->
                         counterpart.id != videoId &&
                             MusicVideoType.isVideoSong(counterpart.musicVideoType)
                     }?.id
-            videoCounterpartCacheLock.withLock {
-                if (videoCounterpartCache.size >= 64) {
-                    videoCounterpartCache.keys.firstOrNull()?.let(videoCounterpartCache::remove)
+            var resolvedVia = if (counterpartId != null) "next" else "none"
+
+            if (counterpartId == null && !title.isNullOrBlank()) {
+                val cleanedTitle = AudioVariantMatcher.cleanTrackTitleForAudioSearch(title) ?: title.trim()
+                val cleanedArtist = artist?.trim().orEmpty()
+                val query = "$cleanedTitle $cleanedArtist".trim()
+                if (query.isNotBlank()) {
+                    val searchRes =
+                        withTimeoutOrNull(4_000L) {
+                            search(query, SearchFilter.FILTER_VIDEO)
+                        }
+                    if (searchRes?.isSuccess == true) {
+                        completedCleanly = true
+                        val candidates =
+                            searchRes
+                                .getOrNull()
+                                ?.items
+                                .orEmpty()
+                                .filterIsInstance<VideoItem>()
+                        counterpartId =
+                            VideoCounterpartMatcher.pickBestVideoCandidate(
+                                candidates = candidates,
+                                expectedTitle = cleanedTitle,
+                                expectedArtist = cleanedArtist.ifBlank { null },
+                                expectedDurationSec = durationSec,
+                                excludeVideoId = videoId,
+                            )?.id
+                        if (counterpartId != null) {
+                            resolvedVia = "search_video"
+                        }
+                    }
                 }
-                videoCounterpartCache[videoId] = counterpartId
             }
+
+            if (counterpartId != null || completedCleanly) {
+                videoCounterpartCacheLock.withLock {
+                    if (videoCounterpartCache.size >= 64) {
+                        videoCounterpartCache.keys.firstOrNull()?.let(videoCounterpartCache::remove)
+                    }
+                    videoCounterpartCache[videoId] = counterpartId
+                }
+            }
+            Logger.d("VideoMode", "Counterpart for $videoId -> $counterpartId (via=$resolvedVia)")
             counterpartId
         }
+
+    internal object VideoCounterpartMatcher {
+        private val TRAILING_TAG_REGEX =
+            Regex("""\s*[\(\[][^)\]]*[\)\]]\s*""")
+        private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]+")
+        private val REJECT_KEYWORDS =
+            listOf(
+                "karaoke",
+                "instrumental",
+                "cover",
+                "reaction",
+                "tutorial",
+                "lesson",
+                "piano version",
+                "guitar cover",
+                "slowed",
+                "sped up",
+                "nightcore",
+                "8d audio",
+                "1 hour",
+                "10 hours",
+                "shorts",
+            )
+
+        private fun normalize(s: String): String =
+            NON_ALNUM_REGEX
+                .replace(s.lowercase(), " ")
+                .trim()
+
+        private fun compact(s: String): String =
+            NON_ALNUM_REGEX.replace(s.lowercase(), "")
+
+        fun pickBestVideoCandidate(
+            candidates: List<VideoItem>,
+            expectedTitle: String,
+            expectedArtist: String?,
+            expectedDurationSec: Int?,
+            excludeVideoId: String,
+        ): VideoItem? {
+            val expTitleNorm = normalize(expectedTitle.replace(TRAILING_TAG_REGEX, " "))
+            if (expTitleNorm.isEmpty()) return null
+            val expArtistNorm = expectedArtist?.let(::normalize).orEmpty()
+            val expArtistCompact = expectedArtist?.let(::compact).orEmpty()
+            val expTitleLower = expectedTitle.lowercase()
+            val expectedIsLive = expTitleLower.contains("live") || expTitleLower.contains("ao vivo")
+            val expectedIsRemix = expTitleLower.contains("remix")
+
+            var best: VideoItem? = null
+            var bestScore = Int.MIN_VALUE
+
+            for (cand in candidates) {
+                if (cand.id.isBlank() || cand.id == excludeVideoId || cand.isLive) continue
+                val rawTitleLower = cand.title.lowercase()
+                if (REJECT_KEYWORDS.any { kw -> kw in rawTitleLower && kw !in expTitleLower }) continue
+                if (!expectedIsRemix && "remix" in rawTitleLower) continue
+
+                val dur = cand.duration
+                if (expectedDurationSec != null && expectedDurationSec > 0 && dur != null && dur > 0) {
+                    val minDur = (expectedDurationSec - 60).coerceAtLeast(30)
+                    val maxDur = expectedDurationSec + 180
+                    if (dur !in minDur..maxDur) continue
+                }
+
+                // Strip leading "Artist - " if YouTube video title includes artist prefix.
+                val strippedTags = cand.title.replace(TRAILING_TAG_REGEX, " ").trim()
+                val titlePart =
+                    if (" - " in strippedTags) {
+                        strippedTags.substringAfter(" - ").trim()
+                    } else {
+                        strippedTags
+                    }
+                val candTitleNorm = normalize(titlePart)
+                val fullCandNorm = normalize(strippedTags)
+                val titleMatch =
+                    candTitleNorm == expTitleNorm ||
+                        fullCandNorm == expTitleNorm ||
+                        candTitleNorm.startsWith("$expTitleNorm ") ||
+                        expTitleNorm.startsWith("$candTitleNorm ") ||
+                        fullCandNorm.contains(expTitleNorm)
+                if (!titleMatch) continue
+
+                if (expArtistNorm.isNotEmpty()) {
+                    val artistInList =
+                        cand.artists.any { art ->
+                            val n = normalize(art.name.removeSuffix("VEVO").removeSuffix("vevo"))
+                            val c = compact(art.name.removeSuffix("VEVO").removeSuffix("vevo"))
+                            (n.isNotEmpty() && (n == expArtistNorm || n.contains(expArtistNorm) || expArtistNorm.contains(n))) ||
+                                (c.isNotEmpty() && expArtistCompact.isNotEmpty() && (c == expArtistCompact || c.contains(expArtistCompact) || expArtistCompact.contains(c)))
+                        }
+                    val artistInTitle =
+                        fullCandNorm.contains(expArtistNorm) ||
+                            (expArtistCompact.length >= 4 && compact(cand.title).contains(expArtistCompact))
+                    if (!artistInList && !artistInTitle) continue
+                }
+
+                var score = 0
+                if (cand.musicVideoType == "MUSIC_VIDEO_TYPE_OMV") score += 40
+                if ("official music video" in rawTitleLower || "videoclipe oficial" in rawTitleLower || "clipe oficial" in rawTitleLower) {
+                    score += 30
+                } else if ("official video" in rawTitleLower || "music video" in rawTitleLower) {
+                    score += 20
+                }
+                if (cand.artists.any { it.name.contains("vevo", ignoreCase = true) }) score += 15
+                if (candTitleNorm == expTitleNorm) score += 10
+                if ("lyric" in rawTitleLower || "letra" in rawTitleLower || "official audio" in rawTitleLower || "audio only" in rawTitleLower) {
+                    score -= 30
+                }
+                if (!expectedIsLive && ("live" in rawTitleLower || "ao vivo" in rawTitleLower)) {
+                    score -= 20
+                }
+                if (expectedDurationSec != null && expectedDurationSec > 0 && dur != null && dur > 0) {
+                    score -= (abs(dur - expectedDurationSec) / 10).coerceAtMost(20)
+                }
+
+                if (score > bestScore) {
+                    bestScore = score
+                    best = cand
+                }
+            }
+            return best
+        }
+    }
 
     internal object AudioVariantMatcher {
         private val VIDEO_SUFFIX_REGEX =
